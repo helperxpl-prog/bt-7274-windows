@@ -41,7 +41,7 @@
   "wishes": {},
   "notes": {
     "operating_directives": {
-      "value": "Execute local commands in zero tokens; use native macOS handlers for app launching, audio volume, and window controls.",
+      "value": "Execute local commands in zero tokens; use native windows handlers for app launching, audio volume, and window controls.",
       "updated": "2026-11-21"
     }
   },
