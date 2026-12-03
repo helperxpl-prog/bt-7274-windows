@@ -5553,6 +5553,9 @@ class MainWindow(QMainWindow):
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
         sc_intr.activated.connect(self._on_escape_pressed)
+        sc_gest_failsafe = QShortcut(QKeySequence("F8"), self)
+        sc_gest_failsafe.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        sc_gest_failsafe.activated.connect(self._emergency_stop_gestures)
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -6859,6 +6862,7 @@ class MainWindow(QMainWindow):
             self._gesture_tracker = None
             if gt:
                 try:
+                    gt._running = False
                     gt.emergency_release()
                 except Exception:
                     pass
@@ -7317,7 +7321,14 @@ class MainWindow(QMainWindow):
             self.hud.show_gesture_feedback(f"◈ NEWS [{self._current_news_idx + 1}/{len(self._news_items)}] ◀")
             self.hud.glance(-1.0, -0.4, hold=0.5)
 
+    def _emergency_stop_gestures(self):
+        """Keyboard failsafe (F8 / ESC): immediately release mouse button and stop gestures."""
+        if getattr(self, "_gesture_tracker", None):
+            self._toggle_gestures(False)
+
     def _on_escape_pressed(self):
+        if getattr(self, "_gesture_tracker", None):
+            self._emergency_stop_gestures()
         if hasattr(self, '_fullscreen_news_modal') and self._fullscreen_news_modal.isVisible():
             self._fullscreen_news_modal.hide_modal()
             return

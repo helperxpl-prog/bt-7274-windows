@@ -214,6 +214,7 @@ class GestureTracker:
         self._click_cooldown = 0.50
         self._is_pinching: bool = False
         self._is_mouse_down: bool = False
+        self._pinch_consec_frames: int = 0
         self._open_palm_start_time: Optional[float] = None
         self._open_palm_hold_duration = 0.40
 
@@ -650,9 +651,13 @@ class GestureTracker:
     def _release_pinch(self) -> None:
         """Release pinch state and release held left mouse button."""
         self._is_pinching = False
+        self._pinch_consec_frames = 0
         if self._is_mouse_down:
             self._is_mouse_down = False
-            self._send_mouse_up()
+            try:
+                self._send_mouse_up()
+            except Exception:
+                pass
             self._trigger_feedback("◈ GESTURE: PINCH RELEASE (MOUSE UP) 🖐")
 
     def _send_alt_tab(self) -> None:
@@ -1461,7 +1466,8 @@ class GestureTracker:
                     detection_result = detector.detect(mp_image)
                     if detection_result.hand_landmarks:
                         landmarks = detection_result.hand_landmarks[0]
-                        self._process_hand_landmarks(landmarks)
+                        fh, fw = frame.shape[:2]
+                        self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh)
                         annotated = self._render_annotated_frame(
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
@@ -1515,7 +1521,8 @@ class GestureTracker:
                     res = hands.process(rgb)
                     if res.multi_hand_landmarks:
                         landmarks = res.multi_hand_landmarks[0].landmark
-                        self._process_hand_landmarks(landmarks)
+                        fh, fw = frame.shape[:2]
+                        self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh)
                         annotated = self._render_annotated_frame(
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
@@ -1632,9 +1639,10 @@ class GestureTracker:
         self._hold_label = ""
         self._detected_gesture_name = "SEARCHING"
 
-    def _process_hand_landmarks(self, lms) -> None:
+    def _process_hand_landmarks(self, lms, frame_width: int = 640, frame_height: int = 480) -> None:
         """
         Evaluate landmarks and dispatch clean, non-conflicting gestures.
+        Converts normalized landmarks to true 2D pixel coordinates (never using z-axis).
         Landmark indices:
           0: Wrist
           4: Thumb tip, 2: Thumb MCP
@@ -1657,15 +1665,95 @@ class GestureTracker:
         rng_tip, rng_pip, rng_mcp = lms[16], lms[14], lms[13]
         pnk_tip, pnk_pip, pnk_mcp = lms[20], lms[18], lms[17]
 
+        # True 2D pixel coordinates (no Z-axis noise, no aspect-ratio distortion)
+        fw = float(max(frame_width, 1))
+        fh = float(max(frame_height, 1))
+
+        def px_pt(lm) -> tuple[float, float]:
+            return (lm.x * fw, lm.y * fh)
+
+        def dist_px(p1, p2) -> float:
+            x1, y1 = px_pt(p1)
+            x2, y2 = px_pt(p2)
+            return math.hypot(x1 - x2, y1 - y2)
+
         def dist(p1, p2) -> float:
             return math.hypot(p1.x - p2.x, p1.y - p2.y)
 
-        # Scale reference: Palm size (Wrist to Middle MCP)
+        # Scale-invariant 2D pixel palm reference (wrist [0] to middle MCP [9])
+        palm_size_px = dist_px(wrist, mid_mcp)
         palm_size = dist(wrist, mid_mcp)
-        if palm_size < 0.03:
+        if palm_size_px < 12.0 or palm_size < 0.03:
             self._on_no_hand()
             self._detected_gesture_name = "SEARCHING"
             return
+
+        # True 2D pixel-space pinch ratio
+        pinch_dist_px = dist_px(thumb_tip, idx_tip)
+        pinch_ratio = pinch_dist_px / max(palm_size_px, 1.0)
+
+        # Finger extension guard: middle (12 vs 10) and ring (16 vs 14) must be extended
+        # ("OK" / precision pinch posture) so fists & relaxed curled hands never trigger pinch.
+        mid_pinch_ext = (px_pt(mid_tip)[1] < px_pt(mid_pip)[1]) or (dist_px(wrist, mid_tip) > dist_px(wrist, mid_pip))
+        rng_pinch_ext = (px_pt(rng_tip)[1] < px_pt(rng_pip)[1]) or (dist_px(wrist, rng_tip) > dist_px(wrist, rng_pip))
+        pinch_fingers_extended = mid_pinch_ext and rng_pinch_ext
+
+        # ── PRIORITY 1: PINCH = PURE LEFT-CLICK HOLD & DRAG ───────────────────
+        # Engage ONLY when pinch_ratio < 0.22 AND middle/ring extended for 3 consecutive frames.
+        # Release immediately when pinch_ratio > 0.30 OR middle/ring fingers curl.
+        if not pinch_fingers_extended:
+            self._pinch_consec_frames = 0
+            if self._is_pinching or self._is_mouse_down:
+                self._release_pinch()
+            is_pinched = False
+        elif self._is_pinching:
+            if pinch_ratio > 0.30:
+                self._release_pinch()
+                is_pinched = False
+            else:
+                is_pinched = True
+        else:
+            if pinch_ratio < 0.22:
+                self._pinch_consec_frames += 1
+            else:
+                self._pinch_consec_frames = 0
+            is_pinched = self._pinch_consec_frames >= 3
+
+        if is_pinched:
+            self._detected_gesture_name = "PINCH: ACTIVE"
+            self._prev_scroll_y = None
+            self._2f_grace_frames = 0
+            self._fist_start_time = None
+            self._fist_grace_frames = 0
+            self._fist_seen_frames = 0
+            self._fist_armed = False
+            self._last_3f_x = None
+            self._last_3f_y = None
+            self._last_shaka_y = None
+
+            if not self._is_pinching:
+                self._is_pinching = True
+                self._last_click_time = now
+                if not self._is_mouse_down:
+                    self._is_mouse_down = True
+                    try:
+                        self._send_mouse_down()
+                    except Exception:
+                        pass
+                    self._trigger_feedback("◈ PINCH: ACTIVE (HOLD / DRAG) 🎯")
+
+            # Continuously update cursor using stable palm anchor (landmark 9 / middle MCP)
+            self._update_relative_cursor(now, mid_mcp.x, mid_mcp.y)
+
+            if self.on_finger_pointer:
+                try:
+                    self.on_finger_pointer(mid_mcp.x, mid_mcp.y, "drag")
+                except Exception:
+                    pass
+            return
+
+        # Block DESKTOP_SHOW and scroll whenever reaching to pinch with extended middle/ring
+        near_pinch = pinch_fingers_extended and (pinch_ratio < 0.55)
 
         # Scale- and rotation-invariant curling & extension tests
         # A finger is curled if its tip is tucked close to MCP/palm and its radial distance from wrist is <= PIP
@@ -1715,7 +1803,13 @@ class GestureTracker:
 
         # ── GESTURE 0A: CLOSED FIST -> ARM SHOW DESKTOP (WIN+D) / HOLD TO DISABLE ──
         # Strict: ALL 4 fingers curled + no fingers extended + thumb strictly closed against knuckles/palm
-        is_closed_fist = no_fingers_ext and (curled_count == 4) and thumb_fist_closed
+        # Disabled whenever reaching to pinch with extended middle/ring.
+        is_closed_fist = (not near_pinch) and no_fingers_ext and (curled_count == 4) and thumb_fist_closed
+        if near_pinch:
+            self._fist_start_time = None
+            self._fist_grace_frames = 0
+            self._fist_seen_frames = 0
+            self._fist_armed = False
 
         if is_closed_fist:
             self._detected_gesture_name = "CLOSED FIST"
@@ -2025,16 +2119,21 @@ class GestureTracker:
 
         # ── GESTURE 2: TWO-FINGER GESTURE (VERTICAL MOUSE SCROLL) ───────────────
         # Index + Middle extended, Ring + Pinky curled/not extended
-        # Allow natural thumb posture (relaxed, tucked, or resting)
-        is_2fingers_raw = idx_ext and mid_ext and not rng_ext and not pnk_ext
-        if is_2fingers_raw:
-            self._2f_grace_frames = 3
-            is_2fingers = True
-        elif getattr(self, "_2f_grace_frames", 0) > 0:
-            self._2f_grace_frames -= 1
-            is_2fingers = True
-        else:
+        # Disabled whenever reaching to pinch with extended middle/ring.
+        if near_pinch:
+            self._2f_grace_frames = 0
+            self._prev_scroll_y = None
             is_2fingers = False
+        else:
+            is_2fingers_raw = idx_ext and mid_ext and not rng_ext and not pnk_ext
+            if is_2fingers_raw:
+                self._2f_grace_frames = 3
+                is_2fingers = True
+            elif getattr(self, "_2f_grace_frames", 0) > 0:
+                self._2f_grace_frames -= 1
+                is_2fingers = True
+            else:
+                is_2fingers = False
 
         if is_2fingers:
             self._detected_gesture_name = "TWO FINGERS (SCROLL)"
@@ -2073,48 +2172,6 @@ class GestureTracker:
             self._2f_grace_frames = 0
             self._prev_scroll_y = None
 
-        # ── GESTURE 2B: PINCH (THUMB + 1ST FINGER) -> LEFT CLICK / HOLD DOWN ──
-        # Pinching thumb tip and index (1st) finger tip together.
-        # Quick pinch = Left Click; Holding pinch = Holds Left Mouse Button down (Drag / Select).
-        pinch_dist = dist(thumb_tip, idx_tip)
-        pinch_threshold = palm_size * 0.22
-        release_threshold = palm_size * 0.30
-
-        is_pinch = (
-            pinch_dist < pinch_threshold and
-            dist(thumb_tip, mid_tip) > palm_size * 0.18 and
-            not is_closed_fist
-        )
-
-        if is_pinch:
-            self._detected_gesture_name = "PINCH (HOLD DOWN)" if self._is_mouse_down else "PINCH (CLICK)"
-            self._prev_scroll_y = None
-            self._last_3f_x = None
-            self._last_3f_y = None
-            self._last_shaka_y = None
-
-            if not self._is_pinching:
-                self._is_pinching = True
-                self._last_click_time = now
-                if not self._is_mouse_down:
-                    self._is_mouse_down = True
-                    self._send_mouse_down()
-                    self._trigger_feedback("◈ GESTURE: PINCH (HOLD MOUSE DOWN) 🎯")
-
-            # Enable dragging while pinch is held
-            pinch_px = (idx_tip.x + thumb_tip.x) / 2.0
-            pinch_py = (idx_tip.y + thumb_tip.y) / 2.0
-            self._update_relative_cursor(now, pinch_px, pinch_py)
-
-            if self.on_finger_pointer:
-                try:
-                    self.on_finger_pointer(pinch_px, pinch_py, "drag" if self._is_mouse_down else "click")
-                except Exception:
-                    pass
-            return
-        elif pinch_dist > release_threshold:
-            self._release_pinch()
-
         # ── GESTURE 3: POINTER MODE (RELATIVE MOUSE MOVEMENT) ───────────────
         # Index finger extended, Middle + Ring + Pinky curled
         is_pointing = (idx_ext or dist(idx_tip, idx_mcp) > palm_size * 0.70) and mid_curled and rng_curled and pnk_curled
@@ -2126,17 +2183,14 @@ class GestureTracker:
             self._last_3f_y = None
             self._last_shaka_y = None
 
-            self._detected_gesture_name = "POINTER (AIMING)"
+            self._detected_gesture_name = "TRACKING"
 
-            # Blended index anchor: 40% tip + 40% PIP + 20% MCP gives rock-solid physical stabilization
-            raw_px = idx_tip.x * 0.40 + idx_pip.x * 0.40 + idx_mcp.x * 0.20
-            raw_py = idx_tip.y * 0.40 + idx_pip.y * 0.40 + idx_mcp.y * 0.20
-
-            self._update_relative_cursor(now, raw_px, raw_py)
+            # Stable palm anchor (landmark 9 / middle MCP) prevents cursor dip when reaching to pinch
+            self._update_relative_cursor(now, mid_mcp.x, mid_mcp.y)
 
             if self.on_finger_pointer:
                 try:
-                    self.on_finger_pointer(raw_px, raw_py, "move")
+                    self.on_finger_pointer(mid_mcp.x, mid_mcp.y, "move")
                 except Exception:
                     pass
             return
