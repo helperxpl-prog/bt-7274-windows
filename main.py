@@ -147,11 +147,12 @@ def get_base_dir():
         return Path(sys.executable).parent
     return Path(__file__).resolve().parent
 
+from core.paths import resource_path
 from memory.config_manager     import get_api_keys_path
 
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = get_api_keys_path()
-PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
+PROMPT_PATH     = resource_path("core/prompt.txt")
 LIVE_MODEL          = "models/gemini-3.1-flash-live-preview"
 CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 

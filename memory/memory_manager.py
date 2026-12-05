@@ -1,9 +1,12 @@
 import json
+import os
 import re
 from datetime import datetime
 from threading import Lock
 from pathlib import Path
 import sys
+
+from core.paths import get_user_config_dir, resource_path
 
 
 def get_base_dir() -> Path:
@@ -12,9 +15,25 @@ def get_base_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _writable_memory_dir() -> Path:
+    local_dir = get_base_dir() / "memory"
+    if not getattr(sys, "frozen", False):
+        return local_dir
+    try:
+        local_dir.mkdir(parents=True, exist_ok=True)
+        probe = local_dir / ".write_test"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return local_dir
+    except Exception:
+        d = get_user_config_dir() / "memory"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+
 BASE_DIR         = get_base_dir()
-MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
-BASE_MEMORY_PATH = BASE_DIR / "memory" / "long_term.base.json"
+MEMORY_PATH      = _writable_memory_dir() / "long_term.json"
+BASE_MEMORY_PATH = resource_path("memory/long_term.base.json")
 _lock            = Lock()
 MAX_VALUE_LENGTH = 380
 

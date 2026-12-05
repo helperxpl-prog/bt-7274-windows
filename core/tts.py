@@ -15,7 +15,11 @@ import threading
 from typing import Callable, Optional
 
 import numpy as np
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except Exception as _sd_err:
+    sd = None
+    print(f"[INFO] sounddevice/PortAudio unavailable in TTS — playback disabled ({_sd_err})")
 
 
 

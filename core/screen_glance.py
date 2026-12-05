@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Optional, Tuple
@@ -128,7 +129,27 @@ def capture_glance_image(active_window_only: bool = True) -> Optional[PIL.Image.
                 except Exception:
                     pass
 
-    # 3. MSS / Screen processor fallback
+    # 3. Native Windows active-window capture (GetForegroundWindow + GetWindowRect + mss)
+    if sys.platform == "win32" and active_window_only:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import mss
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                rect = wintypes.RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    w = rect.right - rect.left
+                    h = rect.bottom - rect.top
+                    if w > 80 and h > 80:
+                        with mss.mss() as sct:
+                            shot = sct.grab({"left": rect.left, "top": rect.top, "width": w, "height": h})
+                            return PIL.Image.frombytes("RGB", shot.size, shot.rgb)
+        except Exception as e:
+            log.debug("Win32 active window capture fallback failed: %s", e)
+
+    # 4. MSS / Screen processor fallback
     try:
         from actions.screen_processor import _capture_screen
         b, _ = _capture_screen()
@@ -219,8 +240,8 @@ def diagnose_errors_locally(text: str) -> Optional[Tuple[str, str]]:
         detail = "Git Merge Conflict: Unresolved markers detected. Inspect affected files and resolve before git commit."
         return speech, detail
 
-    # 6. Pacman / Yay Package Lock
-    if "db.lck" in text.lower() or "unable to lock database" in text.lower():
+    # 6. Pacman / Yay Package Lock (Linux only)
+    if sys.platform == "linux" and ("db.lck" in text.lower() or "unable to lock database" in text.lower()):
         speech = "Pilot, Arch pacman database is locked. Another package manager instance may be running."
         detail = "Pacman Database Lock: Remove `/var/lib/pacman/db.lck` if no other pacman process is active."
         return speech, detail

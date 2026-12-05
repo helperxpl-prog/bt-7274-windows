@@ -5622,7 +5622,7 @@ class MainWindow(QMainWindow):
                 cap.read()
 
             vcam_fd = None
-            if os.path.exists("/dev/video10") and not reading_vcam:
+            if sys.platform == "linux" and os.path.exists("/dev/video10") and not reading_vcam:
                 try:
                     vcam_fd = os.open("/dev/video10", os.O_WRONLY | os.O_NONBLOCK)
                 except Exception:
@@ -5907,7 +5907,8 @@ class MainWindow(QMainWindow):
         desktop = self._get_desktop_dir()
 
         # Arc-reactor icon (.ico — also exported as .png for Linux/macOS)
-        ico_path = Path(__file__).resolve().parent / "config" / "bt-7274.ico"
+        from core.paths import resource_path
+        ico_path = resource_path("config/bt-7274.ico")
         if not ico_path.exists():
             self._build_bt_icon(ico_path)
 

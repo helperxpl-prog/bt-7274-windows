@@ -35,8 +35,11 @@ try:
 except Exception:
     pass
 
+from core.paths import resource_path
+
 BASE_DIR    = Path(__file__).resolve().parent.parent
-STATIC_DIR  = Path(__file__).parent / "static"
+_LOCAL_STATIC = Path(__file__).parent / "static"
+STATIC_DIR  = _LOCAL_STATIC if _LOCAL_STATIC.exists() else resource_path("dashboard/static")
 PORT        = 8000
 MAX_UPLOAD_MB = 500
 

@@ -98,6 +98,40 @@ def _get_system_stats() -> Tuple[str, str]:
         except Exception:
             pass
 
+    elif sys.platform == "win32":
+        try:
+            import psutil
+            cpu_pct = psutil.cpu_percent(interval=0.2)
+            lines.append(f"CPU Usage: {cpu_pct:.0f}%")
+            speech_parts.append(f"CPU is at {cpu_pct:.0f}%")
+
+            vm = psutil.virtual_memory()
+            used_gb = vm.used / (1024**3)
+            total_gb = vm.total / (1024**3)
+            lines.append(f"RAM Usage: {vm.percent:.0f}% ({used_gb:.1f} GB / {total_gb:.1f} GB)")
+            speech_parts.append(f"RAM is at {vm.percent:.0f}%")
+
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                stat = "Charging" if bat.power_plugged else "Discharging"
+                lines.append(f"Battery: {bat.percent:.0f}% ({stat})")
+                speech_parts.append(f"Battery is at {bat.percent:.0f}% ({stat})")
+        except Exception:
+            pass
+
+        if shutil.which("nvidia-smi"):
+            ok, out = _run_cmd([
+                "nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits"
+            ], timeout=0.8)
+            if ok and out:
+                try:
+                    u, t, m_used, m_tot = [x.strip() for x in out.splitlines()[0].split(",")]
+                    lines.append(f"NVIDIA GPU: {u}% util @ {t}°C | VRAM: {m_used} MB / {m_tot} MB")
+                    speech_parts.append(f"GPU at {u}% utilization and {t} degrees Celsius")
+                except Exception:
+                    pass
+
     else:
         # 1. CPU & RAM (Linux)
         try:

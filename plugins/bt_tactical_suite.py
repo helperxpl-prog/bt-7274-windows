@@ -100,13 +100,12 @@ def _win_notify(title: str, msg: str) -> None:
 def _launch_app(target: str) -> str:
     key = target.strip().lower()
     if _IS_WIN:
+        try:
+            from actions.open_app import open_app
+            return open_app({"app_name": target})
+        except Exception:
+            pass
         alias = APP_ALIASES.get(key)
-        if alias and alias[0].endswith(":"):
-            try:
-                os.startfile(alias[0])
-                return f"Affirmative. Opening {target}."
-            except Exception as exc:
-                return f"Failed to launch {target}: {exc}"
         exe = alias[0] if alias else target.strip()
         try:
             os.startfile(exe)
@@ -196,6 +195,27 @@ def _set_volume(val: str) -> str:
 
 def _mic_control(state: str) -> str:
     v = state.strip().lower() or "toggle"
+    if _IS_WIN:
+        try:
+            from ctypes import POINTER, cast
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+            enumerator = AudioUtilities.GetDeviceEnumerator()
+            # eCapture = 1, eConsole = 0
+            mic = enumerator.GetDefaultAudioEndpoint(1, 0)
+            iface = mic.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            ep = cast(iface, POINTER(IAudioEndpointVolume))
+            if v == "mute":
+                ep.SetMute(1, None)
+            elif v == "unmute":
+                ep.SetMute(0, None)
+            else:
+                ep.SetMute(0 if ep.GetMute() else 1, None)
+            cur = "muted" if ep.GetMute() else "unmuted"
+            return f"Comms microphone {cur}."
+        except Exception as exc:
+            return f"Windows mic control error: {exc}"
     flag = {"mute": "1", "unmute": "0", "toggle": "toggle"}.get(v, "toggle")
     ok, out = _cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", flag])
     return f"Comms microphone set to {v}." if ok else f"Mic error: {out}"
@@ -283,6 +303,12 @@ def _kde_action(act: str) -> str:
             from plugins._comms_core import win32_send_vk_chord
             win32_send_vk_chord(0x5B, 0x09)  # Win+Tab
             return "Opened Windows Task View."
+        if a == "night_light":
+            os.startfile("ms-settings:nightlight")
+            return "Opened Windows Night Light settings."
+        if a == "dnd":
+            os.startfile("ms-settings:quiethours")
+            return "Opened Windows Focus Assist (Do Not Disturb) settings."
         return f"Action '{a}' is not available on Windows."
 
     if a == "lock":
@@ -307,7 +333,11 @@ def _kde_action(act: str) -> str:
 
 
 def _workout_tracker(mode: str, note: str = "") -> str:
-    state_file = Path.home() / ".local" / "share" / "bt_workout_state.json"
+    if _IS_WIN:
+        base_dir = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "BT-7274"
+        state_file = base_dir / "bt_workout_state.json"
+    else:
+        state_file = Path.home() / ".local" / "share" / "bt_workout_state.json"
     state_file.parent.mkdir(parents=True, exist_ok=True)
     today_str = date.today().isoformat()
     data = {"last_workout": "", "history": []}
@@ -340,12 +370,22 @@ def _workout_tracker(mode: str, note: str = "") -> str:
 PLUGIN = {
     "name": "bt_tactical_suite",
     "description": (
-        "All-in-one EndeavourOS & KDE Plasma tactical controller for BT-7274. "
-        "Supports launching/closing apps, PipeWire volume/mic mute, media playback, "
-        "system telemetry (RAM, battery, RTX 3050 temp, Wi-Fi), brightness, power profiles, "
-        "Wi-Fi/Bluetooth toggles, KDE actions (overview, lock, sleep, night_light, dnd), "
-        "screenshots, Wayland clipboard, fast file search, tactical notes, timers, "
-        "workspace presets (study, gaming, coding), and calisthenics rest-day tracking."
+        (
+            "All-in-one Windows tactical controller for BT-7274. "
+            "Supports launching/closing apps, master/mic audio mute & volume, media playback, "
+            "system telemetry (RAM, battery, GPU temp), brightness, power plans, Wi-Fi/Bluetooth, "
+            "workstation lock/sleep/task view/night light/DND, screenshots, clipboard, fast file search, "
+            "tactical notes, timers, workspace presets (study, gaming, coding), and calisthenics rest-day tracking."
+        )
+        if _IS_WIN
+        else (
+            "All-in-one EndeavourOS & KDE Plasma tactical controller for BT-7274. "
+            "Supports launching/closing apps, PipeWire volume/mic mute, media playback, "
+            "system telemetry (RAM, battery, RTX 3050 temp, Wi-Fi), brightness, power profiles, "
+            "Wi-Fi/Bluetooth toggles, KDE actions (overview, lock, sleep, night_light, dnd), "
+            "screenshots, Wayland clipboard, fast file search, tactical notes, timers, "
+            "workspace presets (study, gaming, coding), and calisthenics rest-day tracking."
+        )
     ),
     "parameters": {
         "type": "OBJECT",
@@ -437,14 +477,44 @@ def run(*args, **kwargs) -> str:
             return f"Display luminance set to {pct}%." if ok else f"Brightness error: {out}"
         if act == "power_profile":
             p = val.lower() if val.lower() in {"performance", "balanced", "power-saver"} else "balanced"
+            if _IS_WIN:
+                guids = {
+                    "balanced": "381b4222-f694-41f0-9685-ff5bb260df2e",
+                    "performance": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+                    "power-saver": "a1841308-3541-4fab-bc81-f71556f20b4a",
+                }
+                ok, out = _cmd(["powercfg", "/setactive", guids[p]])
+                return f"Windows power plan set to {p}." if ok else f"Power plan error: {out}"
             ok, out = _cmd(["powerprofilesctl", "set", p])
             return f"Power mode set to {p}." if ok else f"Power error: {out}"
         if act == "wifi":
             s = "on" if val.lower() in {"on", "enable", "true", "1"} else "off"
+            if _IS_WIN:
+                ps_verb = "Enable-NetAdapter" if s == "on" else "Disable-NetAdapter"
+                ok, out = _cmd([
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    f"$a = Get-NetAdapter | Where-Object {{$_.PhysicalMediaType -eq 'Native 802.11' -or $_.Name -like '*Wi-Fi*' -or $_.Name -like '*Wireless*'}} | Select-Object -First 1; "
+                    f"if ($a) {{ {ps_verb} -Name $a.Name -Confirm:$false }} else {{ throw 'No Wi-Fi adapter found' }}"
+                ], timeout=10)
+                return f"Wi-Fi turned {s}." if ok else f"Wi-Fi error (may need Admin): {out}"
             ok, out = _cmd(["nmcli", "radio", "wifi", s])
             return f"Wi-Fi turned {s}." if ok else f"Wi-Fi error: {out}"
         if act == "bluetooth":
             s = "on" if val.lower() in {"on", "enable", "true", "1"} else "off"
+            if _IS_WIN:
+                state_val = "On" if s == "on" else "Off"
+                ps_bt = (
+                    "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                    "[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null; "
+                    "$radios = [Windows.Devices.Radios.Radio]::GetRadiosAsync().GetAwaiter().GetResult(); "
+                    "$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1; "
+                    f"if ($bt) {{ $bt.SetStateAsync('{state_val}').GetAwaiter().GetResult() | Out-Null }} else {{ exit 1 }}"
+                )
+                ok, _ = _cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_bt], timeout=10)
+                if ok:
+                    return f"Bluetooth turned {s}."
+                os.startfile("ms-settings:bluetooth")
+                return "Opened Windows Bluetooth settings."
             ok, out = _cmd(["bluetoothctl", "power", s])
             return f"Bluetooth turned {s}." if ok else f"Bluetooth error: {out}"
         if act == "kde":

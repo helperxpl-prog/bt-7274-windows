@@ -31,7 +31,9 @@ from pathlib import Path
 
 import numpy as np
 
-_OBJ = Path(__file__).resolve().parent / "face_model.obj"
+from core.paths import resource_path
+
+_OBJ = resource_path("core/face_model.obj")
 
 # Cranium shape, in the model's own units (chin ≈ -9.4, forehead ≈ +8.3).
 # Tuned so that brow→crown is ~0.36 of the head's height, which is the real

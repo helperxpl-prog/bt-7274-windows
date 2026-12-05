@@ -19,6 +19,8 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,8 +32,10 @@ log = logging.getLogger("bt7274.user_mixes")
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) "
         "Gecko/20100101 Firefox/128.0"
+        if sys.platform == "win32"
+        else "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
     ),
     "Accept-Language": "en-US,en;q=0.9",
 }
@@ -119,7 +123,7 @@ def get_user_mixes(force_refresh: bool = False) -> List[Dict[str, Any]]:
     if not db_path or not db_path.exists():
         return _CACHED_USER_MIXES
 
-    tmp_db = Path("/tmp") / "places_mix_reader.sqlite"
+    tmp_db = Path(tempfile.gettempdir()) / "places_mix_reader.sqlite"
     try:
         shutil.copyfile(db_path, tmp_db)
     except Exception as e:

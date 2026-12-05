@@ -107,43 +107,207 @@ def _normalize(raw: str) -> str:
 
     return raw  
 
-def _launch_windows(app_name: str) -> bool:
+def _find_windows_start_menu_shortcut(query: str, search_roots: list[str] | None = None) -> Optional[str]:
+    """Search Windows Start Menu shortcut folders for matching .lnk or .url files."""
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    if q.endswith(".exe"):
+        q = q[:-4]
 
-    if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
-        try:
+    if search_roots is None:
+        search_roots = []
+        for env_key in ("ProgramData", "APPDATA"):
+            base = os.environ.get(env_key)
+            if base:
+                search_roots.append(os.path.join(base, "Microsoft", "Windows", "Start Menu", "Programs"))
+
+    exact: list[str] = []
+    prefix: list[str] = []
+    substr: list[str] = []
+
+    for root_dir in search_roots:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for cur_root, _, files in os.walk(root_dir):
+            for fname in files:
+                low = fname.lower()
+                if not low.endswith((".lnk", ".url")):
+                    continue
+                stem = os.path.splitext(low)[0]
+                if "uninstall" in stem:
+                    continue
+                full_path = os.path.join(cur_root, fname)
+                if stem == q:
+                    exact.append(full_path)
+                elif stem.startswith(q):
+                    prefix.append(full_path)
+                elif q in stem:
+                    substr.append(full_path)
+
+    for bucket in (exact, prefix, substr):
+        if bucket:
+            bucket.sort(key=lambda p: len(os.path.basename(p)))
+            return bucket[0]
+    return None
+
+
+def _lookup_windows_app_paths(app_name: str) -> Optional[str]:
+    """Check HKLM/HKCU Windows Registry App Paths for an executable."""
+    if _SYSTEM != "Windows":
+        return None
+    try:
+        import winreg
+        candidates = [app_name]
+        if not app_name.lower().endswith(".exe"):
+            candidates.append(f"{app_name}.exe")
+        subkey_tpl = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}"
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for cand in candidates:
+                try:
+                    with winreg.OpenKey(hive, subkey_tpl.format(cand)) as key:
+                        val, _ = winreg.QueryValueEx(key, "")
+                        if val:
+                            cleaned = os.path.expandvars(str(val).strip().strip('"'))
+                            if os.path.exists(cleaned):
+                                return cleaned
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+def _launch_windows_uwp(app_name: str) -> bool:
+    """Attempt to launch a Microsoft Store / UWP app via Get-StartApps + shell:AppsFolder."""
+    q = (app_name or "").strip()
+    if not q:
+        return False
+    safe_q = q.replace("'", "''")
+    ps_script = (
+        "$m = Get-StartApps | Where-Object { $_.Name -like '*" + safe_q + "*' } | "
+        "Select-Object -First 1 -ExpandProperty AppID; if ($m) { Write-Output $m }"
+    )
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True, text=True, timeout=5, creationflags=flags,
+        )
+        app_id = (res.stdout or "").strip().splitlines()[0].strip() if res.returncode == 0 and res.stdout.strip() else ""
+        if app_id:
             subprocess.Popen(
-                app_name,
-                shell=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                ["explorer.exe", f"shell:AppsFolder\\{app_id}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            time.sleep(1.5)
+            time.sleep(1.2)
             return True
-        except Exception as e:
-            print(f"[open_app] subprocess failed: {e}")
+    except Exception as e:
+        print(f"[open_app] UWP Get-StartApps lookup failed: {e}")
 
-    if ":" in app_name:
+    try:
+        import AppOpener  # type: ignore
+        AppOpener.open(q, match_closest=True, output=False)
+        return True
+    except Exception:
+        pass
+    return False
+
+
+def _launch_windows_search_fallback(app_name: str) -> bool:
+    """Fallback: open Windows Search (Win key), type app name, and press Enter."""
+    try:
+        from plugins._comms_core import win32_send_vk_chord, win32_type_text
+        win32_send_vk_chord(0x5B)  # VK_LWIN
+        time.sleep(0.55)
+        win32_type_text(app_name)
+        time.sleep(0.75)
+        win32_send_vk_chord(0x0D)  # VK_RETURN
+        time.sleep(1.5)
+        return True
+    except Exception:
+        pass
+    try:
+        import pyautogui
+        pyautogui.PAUSE = 0.08
+        pyautogui.press("win")
+        time.sleep(0.6)
+        pyautogui.write(app_name, interval=0.04)
+        time.sleep(0.8)
+        pyautogui.press("enter")
+        time.sleep(1.5)
+        return True
+    except Exception as e:
+        print(f"[open_app] Windows Search fallback failed: {e}")
+    return False
+
+
+def _launch_windows(app_name: str) -> bool:
+    """Launch an application natively on Windows without Linux tools."""
+    target = (app_name or "").strip()
+    if not target:
+        return False
+
+    # 1. Explicit URI scheme (ms-settings:, https://, etc.) or direct file path
+    if target.startswith(("http://", "https://")) or ":" in target and not target[1:2] == ":":
         try:
-            subprocess.Popen(f"start {app_name}", shell=True)
+            os.startfile(target)
             time.sleep(1.0)
             return True
         except Exception:
             pass
 
-    try:
-        import pyautogui
-        pyautogui.PAUSE = 0.1
-        pyautogui.press("win")
-        time.sleep(0.7)
-        pyautogui.write(app_name, interval=0.05)
-        time.sleep(0.9)
-        pyautogui.press("enter")
-        time.sleep(2.5)
-        return True
-    except Exception as e:
-        print(f"[open_app] Start Menu search failed: {e}")
+    expanded = os.path.expandvars(target)
+    if os.path.exists(expanded):
+        try:
+            os.startfile(expanded)
+            time.sleep(1.0)
+            return True
+        except Exception:
+            pass
 
-    return False
+    # 2. Executable on PATH or Windows Registry App Paths
+    exe_on_path = (
+        shutil.which(target)
+        or shutil.which(f"{target}.exe")
+        or shutil.which(target.split(".")[0])
+        or _lookup_windows_app_paths(target)
+    )
+    if exe_on_path:
+        try:
+            if exe_on_path.lower().endswith((".cmd", ".bat")):
+                subprocess.Popen([exe_on_path], shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen([exe_on_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.2)
+            return True
+        except Exception as e:
+            print(f"[open_app] Windows binary launch failed ({exe_on_path}): {e}")
+
+    # Try direct ShellExecute (handles built-ins like notepad, calc, winword, etc.)
+    try:
+        os.startfile(target)
+        time.sleep(1.2)
+        return True
+    except Exception:
+        pass
+
+    # 3. Search Windows Start Menu shortcuts (.lnk / .url)
+    shortcut = _find_windows_start_menu_shortcut(target)
+    if shortcut:
+        try:
+            os.startfile(shortcut)
+            time.sleep(1.2)
+            return True
+        except Exception as e:
+            print(f"[open_app] Start Menu shortcut launch failed ({shortcut}): {e}")
+
+    # 4. UWP / Microsoft Store apps via Get-StartApps + shell:AppsFolder
+    if _launch_windows_uwp(target):
+        return True
+
+    # 5. Final fallback: Windows Search (Win key -> type -> Enter)
+    return _launch_windows_search_fallback(target)
 
 
 def _find_macos_app(app_name: str) -> Optional[str]:
@@ -394,11 +558,9 @@ def _send_krunner_enter() -> bool:
 
 
 def _launch_krunner(app_name: str, confirm_enter: bool = True) -> LaunchResult:
-    """Open/launch application through KDE KRunner.
-    - Clean query typing (sanitized, unescaped)
-    - Optional Enter/launch confirmation
-    - Multi-tier D-Bus (qdbus6/qdbus) & CLI (krunner) execution
-    """
+    """Open/launch application through KDE KRunner (Linux only)."""
+    if _SYSTEM != "Linux":
+        return LaunchResult(False, "KRunner is only available on Linux.")
     clean_query = _clean_krunner_query(app_name)
     if not clean_query:
         return LaunchResult(False, "Empty query for KRunner.")
@@ -610,10 +772,9 @@ def _launch_linux_fallbacks(app_name: str, allow_menu: bool = False) -> LaunchRe
 
 
 def _launch_linux(app_name: str, confirm_enter: bool = True) -> LaunchResult:
-    """Launch application on Linux / KDE Plasma.
-    Uses dedicated open handler if one exists; otherwise always opens through KRunner.
-    Falls back to desktop file / Flatpak / binary / launcher menu if KRunner is unavailable.
-    """
+    """Launch application on Linux / KDE Plasma."""
+    if _SYSTEM != "Linux":
+        return LaunchResult(False, "Linux launcher skipped on non-Linux OS.")
     q = (app_name or "").strip()
 
     # 1. Dedicated open handler check
@@ -679,11 +840,11 @@ def focus_existing_app(app_name: str):
     if "code" in q:
         synonyms.update(["code", "visual studio code", "vscodium"])
     if "terminal" in q or "console" in q:
-        synonyms.update(["konsole", "terminal", "xterm", "kitty", "alacritty"])
+        synonyms.update(["wt", "windows terminal", "cmd", "powershell", "konsole", "terminal", "xterm", "kitty", "alacritty"])
     if "browser" in q or "web" in q:
-        synonyms.update(["firefox", "chrome", "google-chrome", "chromium", "brave", "zen"])
+        synonyms.update(["edge", "msedge", "firefox", "chrome", "google-chrome", "chromium", "brave", "zen"])
     if "file" in q or "explorer" in q:
-        synonyms.update(["dolphin", "nautilus", "explorer"])
+        synonyms.update(["file explorer", "explorer", "dolphin", "nautilus"])
     if "music" in q or "spotify" in q:
         synonyms.update(["spotify"])
     if "steam" in q:
@@ -691,8 +852,23 @@ def focus_existing_app(app_name: str):
     if "sober" in q:
         synonyms.update(["sober", "org.vinegarhq.sober"])
 
-    # 1. Wayland / KDE Plasma 6 (kdotool)
-    if shutil.which("kdotool"):
+    # 1. Windows (Win32)
+    if _SYSTEM == "Windows":
+        try:
+            from plugins._comms_core import win32_focus_window, win32_list_windows
+            for hwnd, title, cls in win32_list_windows():
+                t_low = title.lower()
+                c_low = cls.lower()
+                for syn in synonyms:
+                    if len(syn) >= 2 and (syn in t_low or syn in c_low):
+                        win32_focus_window(hwnd, settle=0.15)
+                        return f"Brought existing {app_name} window to focus."
+        except Exception:
+            pass
+        return None
+
+    # 2. Wayland / KDE Plasma 6 (kdotool)
+    if _SYSTEM == "Linux" and shutil.which("kdotool"):
         try:
             res = subprocess.run(["kdotool", "search", ".*"], capture_output=True, text=True, timeout=0.35)
             wids = res.stdout.strip().splitlines()
@@ -828,6 +1004,16 @@ def open_app(
             f"Could not confirm that {app_name} launched via KRunner or desktop fallbacks: {res.message}"
         )
 
+    if _SYSTEM == "Windows":
+        handler = get_dedicated_handler(app_name)
+        if handler is not None:
+            try:
+                res = handler(app_name)
+                if res:
+                    return res.message or f"Opened {app_name}."
+            except Exception as e:
+                print(f"[open_app] Dedicated handler failed for '{app_name}': {e}")
+
     launcher = _OS_LAUNCHERS.get(_SYSTEM)
     if launcher is None:
         return f"Unsupported operating system: {_SYSTEM}"
@@ -851,21 +1037,34 @@ def open_app(
 TOOL = {
     "name": "open_app",
     "description": (
-        "Opens any application or program on the computer directly. On KDE Plasma Linux, uses dedicated open handlers if available (e.g. WhatsApp), "
-        "and otherwise always opens/launches the app through KRunner with clean query typing and launch confirmation. "
-        "Use this whenever the user asks to open, launch, or start any application or program. "
-        "NEVER open browser links or navigate to websites when the user asks to open an app — only launch native apps directly or via KRunner."
+        (
+            "Opens any application or program natively on Windows. Focuses existing open windows first, "
+            "or launches via dedicated handlers (e.g. WhatsApp), PATH/Registry App Paths, Start Menu shortcuts (.lnk/.url), "
+            "Microsoft Store UWP apps (shell:AppsFolder), or Windows Search. "
+            "NEVER open browser links when the user asks to open a desktop app."
+        )
+        if _SYSTEM == "Windows"
+        else (
+            "Opens any application or program on the computer directly. On KDE Plasma Linux, uses dedicated open handlers if available (e.g. WhatsApp), "
+            "and otherwise always opens/launches the app through KRunner with clean query typing and launch confirmation. "
+            "Use this whenever the user asks to open, launch, or start any application or program. "
+            "NEVER open browser links or navigate to websites when the user asks to open an app — only launch native apps directly or via KRunner."
+        )
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "app_name": {
                 "type": "STRING",
-                "description": "Exact name of the application (e.g. 'Discord', 'Spotify', 'Steam', 'Chrome', 'WhatsApp', 'Sober', 'Dolphin')"
+                "description": (
+                    "Exact name of the application (e.g. 'Discord', 'Spotify', 'Steam', 'Chrome', 'Edge', 'WhatsApp', 'Notepad', 'Calculator')"
+                    if _SYSTEM == "Windows"
+                    else "Exact name of the application (e.g. 'Discord', 'Spotify', 'Steam', 'Chrome', 'WhatsApp', 'Sober', 'Dolphin')"
+                )
             },
             "confirm_enter": {
                 "type": "BOOLEAN",
-                "description": "Whether to press Enter in KRunner to automatically launch the top matching application. Defaults to true."
+                "description": "Whether to press Enter in the app search launcher to confirm launching the top match. Defaults to true."
             }
         },
         "required": [
