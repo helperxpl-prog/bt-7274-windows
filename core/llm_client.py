@@ -17,6 +17,7 @@ Supports two backends — selected via  "llm_provider"  in config/api_keys.json:
         supports function/tool calls (e.g. Qwen2.5, Llama-3.1, Mistral).
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -44,15 +45,32 @@ except Exception:
     CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 
 _DEFAULTS = {
-    "llm_url":      "http://localhost:11434",
-    "llm_model":    "llama3.2",
-    "llm_provider": "ollama",   # "ollama" | "openai"
+    "llm_url":        "http://127.0.0.1:11434" if sys.platform == "win32" else "http://localhost:11434",
+    "openai_llm_url": "http://127.0.0.1:1234/v1",
+    "llm_model":      "llama3.2",
+    "llm_provider":   "ollama",   # "ollama" | "openai"
 }
+
+
+def _normalize_local_url(url: str) -> str:
+    """Avoid Windows IPv6 localhost (::1) resolution delays by using 127.0.0.1."""
+    clean = (url or "").strip().rstrip("/")
+    if sys.platform == "win32":
+        clean = re.sub(r"^(https?://)localhost(?=(?::\d+)?(?:/|$))", r"\g<1>127.0.0.1", clean, flags=re.IGNORECASE)
+    return clean
+
+
+def _openai_endpoint(base_url: str, path: str) -> str:
+    """Build an OpenAI /v1/... endpoint without duplicating /v1 if already present."""
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return f"{base}{path}"
 
 
 def get_llm_provider() -> str:
     """Returns 'ollama' or 'openai' (covers LM Studio, LocalAI, Jan, etc.)."""
-    raw = _load_config().get("llm_provider", "ollama").strip().lower()
+    raw = (_load_config().get("llm_provider") or os.environ.get("LLM_PROVIDER") or "ollama").strip().lower()
     return "openai" if raw in ("openai", "lmstudio", "localai", "jan", "llamacpp") else "ollama"
 
 
@@ -75,18 +93,19 @@ def ensure_ollama_running(timeout: int = 15) -> bool:
     if provider == "openai":
         # OpenAI-compatible servers (LM Studio, LocalAI, etc.) must be started
         # by the user — we just check if they're reachable.
-        health = f"{url}/v1/models"
+        health = _openai_endpoint(url, "/v1/models")
         try:
-            ok = requests.get(health, timeout=5).status_code == 200
+            resp = requests.get(health, timeout=5)
+            ok = resp.status_code == 200
             if ok:
-                print(f"[LLM] OpenAI-compatible server reachable at {url}")
+                print(f"[LLM] OpenAI-compatible server reachable at {health}")
             else:
-                print(f"[LLM] Server at {url} returned non-200.  Is it running?")
+                print(f"[LLM] Server at {health} returned HTTP {resp.status_code}. Is LM Studio server started?")
             return ok
         except Exception as e:
             print(
-                f"[LLM] Cannot reach OpenAI-compatible server at {url}.\n"
-                "      Make sure LM Studio / LocalAI / Jan is running and the server is started."
+                f"[LLM] Cannot reach OpenAI-compatible server at {health} ({type(e).__name__}: {e}).\n"
+                "      Make sure LM Studio / LocalAI / Jan is running, Local Server is started, and port matches (default http://127.0.0.1:1234/v1)."
             )
             return False
 
@@ -160,7 +179,7 @@ def warmup_model(system_prompt: str | None = None) -> bool:
             "max_tokens": 1,
         }
         try:
-            resp = requests.post(f"{url}/v1/chat/completions", json=payload, timeout=180)
+            resp = requests.post(_openai_endpoint(url, "/v1/chat/completions"), json=payload, timeout=180)
             resp.raise_for_status()
             print(f"[LLM] '{model}' ready (OpenAI-compatible server).")
             return True
@@ -224,9 +243,18 @@ def check_model_available(log: Callable | None = None) -> bool:
 
 def get_llm_settings() -> tuple[str, str]:
     """Returns (base_url, model_name)."""
-    cfg   = _load_config()
-    url   = cfg.get("llm_url",   _DEFAULTS["llm_url"]).rstrip("/")
-    model = cfg.get("llm_model", _DEFAULTS["llm_model"])
+    cfg      = _load_config()
+    provider = get_llm_provider()
+    default_url = _DEFAULTS["openai_llm_url"] if provider == "openai" else _DEFAULTS["llm_url"]
+    env_url  = (
+        os.environ.get("LLM_URL")
+        or os.environ.get("LM_STUDIO_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or ""
+    )
+    raw_url  = str(cfg.get("llm_url") or env_url or default_url)
+    url      = _normalize_local_url(raw_url)
+    model    = str(cfg.get("llm_model") or os.environ.get("LLM_MODEL") or _DEFAULTS["llm_model"]).strip()
     return url, model
 
 
@@ -245,7 +273,7 @@ def call_llm(
     provider   = get_llm_provider()
 
     if provider == "openai":
-        endpoint = f"{url}/v1/chat/completions"
+        endpoint = _openai_endpoint(url, "/v1/chat/completions")
         payload: dict = {
             "model":      model,
             "messages":   messages,
@@ -385,7 +413,7 @@ def _stream_openai(
     so the output format is identical to the Ollama backend.
     """
     url, model = get_llm_settings()
-    endpoint   = f"{url}/v1/chat/completions"
+    endpoint   = _openai_endpoint(url, "/v1/chat/completions")
 
     payload: dict = {
         "model":      model,

@@ -34,6 +34,19 @@ for _stream in ("stdout", "stderr"):
 
 # ─────────────────────────────────────────────────────────────────────────────
 
+import os as _os
+try:
+    import certifi as _certifi
+    _ca_bundle = _certifi.where()
+    if _ca_bundle and _os.path.exists(_ca_bundle):
+        _os.environ.setdefault("SSL_CERT_FILE", _ca_bundle)
+        _os.environ.setdefault("REQUESTS_CA_BUNDLE", _ca_bundle)
+except Exception:
+    pass
+
+from core.paths import ensure_user_config_initialized
+ensure_user_config_initialized()
+
 import asyncio
 import re
 import threading

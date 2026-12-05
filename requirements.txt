@@ -17,6 +17,7 @@ google-genai>=2.8.0,<3
 
 # ── Web search & browser control ──────────────────────────────────────────────
 requests>=2.31,<3
+certifi>=2024.2.2
 beautifulsoup4>=4.12,<5
 playwright>=1.40,<2
 
@@ -30,6 +31,8 @@ pillow>=10,<13
 opencv-python>=4.8,<5
 mediapipe>=0.10.0
 mss>=9,<11
+edge-tts
+miniaudio
 
 # ── System, files & documents ─────────────────────────────────────────────────
 psutil>=5.9,<8

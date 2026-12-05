@@ -77,9 +77,10 @@ def stage_non_secret_assets(target_dir: Path):
     # 2. Core assets
     dist_core = target_dir / "core"
     dist_core.mkdir(parents=True, exist_ok=True)
-    prompt_file = ROOT_DIR / "core" / "prompt.txt"
-    if prompt_file.exists():
-        shutil.copy2(prompt_file, dist_core / "prompt.txt")
+    for core_asset in ("prompt.txt", "face_model.obj"):
+        asset_file = ROOT_DIR / "core" / core_asset
+        if asset_file.exists():
+            shutil.copy2(asset_file, dist_core / core_asset)
 
     # 3. Dashboard static assets
     src_dash = ROOT_DIR / "dashboard" / "static"
@@ -167,11 +168,25 @@ def build_with_pyinstaller() -> bool:
         "--collect-all=plugins",
         "--collect-all=memory",
         "--collect-all=google.genai",
+        "--collect-all=cv2",
+        "--collect-all=mediapipe",
+        "--collect-all=certifi",
         "--collect-submodules=fastapi",
         "--collect-submodules=uvicorn",
         "--hidden-import=PyQt6.QtCore",
         "--hidden-import=PyQt6.QtGui",
         "--hidden-import=PyQt6.QtWidgets",
+        "--hidden-import=cv2",
+        "--hidden-import=numpy",
+        "--hidden-import=PIL",
+        "--hidden-import=PIL.Image",
+        "--hidden-import=edge_tts",
+        "--hidden-import=miniaudio",
+        "--hidden-import=ddgs",
+        "--hidden-import=mss",
+        "--hidden-import=sounddevice",
+        "--hidden-import=psutil",
+        "--hidden-import=cryptography",
         "--hidden-import=comtypes",
         "--hidden-import=pycaw",
         "--hidden-import=win10toast",
@@ -207,12 +222,15 @@ def build_with_pyinstaller() -> bool:
 
 
 def sanitize_distribution():
-    """Ensure no raw .py files or secrets leaked into the distribution."""
+    """Ensure no raw .py files or secrets leaked into top-level distribution folders.
+    Preserves _internal/ because PyInstaller 6+ stores package loaders (e.g. cv2/__init__.py) there.
+    """
     log("Verifying distribution hygiene...")
     leaked_py = []
-    # Check that root files and core/actions/plugins don't contain raw .py files in dist
     for p in APP_DIST.rglob("*.py"):
-        # We allow nothing except potential empty drop-ins if specified
+        rel_parts = p.relative_to(APP_DIST).parts
+        if "_internal" in rel_parts:
+            continue
         leaked_py.append(p)
 
     for p in leaked_py:

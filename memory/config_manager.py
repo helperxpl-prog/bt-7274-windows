@@ -83,7 +83,7 @@ def load_api_keys() -> dict:
         return {}
 
 def get_gemini_key() -> str | None:
-    return load_api_keys().get("gemini_api_key")
+    return (load_api_keys().get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip() or None
 
 def is_configured() -> bool:
     key = get_gemini_key()

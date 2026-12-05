@@ -117,11 +117,15 @@ except Exception:
 
 
 def _find_model_path() -> Optional[str]:
-    # Look for hand_landmarker.task in config/, core/, or /tmp
+    import tempfile
+    from core.paths import resource_path
+    # Look for hand_landmarker.task via resource_path (_MEIPASS / exe dir / repo root) or temp dir
     candidates = [
+        resource_path("config/hand_landmarker.task"),
+        resource_path("core/hand_landmarker.task"),
         Path(__file__).resolve().parent.parent / "config" / "hand_landmarker.task",
         Path(__file__).resolve().parent / "hand_landmarker.task",
-        Path("/tmp/hand_landmarker.task"),
+        Path(tempfile.gettempdir()) / "hand_landmarker.task",
     ]
     for p in candidates:
         if p.exists() and p.stat().st_size > 1000000:
@@ -1382,7 +1386,15 @@ class GestureTracker:
                 if self._reading_from_vcam and self.on_log:
                     self.on_log("SYS: Primary camera busy; attached to virtual loopback (/dev/video10).")
             except Exception:
-                self._cap = cv2.VideoCapture(self.camera_index)
+                if sys.platform == "win32":
+                    cap_backend = getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY)
+                    self._cap = cv2.VideoCapture(self.camera_index, cap_backend)
+                    if not self._cap.isOpened() and self.camera_index != 0:
+                        self._cap = cv2.VideoCapture(0, cap_backend)
+                    if not self._cap.isOpened():
+                        self._cap = cv2.VideoCapture(self.camera_index)
+                else:
+                    self._cap = cv2.VideoCapture(self.camera_index)
 
             if self._cap is None or not self._cap.isOpened():
                 self._running = False

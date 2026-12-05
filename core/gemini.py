@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
 import threading
@@ -197,16 +198,20 @@ def _cooling(model: str) -> bool:
 
 
 def api_key(refresh: bool = False) -> str:
-    """The Gemini key from config/api_keys.json. Cached; never raises."""
+    """The Gemini key from config/api_keys.json or GEMINI_API_KEY env/.env. Cached; never raises."""
     global _cached_key
     with _key_lock:
         if _cached_key is not None and not refresh:
             return _cached_key
+        key_val = ""
         try:
             data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
-            _cached_key = str(data.get("gemini_api_key") or "")
+            key_val = str(data.get("gemini_api_key") or "").strip()
         except Exception:
-            _cached_key = ""
+            key_val = ""
+        if not key_val:
+            key_val = os.environ.get("GEMINI_API_KEY", "").strip()
+        _cached_key = key_val
         return _cached_key
 
 
@@ -218,7 +223,9 @@ def client(timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = ""):
 
     key = key or api_key()
     if not key:
-        raise RuntimeError("no Gemini API key is configured")
+        raise RuntimeError(
+            f"no Gemini API key is configured (checked {_KEY_FILE} and GEMINI_API_KEY env/.env)"
+        )
     return genai.Client(
         api_key=key,
         http_options=gtypes.HttpOptions(timeout=max(MIN_TIMEOUT_MS, int(timeout_ms))),

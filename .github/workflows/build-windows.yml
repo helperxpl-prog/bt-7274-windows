@@ -39,6 +39,10 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller zstandard tqdm
 
+      - name: Verify Python Dependencies & Modules
+        run: |
+          python -c "import cv2, mediapipe, certifi; assert hasattr(cv2, 'VideoCapture'); from core.paths import ensure_user_config_initialized; ensure_user_config_initialized(); from core.llm_client import get_llm_settings; print('Deps & config OK:', get_llm_settings())"
+
       - name: Compile Standalone Windows Application
         run: |
           python build_windows.py --compiler ${{ inputs.compiler || 'pyinstaller' }}
@@ -54,9 +58,9 @@ jobs:
             Write-Error "CRITICAL: api_keys.json secret was bundled into dist folder!"
             exit 1
           }
-          $leakedPy = Get-ChildItem -Path "dist\BT-7274" -Filter "*.py" -Recurse
+          $leakedPy = Get-ChildItem -Path "dist\BT-7274" -Filter "*.py" -Recurse | Where-Object { $_.FullName -notmatch "\\_internal\\" }
           if ($leakedPy.Count -gt 0) {
-            Write-Warning "Removing exposed raw python files in distribution:"
+            Write-Warning "Removing exposed top-level python files in distribution:"
             $leakedPy | ForEach-Object { Remove-Item $_.FullName -Force }
           }
           Write-Host "✅ Standalone Windows executable verified."
