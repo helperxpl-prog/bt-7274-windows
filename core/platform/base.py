@@ -304,6 +304,61 @@ class PlatformAdapter(ABC):
         """Report detected capability availability for health diagnostics."""
         return {"telemetry": True}
 
+    # ── Smart Terminal & Live Character Input Defaults ────────────────────────
+
+    def detect_terminals(self) -> list[dict[str, str]]:
+        """Return detected native terminals ordered by platform priority."""
+        return []
+
+    def get_typing_diagnostics(self) -> dict[str, Any]:
+        """Inspect native OS character-by-character input injection readiness."""
+        return {
+            "ready": False,
+            "backend": "none",
+            "message": f"No live character injection backend detected for {self.os_name}.",
+            "setup_hint": "",
+        }
+
+    def launch_terminal(
+        self,
+        working_dir: Optional[str] = None,
+        preferred: str = "",
+        shell: str = "",
+        title: str = "BT-7274 // Ops Terminal",
+    ) -> ActionResult:
+        """Open a visible native OS terminal window cleanly."""
+        return ActionResult(False, f"launch_terminal not implemented for {self.os_name}.")
+
+    def focus_terminal(
+        self,
+        target_title: str = "",
+        preferred: str = "",
+    ) -> ActionResult:
+        """Focus an existing native terminal window matching title or terminal class."""
+        return ActionResult(False, f"focus_terminal not implemented for {self.os_name}.")
+
+    def type_char(self, ch: str) -> ActionResult:
+        """Type a single character natively via OS keyboard events (never touches clipboard)."""
+        if not ch:
+            return ActionResult(True, "No-op.")
+        if ch in ("\n", "\r"):
+            return self.send_keys("enter")
+        if ch == "\t":
+            return self.send_keys("tab")
+        return self.type_text(ch)
+
+    def release_modifiers(self) -> ActionResult:
+        """Release any stuck modifier keys immediately (emergency kill switch)."""
+        return ActionResult(True, "Modifiers released.")
+
+    def open_file_default(self, path: str | Path) -> ActionResult:
+        """Open a file with the OS default application (Explorer/Finder/XDG/KDE)."""
+        return ActionResult(False, f"open_file_default not implemented for {self.os_name}.")
+
+    def reveal_in_folder(self, path: str | Path) -> ActionResult:
+        """Reveal/highlight a file in the OS file manager (Dolphin/Explorer/Finder)."""
+        return ActionResult(False, f"reveal_in_folder not implemented for {self.os_name}.")
+
     @abstractmethod
     def launch_app(self, app_name: str, confirm_enter: bool = True) -> ActionResult:
         ...

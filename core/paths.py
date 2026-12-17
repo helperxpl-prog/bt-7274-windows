@@ -166,6 +166,32 @@ def get_reminders_dir() -> Path:
     return d
 
 
+def get_backups_dir() -> Path:
+    """Return cross-platform backup directory:
+    - Linux: ~/.local/share/bt-7274/backups/
+    - Windows: %APPDATA%\\BT-7274\\backups\\
+    - macOS: ~/Library/Application Support/BT-7274/backups/
+    """
+    if sys.platform == "win32":
+        d = get_user_config_dir() / "backups"
+    elif sys.platform == "darwin":
+        d = Path.home() / "Library" / "Application Support" / "BT-7274" / "backups"
+    else:
+        d = get_user_data_dir() / "backups"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_default_workspace_dir() -> Path:
+    """Default folder for created documents/projects when no directory is specified."""
+    docs = Path.home() / "Documents"
+    desk = Path.home() / "Desktop"
+    base = docs if docs.is_dir() else (desk if desk.is_dir() else Path.home())
+    out = base / "BT-7274"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 def enforce_private_file_permissions(path: Path) -> None:
     """Restrict sensitive config/key files to owner read/write on POSIX."""
     if sys.platform != "win32" and path.exists():

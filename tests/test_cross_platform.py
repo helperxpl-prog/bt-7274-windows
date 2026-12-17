@@ -495,6 +495,35 @@ class TestHotkeyProtocolsHealthAudio(unittest.TestCase):
         self.assertTrue(len(seen) >= 1)
         self.assertIn("OPTICS", tracker.format_report())
 
+    def test_schema_sanitizer_and_api_key_normalization(self):
+        from core.action_loader import discover_actions, sanitize_tool_schema
+        from core import gemini
+        from memory.config_manager import _clean_api_key
+
+        self.assertEqual(_clean_api_key('  "AQ.Ab8TestKey123"\n '), "AQ.Ab8TestKey123")
+
+        raw = {"type": "OBJECT", "properties": {"rows": {"type": "ARRAY", "items": {"type": "ARRAY"}}}}
+        sanitized = sanitize_tool_schema(raw)
+        self.assertIn("items", sanitized["properties"]["rows"]["items"])
+
+        # Ensure every active action schema passes strict ARRAY.items checks
+        def _has_missing_items(node) -> bool:
+            if isinstance(node, dict):
+                if str(node.get("type") or "").upper() == "ARRAY" and "items" not in node:
+                    return True
+                return any(_has_missing_items(v) for v in node.values())
+            if isinstance(node, list):
+                return any(_has_missing_items(v) for v in node)
+            return False
+
+        reg = discover_actions(ROOT / "actions")
+        for d in reg.get_tool_declarations():
+            self.assertFalse(_has_missing_items(d.get("parameters")), d.get("name"))
+
+        gemini._cached_key = "stale"
+        gemini.invalidate_cache()
+        self.assertIsNone(gemini._cached_key)
+
 
 if __name__ == "__main__":
     unittest.main()

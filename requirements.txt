@@ -73,8 +73,11 @@ ddgs>=9,<10                  # web_search — the maintained successor to
                              # duckduckgo-search, which is tried first and
                              # falls back to the old name automatically
 pdfplumber                   # file_processor — PDF text and tables
-PyPDF2                       # file_processor — PDF fallback reader
-python-docx                  # file_processor — .docx reading
+pypdf>=4,<6                  # workspace_engine — PDF reading, merging & splitting
+PyPDF2                       # file_processor / fallback PDF reader
+python-docx                  # workspace_engine & file_processor — .docx creation/editing
+python-pptx>=0.6.21,<2       # workspace_engine — .pptx creation/editing
+openpyxl                     # workspace_engine — .xlsx creation/editing with formulas & charts
 paho-mqtt                    # printer_control plugin — MQTT printers
 pynvml                       # system_monitor + the HUD's GPU meter (NVIDIA)
 

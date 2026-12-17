@@ -1244,3 +1244,354 @@ class LinuxPlatformAdapter(PlatformAdapter):
             return ActionResult(True, f"Typed {len(text)} chars.")
         except Exception as exc:
             return ActionResult(False, f"type_text failed: {exc}")
+
+    # ── Native Terminal & Per-Character Live Typing (Wayland/X11) ─────────────
+
+    def _ydotool_socket_path(self) -> Optional[str]:
+        env = self._ydotool_env()
+        cand = env.get("YDOTOOL_SOCKET")
+        if cand and os.path.exists(cand):
+            return cand
+        return None
+
+    def _ydotool_daemon_alive(self) -> tuple[bool, str]:
+        if not shutil.which("ydotool"):
+            return False, "ydotool binary not found in PATH"
+        sock_path = self._ydotool_socket_path()
+        if not sock_path:
+            uid = os.getuid() if hasattr(os, "getuid") else 1000
+            return False, (
+                f"ydotoold socket not found (checked YDOTOOL_SOCKET /run/user/{uid}/.ydotool_socket)"
+            )
+        import socket as _sock
+        for st in (getattr(_sock, "SOCK_DGRAM", 2), getattr(_sock, "SOCK_STREAM", 1)):
+            s = None
+            try:
+                s = _sock.socket(_sock.AF_UNIX, st)
+                s.settimeout(0.25)
+                s.connect(sock_path)
+                return True, f"ydotoold active ({sock_path})"
+            except OSError as exc:
+                last_err = exc
+            finally:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+        return False, f"ydotool socket unreachable ({sock_path}: {last_err})"
+
+    def detect_terminals(self) -> list[dict[str, str]]:
+        cands = list(_TERMINAL_FALLBACKS)
+        # Prioritize konsole on Plasma KDE; prioritize kitty/alacritty if not KDE and present
+        if not self._is_kde() and shutil.which("konsole") is None:
+            cands = [c for c in cands if c != "konsole"]
+        found: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for tid in cands:
+            if tid in seen:
+                continue
+            path = shutil.which(tid)
+            if path:
+                seen.add(tid)
+                found.append({"id": tid, "name": tid, "bin": path})
+        return found
+
+    def get_typing_diagnostics(self) -> dict[str, object]:
+        is_wl = self._is_wayland()
+        is_kde = self._is_kde()
+        y_ok, y_msg = self._ydotool_daemon_alive()
+        has_wtype = bool(shutil.which("wtype"))
+        has_xdotool = bool(shutil.which("xdotool")) and bool(os.environ.get("DISPLAY"))
+
+        if is_wl:
+            if y_ok:
+                return {
+                    "ready": True,
+                    "backend": "ydotool",
+                    "message": f"Wayland live typing ready ({y_msg}).",
+                    "setup_hint": "",
+                }
+            # On wlroots compositors (Hyprland/Sway) wtype works; KDE KWin rejects wtype virtual keyboard
+            if has_wtype and not is_kde:
+                return {
+                    "ready": True,
+                    "backend": "wtype",
+                    "message": "Wayland live typing ready via wtype.",
+                    "setup_hint": "",
+                }
+            if has_xdotool and not is_kde:
+                return {
+                    "ready": True,
+                    "backend": "xdotool",
+                    "message": "XWayland xdotool fallback available (native Wayland apps may ignore).",
+                    "setup_hint": "For full Wayland typing support: enable ydotoold (sudo systemctl enable --now ydotool).",
+                }
+            return {
+                "ready": False,
+                "backend": "hud_fallback",
+                "message": f"Wayland input injection unavailable ({y_msg}). Using safe interactive HUD mode.",
+                "setup_hint": (
+                    "One-time Wayland live-typing setup:\n"
+                    "1. Install ydotool (e.g. sudo pacman -S ydotool)\n"
+                    "2. Enable daemon: systemctl --user enable --now ydotool (or sudo systemctl enable --now ydotool)\n"
+                    "3. Ensure /dev/uinput access (add user to 'input' group + udev rule if needed)."
+                ),
+            }
+
+        # X11 session
+        if has_xdotool:
+            return {
+                "ready": True,
+                "backend": "xdotool",
+                "message": "X11 live typing ready via xdotool.",
+                "setup_hint": "",
+            }
+        if y_ok:
+            return {
+                "ready": True,
+                "backend": "ydotool",
+                "message": f"Live typing ready ({y_msg}).",
+                "setup_hint": "",
+            }
+        return {
+            "ready": False,
+            "backend": "hud_fallback",
+            "message": "Install xdotool (X11) or start ydotoold for live character typing. Using safe HUD mode.",
+            "setup_hint": "Install xdotool (e.g. sudo pacman -S xdotool / sudo apt install xdotool) or enable ydotool.",
+        }
+
+    def launch_terminal(
+        self,
+        working_dir: Optional[str] = None,
+        preferred: str = "",
+        shell: str = "",
+        title: str = "BT-7274 // Ops Terminal",
+    ) -> ActionResult:
+        cwd = str(Path(working_dir).expanduser()) if working_dir else os.getcwd()
+        if not os.path.isdir(cwd):
+            cwd = str(Path.home())
+
+        terms = self.detect_terminals()
+        if preferred:
+            pref = preferred.strip().lower()
+            pref_bin = shutil.which(pref)
+            if pref_bin:
+                terms = [{"id": pref, "name": pref, "bin": pref_bin}] + [t for t in terms if t["id"] != pref]
+
+        if not terms:
+            return ActionResult(False, "No terminal emulator found on Linux (checked konsole, kitty, alacritty, gnome-terminal, xterm).")
+
+        chosen = terms[0]
+        tid = chosen["id"]
+        tbin = chosen["bin"]
+
+        if tid == "konsole":
+            cmd = [tbin, "--workdir", cwd, "-p", f"tabtitle={title}"]
+        elif tid == "kitty":
+            cmd = [tbin, "--directory", cwd, "--title", title]
+        elif tid == "alacritty":
+            cmd = [tbin, "--working-directory", cwd, "--title", title]
+        elif tid == "wezterm":
+            cmd = [tbin, "start", "--cwd", cwd]
+        elif tid in ("gnome-terminal", "xfce4-terminal", "tilix"):
+            cmd = [tbin, f"--working-directory={cwd}", f"--title={title}"]
+        elif tid == "xterm":
+            cmd = [tbin, "-T", title]
+        else:
+            cmd = [tbin]
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return ActionResult(
+                True,
+                f"Launched {tid} (PID {proc.pid}).",
+                data={"pid": proc.pid, "terminal": tid, "title": title, "cwd": cwd},
+            )
+        except Exception as exc:
+            return ActionResult(False, f"Failed to launch {tid}: {exc}")
+
+    def focus_terminal(self, target_title: str = "", preferred: str = "") -> ActionResult:
+        wins = self.list_windows()
+        term_names = list(_TERMINAL_FALLBACKS) + ["terminal", "console"]
+        if preferred:
+            term_names.insert(0, preferred.strip().lower())
+
+        chosen: Optional[ActiveWindowInfo] = None
+        if target_title:
+            tq = target_title.strip().lower()
+            for w in wins:
+                if tq in (w.title or "").lower():
+                    chosen = w
+                    break
+
+        if chosen is None:
+            for w in wins:
+                hay = f"{w.app_name} {w.class_name} {w.title}".lower()
+                if any(tn in hay for tn in term_names):
+                    chosen = w
+                    break
+
+        if chosen is None:
+            return ActionResult(False, "No open terminal window found.")
+
+        wid = chosen.window_id
+        title = chosen.title or chosen.app_name or "terminal"
+        if shutil.which("kdotool") and wid:
+            ok, err = self._run(["kdotool", "windowactivate", wid], timeout=0.6)
+            if ok:
+                return ActionResult(True, f"Focused terminal '{title}'.", data=chosen)
+        if shutil.which("hyprctl") and wid:
+            ok, err = self._run(["hyprctl", "dispatch", "focuswindow", f"address:{wid}"], timeout=0.6)
+            if ok:
+                return ActionResult(True, f"Focused terminal '{title}'.", data=chosen)
+        if shutil.which("wmctrl") and wid:
+            ok, err = self._run(["wmctrl", "-i", "-a", wid], timeout=0.6)
+            if ok:
+                return ActionResult(True, f"Focused terminal '{title}'.", data=chosen)
+        if shutil.which("xdotool") and wid:
+            ok, err = self._run(["xdotool", "windowactivate", wid], timeout=0.6)
+            if ok:
+                return ActionResult(True, f"Focused terminal '{title}'.", data=chosen)
+
+        return ActionResult(False, f"Found terminal '{title}' but window activation tool unavailable.")
+
+    def type_char(self, ch: str) -> ActionResult:
+        if not ch:
+            return ActionResult(True, "Empty char.")
+
+        y_ok, _ = self._ydotool_daemon_alive()
+        env = self._ydotool_env() if y_ok else None
+
+        if ch in ("\n", "\r"):
+            if y_ok:
+                ok, out = self._run(["ydotool", "key", "28:1", "28:0"], timeout=1.5, env=env)
+                if ok:
+                    return ActionResult(True, "Sent Enter.")
+            if shutil.which("wtype") and self._is_wayland() and not self._is_kde():
+                ok, out = self._run(["wtype", "-k", "Return"], timeout=1.5)
+                if ok:
+                    return ActionResult(True, "Sent Enter.")
+            if shutil.which("xdotool") and os.environ.get("DISPLAY"):
+                ok, out = self._run(["xdotool", "key", "--clearmodifiers", "Return"], timeout=1.5)
+                if ok:
+                    return ActionResult(True, "Sent Enter.")
+            return ActionResult(False, "Unable to inject Enter key.")
+
+        if ch == "\t":
+            if y_ok:
+                ok, out = self._run(["ydotool", "key", "15:1", "15:0"], timeout=1.5, env=env)
+                if ok:
+                    return ActionResult(True, "Sent Tab.")
+            if shutil.which("wtype") and self._is_wayland() and not self._is_kde():
+                ok, out = self._run(["wtype", "-k", "Tab"], timeout=1.5)
+                if ok:
+                    return ActionResult(True, "Sent Tab.")
+            if shutil.which("xdotool") and os.environ.get("DISPLAY"):
+                ok, out = self._run(["xdotool", "key", "--clearmodifiers", "Tab"], timeout=1.5)
+                if ok:
+                    return ActionResult(True, "Sent Tab.")
+            return ActionResult(False, "Unable to inject Tab key.")
+
+        if ch == " ":
+            if y_ok:
+                ok, out = self._run(["ydotool", "key", "57:1", "57:0"], timeout=1.5, env=env)
+                if ok:
+                    return ActionResult(True, "Typed space.")
+
+        if y_ok and ch.isascii() and ch.isprintable():
+            # -e 0 disables C-style backslash escaping so '\' stays literal
+            ok, out = self._run(["ydotool", "type", "-e", "0", "-d", "0", "-H", "1", "--", ch], timeout=1.5, env=env)
+            if ok:
+                return ActionResult(True, "Typed char.")
+
+        if shutil.which("wtype") and self._is_wayland() and not self._is_kde():
+            ok, out = self._run(["wtype", "--", ch], timeout=1.5)
+            if ok:
+                return ActionResult(True, "Typed char via wtype.")
+
+        if shutil.which("xdotool") and os.environ.get("DISPLAY"):
+            ok, out = self._run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", ch], timeout=1.5)
+            if ok:
+                return ActionResult(True, "Typed char via xdotool.")
+
+        return ActionResult(False, "Live character injection blocked or unsupported on active compositor.")
+
+    def release_modifiers(self) -> ActionResult:
+        y_ok, _ = self._ydotool_daemon_alive()
+        if y_ok:
+            # Release LShift(42), RShift(54), LCtrl(29), RCtrl(97), LAlt(56), RAlt(100), LMeta(125), RMeta(126)
+            self._run(
+                ["ydotool", "key", "42:0", "54:0", "29:0", "97:0", "56:0", "100:0", "125:0", "126:0"],
+                timeout=1.0,
+                env=self._ydotool_env(),
+            )
+        if shutil.which("xdotool") and os.environ.get("DISPLAY"):
+            self._run(
+                ["xdotool", "keyup", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R"],
+                timeout=1.0,
+            )
+        return ActionResult(True, "Modifiers released.")
+
+    def open_file_default(self, path: str | Path) -> ActionResult:
+        p = Path(path).expanduser().resolve()
+        if not p.exists():
+            return ActionResult(False, f"File not found: {p}")
+        for opener in ("kde-open", "xdg-open", "gio"):
+            b = shutil.which(opener)
+            if b:
+                cmd = [b, "open", str(p)] if opener == "gio" else [b, str(p)]
+                try:
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    return ActionResult(True, f"Opened {p.name} with {opener}.")
+                except Exception as exc:
+                    return ActionResult(False, f"Failed opening {p.name}: {exc}")
+        return ActionResult(False, "No Linux desktop file opener found (xdg-open / kde-open).")
+
+    def reveal_in_folder(self, path: str | Path) -> ActionResult:
+        p = Path(path).expanduser().resolve()
+        target = p if p.exists() else p.parent
+        uri = target.as_uri()
+        # 1. Standard FreeDesktop FileManager1 DBus ShowItems (highlights exact file in Dolphin/Nautilus/Thunar)
+        for bus in ("qdbus6", "qdbus"):
+            b = shutil.which(bus)
+            if b and target.is_file():
+                ok, _ = self._run(
+                    [b, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", uri, ""],
+                    timeout=1.5,
+                )
+                if ok:
+                    return ActionResult(True, f"Revealed {target.name} in file manager.")
+        if shutil.which("gdbus") and target.is_file():
+            ok, _ = self._run(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.freedesktop.FileManager1",
+                    "--object-path", "/org/freedesktop/FileManager1",
+                    "--method", "org.freedesktop.FileManager1.ShowItems",
+                    f"['{uri}']", "",
+                ],
+                timeout=1.5,
+            )
+            if ok:
+                return ActionResult(True, f"Revealed {target.name} in file manager.")
+
+        # 2. Direct file manager `--select`
+        for fm, flag in (("dolphin", "--select"), ("nautilus", "--select"), ("nemo", "--no-desktop")):
+            fb = shutil.which(fm)
+            if fb:
+                try:
+                    subprocess.Popen([fb, flag, str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    return ActionResult(True, f"Revealed {target.name} in {fm}.")
+                except Exception:
+                    pass
+
+        # 3. Fallback: open parent directory
+        parent = target if target.is_dir() else target.parent
+        return self.open_file_default(parent)

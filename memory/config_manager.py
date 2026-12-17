@@ -29,10 +29,23 @@ def ensure_config_dir() -> None:
 def config_exists() -> bool:
     return CONFIG_FILE.exists()
 
+def _clean_api_key(raw: str | None) -> str:
+    return (raw or "").replace("\r", "").replace("\n", "").strip().strip('"').strip("'").strip()
+
+
+def _invalidate_gemini_key_cache() -> None:
+    try:
+        from core import gemini
+        gemini.invalidate_cache()
+    except Exception:
+        pass
+
+
 def save_api_keys(gemini_api_key: str) -> None:
     ensure_config_dir()
-    cleaned = (gemini_api_key or "").strip()
+    cleaned = _clean_api_key(gemini_api_key)
     set_secret("gemini_api_key", cleaned)
+    _invalidate_gemini_key_cache()
 
     data: dict = {}
     if CONFIG_FILE.exists():
@@ -42,8 +55,9 @@ def save_api_keys(gemini_api_key: str) -> None:
             data = {}
 
     # Do not store raw key in plaintext JSON once persisted in encrypted vault
-    data["gemini_api_key"] = "" if cleaned else ""
+    data["gemini_api_key"] = ""
     data["gemini_key_stored"] = bool(cleaned)
+    data["gemini_api_key_stored"] = bool(cleaned)
 
     CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
     enforce_private_file_permissions(CONFIG_FILE)
@@ -197,16 +211,21 @@ def save_ai_config(
 
     defaults = PROVIDER_DEFAULTS[p]
     sk = defaults.get("secret_key", "")
-    if api_key is not None and sk:
-        set_secret(sk, api_key.strip())
+    cleaned_key = _clean_api_key(api_key) if api_key is not None else None
+    if cleaned_key is not None and sk:
+        set_secret(sk, cleaned_key)
+        if sk == "gemini_api_key":
+            _invalidate_gemini_key_cache()
 
     fields: dict = {
         "ai_provider": p,
         "ai_model": (model or defaults["model"]).strip(),
         "ai_base_url": (base_url or defaults["base_url"]).strip().rstrip("/"),
     }
-    if sk and api_key is not None:
-        fields[f"{sk}_stored"] = bool(api_key.strip())
+    if sk and cleaned_key is not None:
+        fields[f"{sk}_stored"] = bool(cleaned_key)
+        if sk == "gemini_api_key":
+            fields["gemini_key_stored"] = bool(cleaned_key)
     if live_voice_enabled is not None:
         fields["gemini_live_enabled"] = bool(live_voice_enabled)
 
@@ -705,3 +724,70 @@ def get_piper_model_path() -> str:
 
 def save_piper_model_path(path: str) -> None:
     _patch_config(piper_model_path=(path or "").strip())
+
+
+# ── Terminal Agent, Live Typing & Emergency Kill Switch Settings ──────────────
+
+DEFAULT_KILL_HOTKEY = "Ctrl+Shift+X"
+
+
+def get_terminal_config() -> dict:
+    cfg = load_api_keys().get("terminal_config")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    min_ms = max(5, min(200, int(cfg.get("char_delay_min_ms", 20))))
+    max_ms = max(min_ms, min(250, int(cfg.get("char_delay_max_ms", 35))))
+    enter_mode = str(cfg.get("tier2_enter_mode", "hold") or "hold").strip().lower()
+    if enter_mode not in ("hold", "countdown"):
+        enter_mode = "hold"
+    try:
+        countdown = float(cfg.get("countdown_seconds", 2.0))
+    except (TypeError, ValueError):
+        countdown = 2.0
+    return {
+        "preferred_terminal": str(cfg.get("preferred_terminal", "") or "").strip(),
+        "char_delay_min_ms": min_ms,
+        "char_delay_max_ms": max_ms,
+        "tier2_enter_mode": enter_mode,
+        "countdown_seconds": max(1.0, min(10.0, countdown)),
+        "kill_hotkey": str(cfg.get("kill_hotkey", DEFAULT_KILL_HOTKEY) or DEFAULT_KILL_HOTKEY).strip(),
+        "max_retries": max(1, min(5, int(cfg.get("max_retries", 3)))),
+    }
+
+
+def save_terminal_config(values: dict) -> None:
+    cur = get_terminal_config()
+    if isinstance(values, dict):
+        cur.update(values)
+    # Re-normalize constraints
+    min_ms = max(5, min(200, int(cur.get("char_delay_min_ms", 20))))
+    max_ms = max(min_ms, min(250, int(cur.get("char_delay_max_ms", 35))))
+    enter_mode = str(cur.get("tier2_enter_mode", "hold") or "hold").strip().lower()
+    if enter_mode not in ("hold", "countdown"):
+        enter_mode = "hold"
+    cur["char_delay_min_ms"] = min_ms
+    cur["char_delay_max_ms"] = max_ms
+    cur["tier2_enter_mode"] = enter_mode
+    cur["countdown_seconds"] = max(1.0, min(10.0, float(cur.get("countdown_seconds", 2.0))))
+    cur["kill_hotkey"] = str(cur.get("kill_hotkey") or DEFAULT_KILL_HOTKEY).strip()
+    cur["max_retries"] = max(1, min(5, int(cur.get("max_retries", 3))))
+    cur["preferred_terminal"] = str(cur.get("preferred_terminal", "") or "").strip()
+    _patch_config(terminal_config=cur)
+
+
+# ── Workspace & Productivity Engine Settings ──────────────────────────────────
+
+def get_workspace_output_dir() -> Path:
+    raw = str(load_api_keys().get("workspace_output_dir", "") or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        except OSError:
+            pass
+    from core.paths import get_default_workspace_dir
+    return get_default_workspace_dir()
+
+
+def save_workspace_output_dir(path_str: str) -> None:
+    _patch_config(workspace_output_dir=(path_str or "").strip())

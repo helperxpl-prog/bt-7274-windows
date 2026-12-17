@@ -204,4 +204,29 @@ def handle_local_command(text: str, ui=None, bt=None) -> Optional[Tuple[str, str
             ui._log.clear_log()
         return "Activity log cleared, Pilot.", "SYS: Activity log cleared."
 
+    # ── 9. Terminal Emergency Stop & Ctrl+C ───────────────────────────────────
+    if low in ("abort terminal", "stop typing", "abort typing", "abort command", "emergency stop", "kill switch"):
+        try:
+            from core.terminal_agent import get_terminal_agent
+            msg = get_terminal_agent().abort("Voice/text abort command")
+            return msg, f"SYS: {msg}"
+        except Exception:
+            pass
+
+    if low in ("send ctrl+c", "ctrl+c", "send ctrl c", "interrupt terminal"):
+        try:
+            from core.terminal_agent import get_terminal_agent
+            msg = get_terminal_agent().send_ctrl_c()
+            return msg, f"SYS: {msg}"
+        except Exception:
+            pass
+
+    if low in ("approve enter", "press enter in terminal", "confirm terminal enter"):
+        try:
+            from core.terminal_agent import get_terminal_agent
+            msg = get_terminal_agent().approve_enter()
+            return msg, f"SYS: {msg}"
+        except Exception:
+            pass
+
     return None

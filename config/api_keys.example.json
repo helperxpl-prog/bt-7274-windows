@@ -12,6 +12,15 @@
     "hud_style": "face",
     "protocol_mode": 1,
     "global_hotkey": "Alt+Shift+B",
+    "terminal_config": {
+        "preferred_terminal": "",
+        "char_delay_min_ms": 20,
+        "char_delay_max_ms": 35,
+        "tier2_enter_mode": "hold",
+        "countdown_seconds": 2.0,
+        "kill_hotkey": "Ctrl+Shift+X",
+        "max_retries": 3
+    },
     "wake_word_enabled": false,
     "push_to_talk_enabled": false,
     "input_device": "",

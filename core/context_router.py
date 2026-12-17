@@ -121,12 +121,14 @@ def snapshot_external_context(ignore_titles: tuple[str, ...] = ("bt-7274", "srs 
             "title": win.title,
             "app_name": win.app_name,
             "class_name": win.class_name,
+            "pid": int(win.pid or 0),
             "display_label": win.display_label,
         }
     base = dict(_LAST_EXTERNAL_CTX or {
         "title": "" if is_self else win.title,
         "app_name": "" if is_self else win.app_name,
         "class_name": "" if is_self else win.class_name,
+        "pid": 0 if is_self else int(win.pid or 0),
         "display_label": "Desktop" if is_self else win.display_label,
     })
 
@@ -140,6 +142,11 @@ def snapshot_external_context(ignore_titles: tuple[str, ...] = ("bt-7274", "srs 
     return base
 
 
+def get_last_external_context() -> Optional[Dict]:
+    """Return last recorded non-BT window context (without touching clipboard)."""
+    return dict(_LAST_EXTERNAL_CTX) if isinstance(_LAST_EXTERNAL_CTX, dict) else None
+
+
 def update_external_context_cache(ignore_titles: tuple[str, ...] = ("bt-7274", "srs //")) -> None:
     """Refresh cached external window whenever a non-BT window is active."""
     global _LAST_EXTERNAL_CTX
@@ -151,6 +158,7 @@ def update_external_context_cache(ignore_titles: tuple[str, ...] = ("bt-7274", "
                 "title": win.title,
                 "app_name": win.app_name,
                 "class_name": win.class_name,
+                "pid": int(win.pid or 0),
                 "display_label": win.display_label,
             }
     except Exception:

@@ -95,7 +95,7 @@ from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
-from core.action_loader        import discover_actions
+from core.action_loader        import discover_actions, sanitize_tool_schema
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
 from core.wake_word            import (
@@ -655,6 +655,7 @@ class BTLive:
         self._router = get_ai_router()
         self._router_history: list[dict] = []
         self._router_active = False
+        self._live_fallback_active = False
         self._local_tts_player = None
         self._local_tts_lock = threading.Lock()
         self._router_req_lock = threading.Lock()
@@ -985,6 +986,8 @@ class BTLive:
         """Called when the user updates AI provider/model/key in Setup or Settings."""
         with self._local_tts_lock:
             self._local_tts_player = None
+        self._live_fallback_active = False
+        self._resume_handle = None
         self._router_history.clear()
         self.request_reconnect(keep_context=False, reason="AI backend change")
 
@@ -1460,11 +1463,12 @@ class BTLive:
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
     def _all_tool_declarations(self) -> list:
-        return (
+        raw = (
             TOOL_DECLARATIONS
             + self._action_registry.get_tool_declarations()
             + self._plugin_registry.get_tool_declarations()
         )
+        return [sanitize_tool_schema(d) if isinstance(d, dict) else d for d in raw]
 
     def _build_system_instruction(self, for_live: bool = True) -> tuple[str, list]:
         from datetime import datetime
@@ -1526,6 +1530,12 @@ class BTLive:
         proto_mod = self._protocols.get_prompt_modifier()
         if proto_mod:
             parts.append(proto_mod)
+
+        try:
+            from core.env_fingerprint import format_env_prompt
+            parts.append(format_env_prompt(error_ctx=None))
+        except Exception:
+            pass
 
         if not for_live:
             parts.append(
@@ -2729,6 +2739,7 @@ class BTLive:
             provider = ai_cfg.get("provider", "gemini")
             use_live = (
                 provider == "gemini"
+                and not getattr(self, "_live_fallback_active", False)
                 and bool(ai_cfg.get("gemini_api_key"))
                 and genai is not None
                 and sd is not None
@@ -2891,18 +2902,40 @@ class BTLive:
                     )
                     continue
 
-                # Invalid or restricted API key — stop hammering the API, prompt re-configuration
-                if "API key not valid" in err_str or "1007" in err_str or "1008" in err_str or "referer" in err_str.lower():
-                    if "referer" in err_str.lower() or "1008" in err_str:
-                        self.ui.write_log("ERR: API key is restricted by website/referer. In Google Cloud Console, set 'Application restrictions' to 'None' for this key.")
-                    else:
-                        self.ui.write_log("ERR: API key invalid — please re-enter your key.")
+                # Check actual API key / auth failure vs protocol/setup errors (1007/1008)
+                low_err = err_str.lower()
+                is_auth_candidate = any(tok in low_err for tok in (
+                    "api key not valid", "api_key_invalid", "api key expired",
+                    "unauthenticated", "permission_denied", "referer", "1007", "1008",
+                    "401", "403",
+                ))
+                if is_auth_candidate:
+                    # Verify via Gemini REST API before ever falsely claiming the key is invalid!
+                    from core.ai_router import test_provider_connection
+                    check = await asyncio.to_thread(
+                        test_provider_connection,
+                        "gemini",
+                        api_key=_get_api_key(),
+                        timeout=6.0,
+                    )
+                    if check.ok:
+                        self._live_fallback_active = True
+                        short_err = err_str.splitlines()[0][:180]
+                        self.ui.write_log(
+                            f"SYS: Gemini Live stream rejected setup ({short_err}) — "
+                            "your API key is valid; switching to Gemini REST Router mode so chat & tools remain active."
+                        )
+                        continue
+
+                    diag_msg = check.diagnostic or check.message or err_str[:180]
+                    self.ui.write_log(f"ERR: Gemini authentication failed — {diag_msg}")
                     self.ui.set_state("SLEEPING")
                     self.ui.prompt_reconfig()
                     while not self.ui._win._ready:
                         await asyncio.sleep(1)
                     print("[BT-7274] New API key saved — reconnecting...")
-                    _conn_backoff = 3
+                    self._live_fallback_active = False
+                    self._conn_backoff = 3
                     continue
 
                 # Network / timeout errors — log clearly and back off

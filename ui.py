@@ -3064,10 +3064,15 @@ class SetupOverlay(QWidget):
         self._diag_lbl.setStyleSheet("color: #00ff88; background: transparent;")
 
     def _run_test_connection(self):
+        from memory.config_manager import _clean_api_key, get_provider_api_key
         p = self._provider_combo.currentData() or "gemini"
         model = self._model_combo.currentText().strip()
         url = self._url_input.text().strip()
-        key = self._key_input.text().strip()
+        key = _clean_api_key(self._key_input.text())
+        if not key:
+            key = get_provider_api_key(p)
+        else:
+            self._key_input.setText(key)
         self._test_btn.setEnabled(False)
         self._diag_lbl.setText("Testing connection...")
         self._diag_lbl.setStyleSheet("color: #ffaa00; background: transparent;")
@@ -3092,10 +3097,10 @@ class SetupOverlay(QWidget):
             self._diag_lbl.setStyleSheet("color: #ff4d6d; background: transparent;")
 
     def _submit(self):
-        from memory.config_manager import PROVIDER_DEFAULTS
+        from memory.config_manager import PROVIDER_DEFAULTS, _clean_api_key, get_provider_api_key
         p = self._provider_combo.currentData() or "gemini"
         meta = PROVIDER_DEFAULTS.get(p, PROVIDER_DEFAULTS["gemini"])
-        key = self._key_input.text().strip()
+        key = _clean_api_key(self._key_input.text()) or get_provider_api_key(p)
         model = self._model_combo.currentText().strip()
         url = self._url_input.text().strip() or meta.get("base_url", "")
 
@@ -3254,6 +3259,7 @@ class CustomizeOverlay(QWidget):
         self.on_sound_cues_toggled = None
         self.on_hotkey_changed = None
         self.on_protocol_selected = None
+        self.on_terminal_config_changed = None
 
         self._pip_enabled = pip_enabled
         self._gestures_enabled = gestures_enabled
@@ -3722,10 +3728,15 @@ class CustomizeOverlay(QWidget):
             self._ai_model_combo.setCurrentText(srv["models"][0])
 
     def _ai_run_test(self):
+        from memory.config_manager import _clean_api_key, get_provider_api_key
         p = self._ai_provider_combo.currentData() or "gemini"
         model = self._ai_model_combo.currentText().strip()
         url = self._ai_url_input.text().strip()
-        key = self._ai_key_input.text().strip()
+        key = _clean_api_key(self._ai_key_input.text())
+        if not key:
+            key = get_provider_api_key(p)
+        else:
+            self._ai_key_input.setText(key)
         self._ai_test_btn.setEnabled(False)
         self._ai_diag_lbl.setText("Testing endpoint...")
         self._ai_diag_lbl.setStyleSheet("color: #ffaa00; background: transparent;")
@@ -4020,8 +4031,88 @@ class CustomizeOverlay(QWidget):
         self._hotkey_input.setStyleSheet(self._input_style())
         lay.addWidget(self._hotkey_input)
 
+        # Smart Terminal, Live Typing & Emergency Stop Settings
+        from memory.config_manager import DEFAULT_KILL_HOTKEY, get_terminal_config
+        tcfg = get_terminal_config()
+        lay.addSpacing(4)
+        lay.addWidget(self._lbl("SMART TERMINAL & LIVE TYPING (CHARACTER-BY-CHARACTER)", 8))
+
+        t1_row = QHBoxLayout(); t1_row.setSpacing(6)
+        t1_row.addWidget(self._lbl("Preferred Terminal:", 7))
+        self._term_pref_input = QLineEdit(tcfg.get("preferred_terminal", ""))
+        self._term_pref_input.setPlaceholderText("Auto (konsole / wt / Terminal)")
+        self._term_pref_input.setFixedHeight(26)
+        self._term_pref_input.setStyleSheet(self._input_style())
+        t1_row.addWidget(self._term_pref_input, 1)
+
+        t1_row.addWidget(self._lbl("Delay (ms):", 7))
+        self._term_min_spin = _spin(tcfg.get("char_delay_min_ms", 20), 5, 200, "ms")
+        self._term_max_spin = _spin(tcfg.get("char_delay_max_ms", 35), 5, 250, "ms")
+        t1_row.addWidget(self._term_min_spin)
+        t1_row.addWidget(self._term_max_spin)
+        lay.addLayout(t1_row)
+
+        t2_row = QHBoxLayout(); t2_row.setSpacing(6)
+        t2_row.addWidget(self._lbl("Tier 2 Enter Policy:", 7))
+        self._term_enter_combo = QComboBox()
+        self._term_enter_combo.setFixedHeight(26)
+        self._term_enter_combo.setStyleSheet(self._input_style())
+        self._term_enter_combo.addItem("Hold before Enter (Manual — Safe)", "hold")
+        self._term_enter_combo.addItem("2s Cancelable Countdown before Enter", "countdown")
+        ent_idx = 1 if tcfg.get("tier2_enter_mode") == "countdown" else 0
+        self._term_enter_combo.setCurrentIndex(ent_idx)
+        t2_row.addWidget(self._term_enter_combo, 1)
+
+        t2_row.addWidget(self._lbl("Abort Chord:", 7))
+        self._term_kill_input = QLineEdit(tcfg.get("kill_hotkey", DEFAULT_KILL_HOTKEY))
+        self._term_kill_input.setPlaceholderText(DEFAULT_KILL_HOTKEY)
+        self._term_kill_input.setFixedHeight(26)
+        self._term_kill_input.setStyleSheet(self._input_style())
+        t2_row.addWidget(self._term_kill_input)
+        lay.addLayout(t2_row)
+
+        diag_row = QHBoxLayout(); diag_row.setSpacing(6)
+        self._term_diag_lbl = QLabel("")
+        self._term_diag_lbl.setWordWrap(True)
+        self._term_diag_lbl.setFont(QFont("Segoe UI", 7))
+        self._term_diag_lbl.setStyleSheet("color: #88c0d0; background: transparent;")
+        diag_row.addWidget(self._term_diag_lbl, 1)
+        chk_btn = QPushButton("Re-check Input")
+        chk_btn.setFixedHeight(24)
+        chk_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        chk_btn.setStyleSheet("QPushButton { background: #010e1a; color: #00e5ff; border: 1px solid #144460; border-radius: 3px; padding: 0 8px; }")
+        chk_btn.clicked.connect(self._refresh_terminal_input_diag)
+        diag_row.addWidget(chk_btn)
+        lay.addLayout(diag_row)
+        self._refresh_terminal_input_diag()
+
+        from memory.config_manager import get_workspace_output_dir
+        lay.addSpacing(4)
+        lay.addWidget(self._lbl("DEFAULT WORKSPACE & DOCUMENT OUTPUT FOLDER", 7))
+        self._workspace_dir_input = QLineEdit(str(get_workspace_output_dir()))
+        self._workspace_dir_input.setFixedHeight(26)
+        self._workspace_dir_input.setStyleSheet(self._input_style())
+        lay.addWidget(self._workspace_dir_input)
+
         lay.addStretch()
         self._stack.addWidget(page)
+
+    def _refresh_terminal_input_diag(self):
+        if not hasattr(self, "_term_diag_lbl"):
+            return
+        try:
+            from core.platform import get_platform_adapter
+            diag = get_platform_adapter().get_typing_diagnostics()
+            ok = bool(diag.get("ready", False))
+            color = "#00ff88" if ok else "#ffaa00"
+            msg = str(diag.get("message") or "")
+            hint = str(diag.get("setup_hint") or "")
+            self._term_diag_lbl.setStyleSheet(f"color: {color}; background: transparent;")
+            self._term_diag_lbl.setText(f"{msg}" + (f"\n{hint}" if hint and not ok else ""))
+        except Exception as exc:
+            self._term_diag_lbl.setStyleSheet("color: #ff4d6d; background: transparent;")
+            self._term_diag_lbl.setText(f"Diagnostic check failed: {exc}")
 
     def _pick_proto_mode(self, mode: int):
         self._sel_proto_mode = 2 if mode == 2 else 1
@@ -4527,6 +4618,25 @@ class CustomizeOverlay(QWidget):
                     if callable(getattr(self, "on_hotkey_changed", None)):
                         self.on_hotkey_changed(hk)
 
+            if hasattr(self, "_term_pref_input"):
+                from memory.config_manager import DEFAULT_KILL_HOTKEY, save_terminal_config
+                lo_ms = int(self._term_min_spin.value())
+                hi_ms = max(lo_ms, int(self._term_max_spin.value()))
+                kill_hk = self._term_kill_input.text().strip() or DEFAULT_KILL_HOTKEY
+                save_terminal_config({
+                    "preferred_terminal": self._term_pref_input.text().strip(),
+                    "char_delay_min_ms": lo_ms,
+                    "char_delay_max_ms": hi_ms,
+                    "tier2_enter_mode": self._term_enter_combo.currentData() or "hold",
+                    "kill_hotkey": kill_hk,
+                })
+                if callable(getattr(self, "on_terminal_config_changed", None)):
+                    self.on_terminal_config_changed(kill_hk)
+
+            if hasattr(self, "_workspace_dir_input"):
+                from memory.config_manager import save_workspace_output_dir
+                save_workspace_output_dir(self._workspace_dir_input.text().strip())
+
             cur_cam = self._cam_combo.currentData()
             if cur_cam is not None:
                 cur_cam = int(cur_cam)
@@ -4697,13 +4807,14 @@ class ConfirmBanner(_HudOverlay):
                 border-radius: 6px;
             }}
         """)
-        self.setFixedWidth(self._OW)
+        is_multiline_diff = bool(detail and ("\n" in detail or len(detail) > 160))
+        self.setFixedWidth(510 if is_multiline_diff else self._OW)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(8)
 
-        hdr = QLabel("⚠  CONFIRM")
+        hdr = QLabel("⚠  DRY-RUN PREVIEW — CONFIRM" if is_multiline_diff else "⚠  CONFIRM")
         hdr.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
         hdr.setStyleSheet(f"color: {C.ACC}; background: transparent;")
         lay.addWidget(hdr)
@@ -4715,11 +4826,23 @@ class ConfirmBanner(_HudOverlay):
         lay.addWidget(ttl)
 
         if detail:
-            dtl = QLabel(detail)
-            dtl.setWordWrap(True)
-            dtl.setFont(QFont("Courier New", 8))
-            dtl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
-            lay.addWidget(dtl)
+            if is_multiline_diff:
+                diff_view = QTextEdit()
+                diff_view.setReadOnly(True)
+                diff_view.setPlainText(detail)
+                diff_view.setFont(QFont("Courier New", 8))
+                diff_view.setFixedHeight(min(200, max(90, 20 + 16 * detail.count("\n"))))
+                diff_view.setStyleSheet(
+                    f"QTextEdit {{ background: #01070e; color: {C.TEXT}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 6px; }}"
+                )
+                lay.addWidget(diff_view)
+            else:
+                dtl = QLabel(detail)
+                dtl.setWordWrap(True)
+                dtl.setFont(QFont("Courier New", 8))
+                dtl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+                lay.addWidget(dtl)
 
         row = QHBoxLayout(); row.setSpacing(8)
 
@@ -5889,6 +6012,363 @@ class FullscreenNewsModal(QWidget):
         self.closed.emit()
 
 
+class TerminalExecutionCard(QWidget):
+    """Live transparency card displayed in the HUD during terminal diagnostics,
+    character-by-character typing, Enter gating, verification, or emergency abort."""
+
+    abort_clicked = pyqtSignal()
+    approve_clicked = pyqtSignal()
+    ctrl_c_clicked = pyqtSignal()
+    dismiss_clicked = pyqtSignal()
+    copy_fallback_clicked = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("TermExecCard")
+        self.setStyleSheet("""
+            QWidget#TermExecCard {
+                background: rgba(2, 13, 24, 240);
+                border: 1.5px solid #144460;
+                border-radius: 8px;
+            }
+        """)
+        self._last_cmd = ""
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        # Header: Phase pill + Risk Tier badge + Retry badge + Dismiss
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+
+        self._phase_pill = QLabel("IDLE")
+        self._phase_pill.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._phase_pill.setStyleSheet(
+            "background: rgba(0,229,255,0.14); color: #00e5ff; border: 1px solid #00e5ff; border-radius: 3px; padding: 2px 7px;"
+        )
+        hdr.addWidget(self._phase_pill)
+
+        self._risk_badge = QLabel("SAFE")
+        self._risk_badge.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._risk_badge.setStyleSheet(
+            "background: rgba(0,255,136,0.12); color: #00ff88; border: 1px solid #00ff88; border-radius: 3px; padding: 2px 7px;"
+        )
+        hdr.addWidget(self._risk_badge)
+
+        self._retry_lbl = QLabel("")
+        self._retry_lbl.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        self._retry_lbl.setStyleSheet("color: #6ba3b8; background: transparent;")
+        self._retry_lbl.setVisible(False)
+        hdr.addWidget(self._retry_lbl)
+
+        hdr.addStretch()
+
+        self._close_btn = QPushButton("✕")
+        self._close_btn.setFixedSize(20, 20)
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setToolTip("Dismiss terminal card")
+        self._close_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #5a8fa8; border: 1px solid #144460; border-radius: 3px; }"
+            "QPushButton:hover { color: #ffffff; border-color: #00e5ff; }"
+        )
+        self._close_btn.clicked.connect(self.dismiss_clicked.emit)
+        hdr.addWidget(self._close_btn)
+        lay.addLayout(hdr)
+
+        # Command display line
+        self._cmd_lbl = QLabel("")
+        self._cmd_lbl.setWordWrap(True)
+        self._cmd_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._cmd_lbl.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        self._cmd_lbl.setStyleSheet(
+            "background: #01070e; color: #e0f7fc; border: 1px solid #10344c; border-radius: 4px; padding: 5px 8px;"
+        )
+        lay.addWidget(self._cmd_lbl)
+
+        # Explanation + Rollback / Diagnostic / Setup hint line
+        self._explain_lbl = QLabel("")
+        self._explain_lbl.setWordWrap(True)
+        self._explain_lbl.setFont(QFont("Segoe UI", 8))
+        self._explain_lbl.setStyleSheet("color: #b8e4f0; background: transparent;")
+        lay.addWidget(self._explain_lbl)
+
+        self._rollback_lbl = QLabel("")
+        self._rollback_lbl.setWordWrap(True)
+        self._rollback_lbl.setFont(QFont("Segoe UI", 7))
+        self._rollback_lbl.setStyleSheet("color: #ffaa00; background: transparent;")
+        self._rollback_lbl.setVisible(False)
+        lay.addWidget(self._rollback_lbl)
+
+        # Controls row: STOP + APPROVE/ENTER + CTRL+C + Fallback Copy
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+
+        self._stop_btn = QPushButton("■  ABORT / STOP (Esc×2)")
+        self._stop_btn.setFixedHeight(26)
+        self._stop_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stop_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,23,68,0.18); color: #ff4d6d; border: 1.5px solid #ff1744; border-radius: 4px; padding: 0 10px; }"
+            "QPushButton:hover { background: rgba(255,23,68,0.34); color: #ffffff; }"
+        )
+        self._stop_btn.clicked.connect(self.abort_clicked.emit)
+        btn_row.addWidget(self._stop_btn)
+
+        self._approve_btn = QPushButton("▸  APPROVE / ENTER")
+        self._approve_btn.setFixedHeight(26)
+        self._approve_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._approve_btn.setStyleSheet(
+            "QPushButton { background: rgba(0,255,136,0.14); color: #00ff88; border: 1.5px solid #00ff88; border-radius: 4px; padding: 0 10px; }"
+            "QPushButton:hover { background: rgba(0,255,136,0.28); color: #ffffff; }"
+        )
+        self._approve_btn.clicked.connect(self.approve_clicked.emit)
+        btn_row.addWidget(self._approve_btn)
+
+        self._ctrlc_btn = QPushButton("⚡ SEND CTRL+C")
+        self._ctrlc_btn.setFixedHeight(26)
+        self._ctrlc_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._ctrlc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ctrlc_btn.setStyleSheet(
+            "QPushButton { background: #010e1a; color: #ffaa00; border: 1px solid #ffaa00; border-radius: 4px; padding: 0 8px; }"
+            "QPushButton:hover { background: rgba(255,170,0,0.18); }"
+        )
+        self._ctrlc_btn.clicked.connect(self.ctrl_c_clicked.emit)
+        btn_row.addWidget(self._ctrlc_btn)
+
+        self._copy_btn = QPushButton("📋 COPY CMD")
+        self._copy_btn.setFixedHeight(26)
+        self._copy_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_btn.setToolTip("Copy command manually only when compositor blocks input injection")
+        self._copy_btn.setStyleSheet(
+            "QPushButton { background: #010e1a; color: #00e5ff; border: 1px solid #00e5ff; border-radius: 4px; padding: 0 8px; }"
+            "QPushButton:hover { background: rgba(0,229,255,0.18); }"
+        )
+        self._copy_btn.clicked.connect(lambda: self.copy_fallback_clicked.emit(self._last_cmd))
+        self._copy_btn.setVisible(False)
+        btn_row.addWidget(self._copy_btn)
+
+        btn_row.addStretch()
+        lay.addLayout(btn_row)
+        self.setVisible(False)
+
+    def apply_snapshot(self, snap) -> None:
+        phase = str(getattr(snap, "phase", "IDLE") or "IDLE").upper()
+        if phase == "IDLE":
+            self.setVisible(False)
+            return
+
+        self.setVisible(True)
+        cmd = str(getattr(snap, "command", "") or "")
+        self._last_cmd = cmd
+        tier = int(getattr(snap, "risk_tier", 1) or 1)
+        badge = str(getattr(snap, "risk_badge", "SAFE") or "SAFE").upper()
+        explain = str(getattr(snap, "explanation", "") or "")
+        rollback = str(getattr(snap, "rollback_note", "") or "")
+        setup_hint = str(getattr(snap, "setup_hint", "") or "")
+        typed_prev = str(getattr(snap, "typed_preview", "") or "")
+        c_typed = int(getattr(snap, "chars_typed", 0) or 0)
+        c_total = int(getattr(snap, "total_chars", 0) or 0)
+        cd = float(getattr(snap, "countdown_sec", 0.0) or 0.0)
+        retry_i = int(getattr(snap, "retry_count", 0) or 0)
+        max_r = int(getattr(snap, "max_retries", 3) or 3)
+
+        phase_txt = f"{phase} ({cd:.1f}s)" if (phase == "AWAITING ENTER" and cd > 0) else phase
+        if phase == "TYPING" and c_total > 0:
+            phase_txt = f"TYPING {c_typed}/{c_total}"
+        self._phase_pill.setText(phase_txt)
+
+        ph_colors = {
+            "DIAGNOSING": ("#00e5ff", "rgba(0,229,255,0.14)"),
+            "PLANNING": ("#00e5ff", "rgba(0,229,255,0.14)"),
+            "TYPING": ("#ffaa00", "rgba(255,170,0,0.16)"),
+            "AWAITING ENTER": ("#ffaa00", "rgba(255,170,0,0.22)"),
+            "VERIFYING": ("#00e5ff", "rgba(0,229,255,0.14)"),
+            "COMPLETED": ("#00ff88", "rgba(0,255,136,0.14)"),
+            "ABORTED": ("#ff4d6d", "rgba(255,23,68,0.20)"),
+            "FALLBACK_HUD": ("#ffaa00", "rgba(255,170,0,0.18)"),
+        }
+        p_fg, p_bg = ph_colors.get(phase, ("#00e5ff", "rgba(0,229,255,0.14)"))
+        self._phase_pill.setStyleSheet(
+            f"background: {p_bg}; color: {p_fg}; border: 1px solid {p_fg}; border-radius: 3px; padding: 2px 7px;"
+        )
+
+        if tier >= 3 or badge == "PRIVILEGED":
+            r_fg, r_bg = "#ff4d6d", "rgba(255,23,68,0.16)"
+        elif tier == 2 or badge == "STANDARD":
+            r_fg, r_bg = "#ffaa00", "rgba(255,170,0,0.14)"
+        else:
+            r_fg, r_bg = "#00ff88", "rgba(0,255,136,0.12)"
+        self._risk_badge.setText(badge)
+        self._risk_badge.setStyleSheet(
+            f"background: {r_bg}; color: {r_fg}; border: 1px solid {r_fg}; border-radius: 3px; padding: 2px 7px;"
+        )
+
+        if retry_i > 0:
+            self._retry_lbl.setText(f"RETRY {retry_i}/{max_r}")
+            self._retry_lbl.setVisible(True)
+        else:
+            self._retry_lbl.setVisible(False)
+
+        if cmd:
+            if phase == "TYPING" and typed_prev:
+                self._cmd_lbl.setText(f"$ {typed_prev}▌")
+            else:
+                self._cmd_lbl.setText(f"$ {cmd}")
+            self._cmd_lbl.setVisible(True)
+        else:
+            self._cmd_lbl.setVisible(False)
+
+        self._explain_lbl.setText(explain or "Terminal agent active.")
+
+        note_parts = []
+        if rollback and (tier >= 3 or phase in ("AWAITING ENTER", "TYPING", "FALLBACK_HUD")):
+            note_parts.append(f"Rollback: {rollback}")
+        if setup_hint and phase == "FALLBACK_HUD":
+            note_parts.append(setup_hint)
+        note_str = "\n".join(note_parts)
+        self._rollback_lbl.setText(note_str)
+        self._rollback_lbl.setVisible(bool(note_str))
+
+        is_live = phase in ("DIAGNOSING", "PLANNING", "TYPING", "AWAITING ENTER", "VERIFYING")
+        self._stop_btn.setVisible(is_live)
+        self._approve_btn.setVisible(phase == "AWAITING ENTER")
+        self._ctrlc_btn.setVisible(phase in ("TYPING", "AWAITING ENTER", "VERIFYING", "COMPLETED"))
+        self._copy_btn.setVisible(phase == "FALLBACK_HUD" and bool(cmd))
+        self._close_btn.setVisible(not is_live or phase == "AWAITING ENTER")
+
+
+class FileActionCard(QWidget):
+    """Compact HUD card shown after file creation, edit, conversion, or organization."""
+
+    open_clicked = pyqtSignal(str)
+    reveal_clicked = pyqtSignal(str)
+    undo_clicked = pyqtSignal(str, str)   # (backup_id, file_path)
+    dismiss_clicked = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FileActionCard")
+        self.setStyleSheet("""
+            QWidget#FileActionCard {
+                background: rgba(2, 16, 28, 242);
+                border: 1.5px solid #00a896;
+                border-radius: 8px;
+            }
+        """)
+        self._file_path = ""
+        self._backup_id = ""
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(5)
+
+        hdr = QHBoxLayout(); hdr.setSpacing(6)
+        self._kind_badge = QLabel("FILE CREATED")
+        self._kind_badge.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._kind_badge.setStyleSheet(
+            "background: rgba(0,255,136,0.14); color: #00ff88; border: 1px solid #00ff88; border-radius: 3px; padding: 2px 7px;"
+        )
+        hdr.addWidget(self._kind_badge)
+
+        self._name_lbl = QLabel("")
+        self._name_lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        self._name_lbl.setStyleSheet("color: #ffffff; background: transparent;")
+        hdr.addWidget(self._name_lbl, 1)
+
+        close_b = QPushButton("✕")
+        close_b.setFixedSize(20, 20)
+        close_b.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_b.setStyleSheet(
+            "QPushButton { background: transparent; color: #5a8fa8; border: 1px solid #144460; border-radius: 3px; }"
+            "QPushButton:hover { color: #ffffff; border-color: #00e5ff; }"
+        )
+        close_b.clicked.connect(self.dismiss_clicked.emit)
+        hdr.addWidget(close_b)
+        lay.addLayout(hdr)
+
+        self._path_lbl = QLabel("")
+        self._path_lbl.setWordWrap(True)
+        self._path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._path_lbl.setFont(QFont("Courier New", 7))
+        self._path_lbl.setStyleSheet("color: #7eb8cf; background: transparent;")
+        lay.addWidget(self._path_lbl)
+
+        self._summary_lbl = QLabel("")
+        self._summary_lbl.setWordWrap(True)
+        self._summary_lbl.setFont(QFont("Segoe UI", 8))
+        self._summary_lbl.setStyleSheet("color: #d0f4fc; background: transparent;")
+        lay.addWidget(self._summary_lbl)
+
+        row = QHBoxLayout(); row.setSpacing(6)
+        _btn_css = (
+            "QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {fg}; border-radius: 4px; padding: 0 10px; }}"
+            "QPushButton:hover {{ background: {hov}; color: #ffffff; }}"
+        )
+
+        self._open_btn = QPushButton("▸  OPEN FILE")
+        self._open_btn.setFixedHeight(25)
+        self._open_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._open_btn.setStyleSheet(_btn_css.format(bg="rgba(0,229,255,0.12)", fg="#00e5ff", hov="rgba(0,229,255,0.28)"))
+        self._open_btn.clicked.connect(lambda: self.open_clicked.emit(self._file_path))
+        row.addWidget(self._open_btn)
+
+        self._reveal_btn = QPushButton("📂  SHOW IN FOLDER")
+        self._reveal_btn.setFixedHeight(25)
+        self._reveal_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._reveal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reveal_btn.setStyleSheet(_btn_css.format(bg="#010e1a", fg="#88c0d0", hov="rgba(0,229,255,0.16)"))
+        self._reveal_btn.clicked.connect(lambda: self.reveal_clicked.emit(self._file_path))
+        row.addWidget(self._reveal_btn)
+
+        self._undo_btn = QPushButton("↩  UNDO EDIT")
+        self._undo_btn.setFixedHeight(25)
+        self._undo_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._undo_btn.setStyleSheet(_btn_css.format(bg="rgba(255,170,0,0.12)", fg="#ffaa00", hov="rgba(255,170,0,0.26)"))
+        self._undo_btn.clicked.connect(lambda: self.undo_clicked.emit(self._backup_id, self._file_path))
+        row.addWidget(self._undo_btn)
+
+        row.addStretch()
+        lay.addLayout(row)
+        self.setVisible(False)
+
+    def apply_event(self, ev) -> None:
+        fpath = str(getattr(ev, "file_path", "") or "")
+        if not fpath:
+            self.setVisible(False)
+            return
+        self._file_path = fpath
+        self._backup_id = str(getattr(ev, "backup_id", "") or "")
+        kind = str(getattr(ev, "action_kind", "created") or "created").upper()
+        lock_warn = str(getattr(ev, "lock_warning", "") or "")
+
+        badge_colors = {
+            "CREATED": ("#00ff88", "rgba(0,255,136,0.14)"),
+            "EDITED": ("#00e5ff", "rgba(0,229,255,0.14)"),
+            "CONVERTED": ("#38bdf8", "rgba(56,189,248,0.14)"),
+            "ORGANIZED": ("#ffaa00", "rgba(255,170,0,0.14)"),
+            "RESTORED": ("#a78bfa", "rgba(167,139,250,0.14)"),
+        }
+        fg, bg = badge_colors.get(kind, ("#00e5ff", "rgba(0,229,255,0.14)"))
+        if lock_warn:
+            fg, bg = "#ffaa00", "rgba(255,170,0,0.18)"
+
+        self._kind_badge.setText(f"FILE {kind}" + (" (LOCK SIDECAR)" if lock_warn else ""))
+        self._kind_badge.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: 1px solid {fg}; border-radius: 3px; padding: 2px 7px;"
+        )
+        self._name_lbl.setText(str(getattr(ev, "filename", "") or Path(fpath).name))
+        self._path_lbl.setText(fpath)
+        self._summary_lbl.setText(str(getattr(ev, "summary", "") or ""))
+        self._open_btn.setVisible(os.path.isfile(fpath) or os.path.isdir(fpath))
+        self._undo_btn.setVisible(kind != "RESTORED")
+        self.setVisible(True)
+
+
 class MainWindow(QMainWindow):
     _log_sig        = pyqtSignal(str)
     _state_sig      = pyqtSignal(str)
@@ -5920,6 +6400,8 @@ class MainWindow(QMainWindow):
     _pomodoro_sig       = pyqtSignal(object)            # PomodoroState
     _guard_sig          = pyqtSignal(object)            # GuardWarning
     _screen_cap_sig     = pyqtSignal(bytes, str)        # captured screenshot (bytes, mime) -> main thread
+    _term_exec_sig      = pyqtSignal(object)            # TerminalExecutionSnapshot -> HUD card
+    _file_action_sig    = pyqtSignal(object)            # FileActionEvent -> HUD file card
 
 
     def __init__(self, face_path: str):
@@ -6067,7 +6549,29 @@ class MainWindow(QMainWindow):
         self._center_split.setStretchFactor(0, 3)
         self._center_split.setStretchFactor(1, 1)
         self._center_split.setCollapsible(0, False)
-        body.addWidget(self._center_split, stretch=5)
+
+        self._term_exec_card = TerminalExecutionCard()
+        self._term_exec_card.abort_clicked.connect(self._on_term_abort_clicked)
+        self._term_exec_card.approve_clicked.connect(self._on_term_approve_clicked)
+        self._term_exec_card.ctrl_c_clicked.connect(self._on_term_ctrlc_clicked)
+        self._term_exec_card.dismiss_clicked.connect(self._on_term_dismiss_clicked)
+        self._term_exec_card.copy_fallback_clicked.connect(self._on_term_copy_fallback)
+
+        center_wrap = QWidget()
+        center_wrap.setStyleSheet("background: transparent; border: none;")
+        center_lay = QVBoxLayout(center_wrap)
+        center_lay.setContentsMargins(0, 0, 0, 0)
+        center_lay.setSpacing(6)
+        center_lay.addWidget(self._center_split, stretch=1)
+        center_lay.addWidget(self._term_exec_card, stretch=0)
+
+        self._file_action_card = FileActionCard()
+        self._file_action_card.open_clicked.connect(self._on_file_card_open)
+        self._file_action_card.reveal_clicked.connect(self._on_file_card_reveal)
+        self._file_action_card.undo_clicked.connect(self._on_file_card_undo)
+        self._file_action_card.dismiss_clicked.connect(lambda: self._file_action_card.setVisible(False))
+        center_lay.addWidget(self._file_action_card, stretch=0)
+        body.addWidget(center_wrap, stretch=5)
 
         self._right_panel = self._build_right_panel()
         body.addWidget(self._right_panel, stretch=0)
@@ -6155,6 +6659,12 @@ class MainWindow(QMainWindow):
         self._pomodoro_sig.connect(self._on_pomodoro_update)
         self._guard_sig.connect(self._on_guard_warning)
         self._screen_cap_sig.connect(self._set_captured_image)
+        self._term_exec_sig.connect(self._on_terminal_exec_update)
+        self._file_action_sig.connect(self._on_file_action_update)
+
+        self._kill_shortcut = None
+        self._init_terminal_agent_wiring()
+        self._init_workspace_card_wiring()
 
         try:
             from core.subsystem_health import get_health_tracker
@@ -6540,6 +7050,29 @@ class MainWindow(QMainWindow):
         try:
             from core.protocols import get_protocol_manager
             get_protocol_manager().stop()
+        except Exception:
+            pass
+        try:
+            from core.kill_switch import get_kill_switch
+            ks = get_kill_switch()
+            if getattr(self, "_ks_log_cb", None) is not None:
+                ks.unregister_log_callback(self._ks_log_cb)
+                self._ks_log_cb = None
+            ks.stop_listener()
+        except Exception:
+            pass
+        try:
+            from core.terminal_agent import get_terminal_agent
+            if getattr(self, "_term_agent_cb", None) is not None:
+                get_terminal_agent().unsubscribe(self._term_agent_cb)
+                self._term_agent_cb = None
+        except Exception:
+            pass
+        try:
+            from core.workspace_engine import unsubscribe_file_events
+            if getattr(self, "_file_event_cb", None) is not None:
+                unsubscribe_file_events(self._file_event_cb)
+                self._file_event_cb = None
         except Exception:
             pass
         if self._gesture_tracker:
@@ -7923,6 +8456,14 @@ class MainWindow(QMainWindow):
             self._toggle_gestures(False)
 
     def _on_escape_pressed(self):
+        try:
+            from core.kill_switch import get_kill_switch
+            ks = get_kill_switch()
+            if ks.notify_escape_press():
+                self.hud.show_gesture_feedback("■ EXECUTION ABORTED BY PILOT")
+                return
+        except Exception:
+            pass
         if getattr(self, "_gesture_tracker", None):
             self._emergency_stop_gestures()
         if hasattr(self, '_fullscreen_news_modal') and self._fullscreen_news_modal.isVisible():
@@ -8804,6 +9345,7 @@ class MainWindow(QMainWindow):
         ov.on_sound_cues_toggled = self._sync_cues_state
         ov.on_hotkey_changed = self._update_global_hotkey
         ov.on_protocol_selected = self._set_protocol_mode
+        ov.on_terminal_config_changed = self._update_terminal_settings
         ov.saved.connect(self._apply_name_update)
         ov.show()
         ov.raise_()
@@ -9378,6 +9920,165 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    # ── Smart Terminal, Live Typing & Emergency Kill Switch Wiring ──────────
+
+    def _init_terminal_agent_wiring(self):
+        try:
+            from core.kill_switch import get_kill_switch
+            from core.terminal_agent import get_terminal_agent
+
+            ks = get_kill_switch()
+            self._ks_log_cb = lambda msg: self._log_sig.emit(f"SYS: {msg}")
+            ks.register_log_callback(self._ks_log_cb)
+            ks.start_listener()
+            self._register_kill_shortcut(ks.kill_hotkey)
+
+            agent = get_terminal_agent()
+            self._term_agent_cb = lambda snap: self._term_exec_sig.emit(snap)
+            agent.subscribe(self._term_agent_cb)
+        except Exception as exc:
+            print(f"[TerminalAgent] HUD wiring note: {exc}")
+
+    def _register_kill_shortcut(self, chord: str):
+        try:
+            from core.hotkey import normalize_qt_hotkey
+            qt_seq = normalize_qt_hotkey(chord)
+            if self._kill_shortcut is not None:
+                self._kill_shortcut.setEnabled(False)
+                self._kill_shortcut.deleteLater()
+            sc = QShortcut(QKeySequence(qt_seq), self)
+            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            sc.activated.connect(self._on_term_abort_clicked)
+            self._kill_shortcut = sc
+        except Exception:
+            pass
+
+    def _update_terminal_settings(self, kill_hotkey: str):
+        try:
+            from core.kill_switch import get_kill_switch
+            ks = get_kill_switch()
+            ks.update_hotkey(kill_hotkey)
+            self._register_kill_shortcut(kill_hotkey)
+            self._log.append_log(f"SYS: Smart Terminal settings updated (Abort chord: {kill_hotkey}).")
+        except Exception:
+            pass
+
+    def _on_terminal_exec_update(self, snap):
+        if hasattr(self, "_term_exec_card"):
+            self._term_exec_card.apply_snapshot(snap)
+
+    def _on_term_abort_clicked(self):
+        try:
+            from core.terminal_agent import get_terminal_agent
+            get_terminal_agent().abort("HUD ABORT / STOP")
+            self.hud.show_gesture_feedback("■ EXECUTION ABORTED BY PILOT")
+        except Exception:
+            pass
+
+    def _on_term_approve_clicked(self):
+        try:
+            from core.terminal_agent import get_terminal_agent
+            threading.Thread(
+                target=get_terminal_agent().approve_enter,
+                daemon=True,
+                name="bt-term-approve",
+            ).start()
+        except Exception:
+            pass
+
+    def _on_term_ctrlc_clicked(self):
+        try:
+            from core.terminal_agent import get_terminal_agent
+            def _worker():
+                msg = get_terminal_agent().send_ctrl_c()
+                self._log_sig.emit(f"SYS: {msg}")
+            threading.Thread(target=_worker, daemon=True, name="bt-term-ctrlc").start()
+        except Exception:
+            pass
+
+    def _on_term_dismiss_clicked(self):
+        try:
+            from core.terminal_agent import get_terminal_agent
+            get_terminal_agent().dismiss_card()
+        except Exception:
+            pass
+
+    def _on_term_copy_fallback(self, cmd: str):
+        if not cmd:
+            return
+        try:
+            from core.platform import get_platform_adapter
+            if get_platform_adapter().set_clipboard_text(cmd):
+                self._log.append_log("SYS: Fallback command copied to clipboard by Pilot request.")
+        except Exception:
+            pass
+
+    # ── Productivity File Action Card Wiring ─────────────────────────────────
+
+    def _init_workspace_card_wiring(self):
+        try:
+            from core.workspace_engine import subscribe_file_events
+            self._file_event_cb = lambda ev: self._file_action_sig.emit(ev)
+            subscribe_file_events(self._file_event_cb)
+        except Exception as exc:
+            print(f"[WorkspaceCard] Wiring note: {exc}")
+
+    def _on_file_action_update(self, ev):
+        if hasattr(self, "_file_action_card"):
+            self._file_action_card.apply_event(ev)
+
+    def _on_file_card_open(self, path: str):
+        if not path:
+            return
+        def _worker():
+            try:
+                from core.cross_app_bridge import open_in_default_app
+                res = open_in_default_app(path)
+                self._log_sig.emit(f"SYS: {res.get('message', 'Opened file.')}")
+            except Exception as exc:
+                self._log_sig.emit(f"ERR: Open failed: {exc}")
+        threading.Thread(target=_worker, daemon=True, name="bt-open-file").start()
+
+    def _on_file_card_reveal(self, path: str):
+        if not path:
+            return
+        def _worker():
+            try:
+                from core.cross_app_bridge import show_in_folder
+                res = show_in_folder(path)
+                self._log_sig.emit(f"SYS: {res.get('message', 'Revealed in folder.')}")
+            except Exception as exc:
+                self._log_sig.emit(f"ERR: Reveal failed: {exc}")
+        threading.Thread(target=_worker, daemon=True, name="bt-reveal-file").start()
+
+    def _on_file_card_undo(self, backup_id: str, path: str):
+        def _worker():
+            try:
+                from core.undo import undo_last
+                from core.workspace_engine import FileActionEvent, emit_file_event
+                from core.workspace_safety import restore_backup
+
+                ok = False
+                msg = ""
+                if backup_id:
+                    ok, msg = restore_backup(backup_id)
+                if not ok:
+                    msg = undo_last()
+                    ok = not msg.startswith(("There is nothing", "Could not undo"))
+
+                self._log_sig.emit(("SYS: " if ok else "ERR: ") + msg)
+                if ok and path:
+                    emit_file_event(FileActionEvent(
+                        file_path=path,
+                        filename=Path(path).name,
+                        action_kind="restored",
+                        summary=msg,
+                        backup_id="",
+                    ))
+            except Exception as exc:
+                self._log_sig.emit(f"ERR: Undo failed: {exc}")
+        threading.Thread(target=_worker, daemon=True, name="bt-undo-file").start()
+
     def _send(self):
         txt = self._input.text().strip()
         ctx = self._pending_context
@@ -9456,6 +10157,7 @@ class MainWindow(QMainWindow):
         self._ready = True
         if self._overlay:
             self._overlay.hide()
+            self._overlay.deleteLater()
             self._overlay = None
         self._apply_state("LISTENING")
         self._assistant_name = _read_full_config().get("assistant_name", "BT-7274") or "BT-7274"
@@ -9596,7 +10298,7 @@ class BTUI:
     def show_confirm(self, title: str, detail: str) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
         handlers running in executor threads, so it goes through a signal."""
-        self._win._confirm_sig.emit(str(title)[:120], str(detail)[:300])
+        self._win._confirm_sig.emit(str(title)[:140], str(detail)[:2500])
 
     def hide_confirm(self) -> None:
         """Thread-safe: take the gate down."""

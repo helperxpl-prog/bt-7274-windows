@@ -76,6 +76,11 @@ if _IS_MAC:
         _CG.CGEventSetFlags.restype = None
         _CG.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
 
+        _CG.CGEventKeyboardSetUnicodeString.restype = None
+        _CG.CGEventKeyboardSetUnicodeString.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_uint16)
+        ]
+
         _CG.CGEventPost.restype = None
         _CG.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
 
@@ -293,6 +298,36 @@ def send_hotkey(key_code: int, flags: int = 0) -> bool:
     return False
 
 
+def type_unicode_char(ch: str) -> bool:
+    """Type a single Unicode character natively via Quartz CGEventKeyboardSetUnicodeString (zero clipboard)."""
+    if not ch or not _IS_MAC or _CG is None:
+        return False
+    try:
+        raw = ch.encode("utf-16-le")
+        u16_count = len(raw) // 2
+        buf = (ctypes.c_uint16 * u16_count).from_buffer_copy(raw)
+        down = _CG.CGEventCreateKeyboardEvent(None, 0, True)
+        up = _CG.CGEventCreateKeyboardEvent(None, 0, False)
+        if not down or not up:
+            if down:
+                _CG.CFRelease(down)
+            if up:
+                _CG.CFRelease(up)
+            return False
+        _CG.CGEventKeyboardSetUnicodeString(down, u16_count, buf)
+        _CG.CGEventKeyboardSetUnicodeString(up, u16_count, buf)
+        _CG.CGEventSetFlags(down, 0)
+        _CG.CGEventSetFlags(up, 0)
+        _CG.CGEventPost(kCGHIDEventTap, down)
+        _CG.CGEventPost(kCGHIDEventTap, up)
+        _CG.CFRelease(down)
+        _CG.CFRelease(up)
+        return True
+    except Exception as e:
+        log.debug(f"CoreGraphics unicode char failed: {e}")
+        return False
+
+
 def send_command_tab() -> bool:
     """Trigger macOS Command+Tab application switcher."""
     try:
@@ -367,6 +402,15 @@ def emergency_release() -> None:
     """Immediately release held mouse buttons and clear modifier flags on macOS."""
     send_mouse_up()
     if _IS_MAC and _CG:
+        try:
+            for vk in (KEY_COMMAND, KEY_SHIFT, KEY_OPTION, KEY_CONTROL, 54, 60, 61, 62):
+                ev = _CG.CGEventCreateKeyboardEvent(None, vk, False)
+                if ev:
+                    _CG.CGEventSetFlags(ev, 0)
+                    _CG.CGEventPost(kCGHIDEventTap, ev)
+                    _CG.CFRelease(ev)
+        except Exception:
+            pass
         try:
             cx, cy = get_cursor_position()
             pt = CGPoint(cx, cy)

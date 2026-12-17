@@ -190,6 +190,13 @@ def _cooling(model: str) -> bool:
         return False
 
 
+def invalidate_cache() -> None:
+    """Clear the cached Gemini key so updated credentials take effect immediately."""
+    global _cached_key
+    with _key_lock:
+        _cached_key = None
+
+
 def api_key(refresh: bool = False) -> str:
     """The Gemini key from secrets store / api_keys.json / env. Cached; never raises."""
     global _cached_key
@@ -198,11 +205,11 @@ def api_key(refresh: bool = False) -> str:
             return _cached_key
         try:
             from memory.config_manager import get_gemini_key
-            _cached_key = str(get_gemini_key() or "")
+            _cached_key = str(get_gemini_key() or "").strip()
         except Exception:
             try:
                 data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
-                _cached_key = str(data.get("gemini_api_key") or "")
+                _cached_key = str(data.get("gemini_api_key") or "").strip()
             except Exception:
                 _cached_key = ""
         return _cached_key

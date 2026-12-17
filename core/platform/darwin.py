@@ -623,3 +623,166 @@ class DarwinPlatformAdapter(PlatformAdapter):
         esc = text.replace("\\", "\\\\").replace('"', '\\"')
         ok, out = self._osascript(f'tell application "System Events" to keystroke "{esc}"', timeout=4.0)
         return ActionResult(ok, "Typed text." if ok else f"type_text failed: {out}")
+
+    # ── Native Terminal & Per-Character Live Typing (macOS) ───────────────────
+
+    def detect_terminals(self) -> list[dict[str, str]]:
+        cands = [
+            ("iTerm2", "iTerm2", "/Applications/iTerm.app"),
+            ("Terminal", "Terminal.app", "/System/Applications/Utilities/Terminal.app"),
+            ("Terminal", "Terminal.app", "/Applications/Utilities/Terminal.app"),
+        ]
+        found: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for tid, label, bundle in cands:
+            if tid in seen:
+                continue
+            if Path(bundle).exists():
+                seen.add(tid)
+                found.append({"id": tid, "name": label, "bin": bundle})
+        if not found:
+            found.append({"id": "Terminal", "name": "Terminal.app", "bin": "Terminal"})
+        return found
+
+    def get_typing_diagnostics(self) -> dict[str, object]:
+        trusted = False
+        try:
+            from core import mac_input
+            trusted = mac_input.is_accessibility_trusted()
+        except Exception:
+            pass
+        if sys.platform != "darwin":
+            return {
+                "ready": False,
+                "backend": "mock_quartz",
+                "message": "macOS Quartz live typing only runs on darwin.",
+                "setup_hint": "",
+            }
+        if trusted:
+            return {
+                "ready": True,
+                "backend": "quartz_cgevent",
+                "message": "macOS Quartz CGEvent Unicode typing ready (Accessibility trusted).",
+                "setup_hint": "",
+            }
+        return {
+            "ready": False,
+            "backend": "quartz_blocked",
+            "message": "macOS Accessibility permission missing for live keystroke injection.",
+            "setup_hint": "Enable BT-7274 in System Settings -> Privacy & Security -> Accessibility.",
+        }
+
+    def launch_terminal(
+        self,
+        working_dir: Optional[str] = None,
+        preferred: str = "",
+        shell: str = "",
+        title: str = "BT-7274 // Ops Terminal",
+    ) -> ActionResult:
+        cwd = str(Path(working_dir).expanduser()) if working_dir else str(Path.home())
+        if not os.path.isdir(cwd):
+            cwd = str(Path.home())
+
+        terms = self.detect_terminals()
+        app_target = terms[0]["name"] if terms else "Terminal"
+        if preferred:
+            pref = preferred.strip().lower()
+            for t in terms:
+                if pref in t["id"].lower() or pref in t["name"].lower():
+                    app_target = t["id"]
+                    break
+
+        if shutil.which("open"):
+            ok, out = self._run(["open", "-a", app_target.replace(".app", ""), cwd], timeout=5.0)
+            if ok:
+                return ActionResult(
+                    True,
+                    f"Launched {app_target}.",
+                    data={"terminal": app_target, "title": title, "cwd": cwd},
+                )
+        ok, out = self._osascript(f'tell application "{app_target.replace(".app", "")}" to activate', timeout=4.0)
+        return ActionResult(
+            ok,
+            f"Activated {app_target}." if ok else f"Failed to launch {app_target}: {out}",
+            data={"terminal": app_target, "title": title, "cwd": cwd},
+        )
+
+    def focus_terminal(self, target_title: str = "", preferred: str = "") -> ActionResult:
+        wins = self.list_windows()
+        pref_low = (preferred or "").strip().lower()
+        term_keys = ["iterm2", "iterm", "terminal"]
+        if pref_low:
+            term_keys.insert(0, pref_low)
+
+        chosen: Optional[ActiveWindowInfo] = None
+        if target_title:
+            tq = target_title.strip().lower()
+            for w in wins:
+                if tq in (w.title or "").lower():
+                    chosen = w
+                    break
+
+        if chosen is None:
+            for w in wins:
+                hay = f"{w.app_name} {w.title}".lower()
+                if any(k in hay for k in term_keys):
+                    chosen = w
+                    break
+
+        if chosen is None:
+            return ActionResult(False, "No open macOS terminal window found.")
+
+        safe = (chosen.app_name or "Terminal").replace('"', "")
+        ok, out = self._osascript(f'tell application "{safe}" to activate', timeout=3.0)
+        return ActionResult(ok, f"Focused {safe}." if ok else f"Could not focus {safe}: {out}", data=chosen)
+
+    def type_char(self, ch: str) -> ActionResult:
+        if not ch:
+            return ActionResult(True, "Empty char.")
+        try:
+            from core import mac_input
+            if ch in ("\n", "\r"):
+                if mac_input.send_hotkey(mac_input.KEY_RETURN, 0):
+                    return ActionResult(True, "Sent Return.")
+            elif ch == "\t":
+                if mac_input.send_hotkey(mac_input.KEY_TAB, 0):
+                    return ActionResult(True, "Sent Tab.")
+            elif mac_input.type_unicode_char(ch):
+                return ActionResult(True, "Typed char via Quartz.")
+        except Exception as exc:
+            log.debug("mac_input type_char fallback: %s", exc)
+
+        if ch in ("\n", "\r"):
+            ok, out = self._osascript('tell application "System Events" to key code 36', timeout=1.5)
+            return ActionResult(ok, "Sent Return." if ok else out)
+        if ch == "\t":
+            ok, out = self._osascript('tell application "System Events" to key code 48', timeout=1.5)
+            return ActionResult(ok, "Sent Tab." if ok else out)
+        esc = ch.replace("\\", "\\\\").replace('"', '\\"')
+        ok, out = self._osascript(f'tell application "System Events" to keystroke "{esc}"', timeout=1.5)
+        return ActionResult(ok, "Typed char." if ok else f"type_char failed: {out}")
+
+    def release_modifiers(self) -> ActionResult:
+        try:
+            from core import mac_input
+            mac_input.emergency_release()
+        except Exception:
+            pass
+        return ActionResult(True, "Released macOS modifier keys.")
+
+    def open_file_default(self, path: str | Path) -> ActionResult:
+        p = Path(path).expanduser().resolve()
+        if not p.exists():
+            return ActionResult(False, f"File not found: {p}")
+        if shutil.which("open"):
+            ok, out = self._run(["open", str(p)], timeout=5.0)
+            return ActionResult(ok, f"Opened {p.name}." if ok else f"Open failed: {out}")
+        return ActionResult(False, "macOS `open` tool unavailable.")
+
+    def reveal_in_folder(self, path: str | Path) -> ActionResult:
+        p = Path(path).expanduser().resolve()
+        if shutil.which("open"):
+            cmd = ["open", "-R", str(p)] if p.is_file() else ["open", str(p if p.is_dir() else p.parent)]
+            ok, out = self._run(cmd, timeout=5.0)
+            return ActionResult(ok, f"Revealed {p.name} in Finder." if ok else f"Reveal failed: {out}")
+        return ActionResult(False, "macOS `open` tool unavailable.")

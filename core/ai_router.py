@@ -223,6 +223,7 @@ def test_provider_connection(
     defaults = PROVIDER_DEFAULTS.get(p, PROVIDER_DEFAULTS["openai_compatible"])
     url = (base_url or defaults["base_url"]).strip().rstrip("/")
     chosen_model = (model or defaults["model"]).strip()
+    api_key = (api_key or "").replace("\r", "").replace("\n", "").strip().strip('"').strip("'").strip()
     t0 = time.monotonic()
 
     if p == "gemini":
@@ -232,7 +233,7 @@ def test_provider_connection(
                 provider=p,
                 latency_ms=0,
                 message="Missing Gemini API key.",
-                diagnostic="Enter a Google AI Studio key (AIza...) or switch to a local server.",
+                diagnostic="Enter a Google AI Studio key or switch to a local server.",
             )
         try:
             from google import genai
@@ -262,8 +263,16 @@ def test_provider_connection(
             latency = int((time.monotonic() - t0) * 1000)
             err = str(exc)
             low = err.lower()
-            if "api_key_invalid" in low or "api key not valid" in low or "400" in err or "401" in err or "403" in err:
-                diag = "Gemini API key was rejected. Ensure it is copied cleanly with no extra spaces or HTTP referer restriction."
+            if (
+                "api_key_invalid" in low
+                or "api key not valid" in low
+                or "api key expired" in low
+                or "unauthenticated" in low
+                or "permission_denied" in low
+                or "401" in err
+                or "403" in err
+            ):
+                diag = f"Gemini authentication rejected ({err[:180]}). Ensure the key is active cleanly with no HTTP referer restriction."
             elif "429" in err or "resource_exhausted" in low:
                 diag = "Gemini quota exhausted (429). Try again shortly or pick another backend."
             elif "timed out" in low or "timeout" in low or "getaddrinfo" in low:

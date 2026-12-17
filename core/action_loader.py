@@ -54,6 +54,19 @@ def _opt_upper(value, allowed: tuple[str, ...]) -> Optional[str]:
     return v if v in allowed else None
 
 
+def sanitize_tool_schema(node):
+    """Ensure nested ARRAY schemas always declare `items` for strict Gemini Live validation."""
+    if isinstance(node, dict):
+        out = {k: sanitize_tool_schema(v) for k, v in node.items()}
+        t = str(out.get("type") or "").upper()
+        if t == "ARRAY" and "items" not in out:
+            out["items"] = {"type": "STRING"}
+        return out
+    if isinstance(node, list):
+        return [sanitize_tool_schema(v) for v in node]
+    return node
+
+
 @dataclass
 class ActionRecord:
     name: str
@@ -121,16 +134,15 @@ def _call_handler(fn: Callable, parameters: dict, ctx: dict) -> str:
     return fn(parameters=parameters, **kwargs)
 
 
-def _validate(module, filename: str) -> ActionRecord:
-    """Returns an ActionRecord; .valid=False + .error set on any problem. Never raises."""
-    tool = getattr(module, "TOOL", None)
+def _validate_tool_dict(tool, fallback_name: str, filename: str) -> ActionRecord:
+    """Validate one TOOL specification dict without raising."""
     if not isinstance(tool, dict):
-        return ActionRecord(name=Path(filename).stem, file=filename,
-                            error="No module-level TOOL dict (not a discoverable action).")
+        return ActionRecord(name=fallback_name, file=filename,
+                            error="TOOL entry must be a dict.")
 
     name = tool.get("name")
     if not isinstance(name, str) or not _NAME_RE.match(name):
-        return ActionRecord(name=str(name or Path(filename).stem), file=filename,
+        return ActionRecord(name=str(name or fallback_name), file=filename,
                             error="TOOL['name'] missing or not a valid identifier.")
 
     description = tool.get("description")
@@ -142,6 +154,7 @@ def _validate(module, filename: str) -> ActionRecord:
     if not isinstance(parameters, dict) or parameters.get("type") != "OBJECT":
         return ActionRecord(name=name, file=filename,
                             error="TOOL['parameters'] must be a dict with \"type\": \"OBJECT\".")
+    parameters = sanitize_tool_schema(parameters)
 
     handler = tool.get("handler")
     if not callable(handler):
@@ -152,6 +165,15 @@ def _validate(module, filename: str) -> ActionRecord:
                         handler=handler, file=filename, valid=True, error="",
                         behavior=_opt_upper(tool.get("behavior"), _BEHAVIORS),
                         scheduling=_opt_upper(tool.get("scheduling"), _SCHEDULING))
+
+
+def _validate(module, filename: str) -> ActionRecord:
+    """Returns an ActionRecord; .valid=False + .error set on any problem. Never raises."""
+    tool = getattr(module, "TOOL", None)
+    if not isinstance(tool, dict):
+        return ActionRecord(name=Path(filename).stem, file=filename,
+                            error="No module-level TOOL dict (not a discoverable action).")
+    return _validate_tool_dict(tool, Path(filename).stem, filename)
 
 
 def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
@@ -195,8 +217,8 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
             "computer_control", "computer_settings", "desktop", "dev_agent",
             "file_controller", "file_processor", "flight_finder", "game_updater",
             "open_app", "proactive", "protocol_control", "reminder", "screen_processor",
-            "send_message", "system_monitor", "weather_report", "web_search",
-            "youtube_video",
+            "send_message", "system_monitor", "terminal_agent", "weather_report",
+            "web_search", "workspace_tools", "youtube_video",
         ]
         for modname in known_actions:
             full = f"actions.{modname}"
@@ -223,30 +245,35 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
                 else:
                     module = importlib.import_module(module_name)
 
-            if getattr(module, "TOOL", None) is None:
+            raw_tools = getattr(module, "TOOLS", None)
+            raw_tool = getattr(module, "TOOL", None)
+            if raw_tools is None and raw_tool is None:
                 continue   # not an action file — a helper/capture-only module
 
-            rec = _validate(module, file_repr)
+            specs = list(raw_tools) if isinstance(raw_tools, (list, tuple)) else [raw_tool]
+            for idx_s, tspec in enumerate(specs):
+                rec = _validate_tool_dict(tspec, f"{stem}_{idx_s}", file_repr)
+                if rec.valid and rec.name in reserved:
+                    rec = ActionRecord(name=rec.name, file=file_repr,
+                                       error=f"Name '{rec.name}' collides with a reserved core tool — rejected.")
+                elif rec.valid and rec.name in valid:
+                    other = valid[rec.name].file
+                    rec = ActionRecord(name=rec.name, file=file_repr,
+                                       error=f"Name '{rec.name}' already used by action '{other}' — rejected.")
 
-            if rec.valid and rec.name in reserved:
-                rec = ActionRecord(name=rec.name, file=file_repr,
-                                   error=f"Name '{rec.name}' collides with a reserved core tool — rejected.")
-            elif rec.valid and rec.name in valid:
-                other = valid[rec.name].file
-                rec = ActionRecord(name=rec.name, file=file_repr,
-                                   error=f"Name '{rec.name}' already used by action '{other}' — rejected.")
+                all_records.append(rec)
+                if rec.valid:
+                    valid[rec.name] = rec
+                    logger(f"Action loaded: {rec.name} ({file_repr})")
+                else:
+                    logger(f"Action rejected: {file_repr} — {rec.error}")
+            continue
 
         except Exception as e:
             rec = ActionRecord(name=stem, file=file_repr,
                                error=f"Failed to load: {e}")
             traceback.print_exc()
-
-        all_records.append(rec)
-        if rec.valid:
-            valid[rec.name] = rec
-            logger(f"Action loaded: {rec.name} ({file_repr})")
-        else:
-            # Only log a rejection if the file actually tried to be an action.
+            all_records.append(rec)
             logger(f"Action rejected: {file_repr} — {rec.error}")
 
     registry = ActionRegistry(valid, logger)

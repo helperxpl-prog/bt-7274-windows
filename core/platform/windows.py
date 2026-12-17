@@ -1118,3 +1118,190 @@ class WindowsPlatformAdapter(PlatformAdapter):
             return ActionResult(True, f"Typed {len(text)} chars.")
         except Exception as exc:
             return ActionResult(False, f"type_text failed: {exc}")
+
+    # ── Native Terminal & Per-Character Live Typing (Win32) ───────────────────
+
+    def detect_terminals(self) -> list[dict[str, str]]:
+        cands = [
+            ("wt", "Windows Terminal", "wt.exe"),
+            ("pwsh", "PowerShell 7+", "pwsh.exe"),
+            ("powershell", "Windows PowerShell", "powershell.exe"),
+            ("cmd", "Command Prompt", "cmd.exe"),
+        ]
+        found: list[dict[str, str]] = []
+        for tid, label, exe in cands:
+            path = shutil.which(tid) or shutil.which(exe)
+            if path:
+                found.append({"id": tid, "name": label, "bin": path})
+        return found
+
+    def get_typing_diagnostics(self) -> dict[str, object]:
+        ready = (sys.platform == "win32")
+        return {
+            "ready": ready,
+            "backend": "win32_sendinput" if ready else "mock_win32",
+            "message": (
+                "Windows Win32 SendInput (KEYEVENTF_UNICODE) ready."
+                if ready
+                else "Windows SendInput only executes on win32."
+            ),
+            "setup_hint": "",
+        }
+
+    def launch_terminal(
+        self,
+        working_dir: Optional[str] = None,
+        preferred: str = "",
+        shell: str = "",
+        title: str = "BT-7274 // Ops Terminal",
+    ) -> ActionResult:
+        cwd = str(Path(working_dir).expanduser()) if working_dir else os.getcwd()
+        if not os.path.isdir(cwd):
+            cwd = str(Path.home())
+
+        terms = self.detect_terminals()
+        if preferred:
+            pref = preferred.strip().lower().replace(".exe", "")
+            pref_bin = shutil.which(pref) or shutil.which(f"{pref}.exe")
+            if pref_bin:
+                terms = [{"id": pref, "name": pref, "bin": pref_bin}] + [t for t in terms if t["id"] != pref]
+
+        if not terms:
+            return ActionResult(False, "No Windows terminal binary found (wt.exe, pwsh.exe, powershell.exe, cmd.exe).")
+
+        chosen = terms[0]
+        tid = chosen["id"]
+        tbin = chosen["bin"]
+        shell_bin = (
+            shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+            if not shell else shell
+        )
+
+        if tid == "wt":
+            cmd = [tbin, "-w", "0", "nt", "--title", title, "-d", cwd]
+            if shell_bin:
+                cmd.append(shell_bin)
+        elif tid in ("pwsh", "powershell"):
+            cmd = [tbin, "-NoExit"]
+        else:
+            cmd = [tbin, "/K"]
+
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd)
+            return ActionResult(
+                True,
+                f"Launched {chosen['name']} (PID {proc.pid}).",
+                data={"pid": proc.pid, "terminal": tid, "title": title, "cwd": cwd},
+            )
+        except Exception as exc:
+            return ActionResult(False, f"Failed to launch {tid}: {exc}")
+
+    def focus_terminal(self, target_title: str = "", preferred: str = "") -> ActionResult:
+        wins = self.list_windows()
+        term_keys = ["windows terminal", "windowsterminal", "cascadia", "pwsh", "powershell", "cmd.exe", "consolewindowclass", "bt-7274 // ops terminal"]
+        if preferred:
+            term_keys.insert(0, preferred.strip().lower())
+
+        chosen: Optional[ActiveWindowInfo] = None
+        if target_title:
+            tq = target_title.strip().lower()
+            for w in wins:
+                if tq in (w.title or "").lower():
+                    chosen = w
+                    break
+
+        if chosen is None:
+            for w in wins:
+                hay = f"{w.title} {w.app_name} {w.class_name}".lower()
+                if any(k in hay for k in term_keys):
+                    chosen = w
+                    break
+
+        if chosen is None or not chosen.window_id:
+            return ActionResult(False, "No open Windows terminal found.")
+
+        ok = self._focus_hwnd(int(chosen.window_id))
+        return ActionResult(
+            ok,
+            f"Focused '{chosen.title}'." if ok else f"Could not focus '{chosen.title}'.",
+            data=chosen,
+        )
+
+    def type_char(self, ch: str) -> ActionResult:
+        if not ch:
+            return ActionResult(True, "Empty char.")
+        if ch in ("\n", "\r"):
+            if sys.platform == "win32":
+                try:
+                    KEYEVENTF_KEYUP = 0x0002
+                    self._win32_send_inputs([(0x0D, 0, 0), (0x0D, 0, KEYEVENTF_KEYUP)])
+                    return ActionResult(True, "Sent Enter.")
+                except Exception as exc:
+                    return ActionResult(False, f"SendInput Enter failed: {exc}")
+            return self.send_keys("enter")
+
+        if ch == "\t":
+            if sys.platform == "win32":
+                try:
+                    KEYEVENTF_KEYUP = 0x0002
+                    self._win32_send_inputs([(0x09, 0, 0), (0x09, 0, KEYEVENTF_KEYUP)])
+                    return ActionResult(True, "Sent Tab.")
+                except Exception as exc:
+                    return ActionResult(False, f"SendInput Tab failed: {exc}")
+            return self.send_keys("tab")
+
+        if sys.platform == "win32":
+            try:
+                KEYEVENTF_UNICODE = 0x0004
+                KEYEVENTF_KEYUP = 0x0002
+                raw = ch.encode("utf-16-le")
+                events: list[tuple[int, int, int]] = []
+                for idx in range(0, len(raw), 2):
+                    code_unit = int.from_bytes(raw[idx:idx + 2], "little")
+                    events.append((0, code_unit, KEYEVENTF_UNICODE))
+                    events.append((0, code_unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+                self._win32_send_inputs(events)
+                return ActionResult(True, "Typed char.")
+            except Exception as exc:
+                return ActionResult(False, f"Win32 SendInput unicode failed: {exc}")
+
+        return ActionResult(False, "Win32 SendInput unavailable off Windows.")
+
+    def release_modifiers(self) -> ActionResult:
+        if sys.platform == "win32":
+            try:
+                KEYEVENTF_EXTENDEDKEY = 0x0001
+                KEYEVENTF_KEYUP = 0x0002
+                mod_vks = [
+                    (0x10, 0), (0xA0, 0), (0xA1, 0),
+                    (0x11, 0), (0xA2, 0), (0xA3, KEYEVENTF_EXTENDEDKEY),
+                    (0x12, 0), (0xA4, 0), (0xA5, KEYEVENTF_EXTENDEDKEY),
+                    (0x5B, KEYEVENTF_EXTENDEDKEY), (0x5C, KEYEVENTF_EXTENDEDKEY),
+                ]
+                events = [(vk, 0, flags | KEYEVENTF_KEYUP) for vk, flags in mod_vks]
+                self._win32_send_inputs(events)
+                return ActionResult(True, "Released Windows modifier keys.")
+            except Exception as exc:
+                return ActionResult(False, f"release_modifiers failed: {exc}")
+        return ActionResult(True, "Modifiers released.")
+
+    def open_file_default(self, path: str | Path) -> ActionResult:
+        p = Path(path).expanduser().resolve()
+        if not p.exists():
+            return ActionResult(False, f"File not found: {p}")
+        if sys.platform == "win32" and self._startfile(str(p)):
+            return ActionResult(True, f"Opened {p.name}.")
+        return ActionResult(False, f"Could not open {p.name} on Windows.")
+
+    def reveal_in_folder(self, path: str | Path) -> ActionResult:
+        p = Path(path).expanduser().resolve()
+        explorer = shutil.which("explorer") or "explorer.exe"
+        try:
+            if p.is_file():
+                subprocess.Popen([explorer, f"/select,{p}"])
+                return ActionResult(True, f"Revealed {p.name} in File Explorer.")
+            target_dir = p if p.is_dir() else p.parent
+            subprocess.Popen([explorer, str(target_dir)])
+            return ActionResult(True, f"Opened {target_dir} in File Explorer.")
+        except Exception as exc:
+            return ActionResult(False, f"Failed revealing in Explorer: {exc}")
