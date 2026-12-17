@@ -66,22 +66,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
 import time
 import threading
 from pathlib import Path
 
-if getattr(sys, "frozen", False):
-    _BASE = Path(sys.executable).parent
-else:
-    _BASE = Path(__file__).resolve().parent.parent
+from core.paths import get_api_keys_path, get_project_root
 
-try:
-    from memory.config_manager import get_api_keys_path
-    _KEY_FILE = get_api_keys_path()
-except Exception:
-    _KEY_FILE = _BASE / "config" / "api_keys.json"
+_BASE = get_project_root()
+_KEY_FILE = get_api_keys_path()
 
 # Ladders, tried left to right. Change a model HERE and the whole app follows.
 FAST = "fast"      # short classification, extraction, one-line decisions
@@ -198,20 +191,20 @@ def _cooling(model: str) -> bool:
 
 
 def api_key(refresh: bool = False) -> str:
-    """The Gemini key from config/api_keys.json or GEMINI_API_KEY env/.env. Cached; never raises."""
+    """The Gemini key from secrets store / api_keys.json / env. Cached; never raises."""
     global _cached_key
     with _key_lock:
         if _cached_key is not None and not refresh:
             return _cached_key
-        key_val = ""
         try:
-            data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
-            key_val = str(data.get("gemini_api_key") or "").strip()
+            from memory.config_manager import get_gemini_key
+            _cached_key = str(get_gemini_key() or "")
         except Exception:
-            key_val = ""
-        if not key_val:
-            key_val = os.environ.get("GEMINI_API_KEY", "").strip()
-        _cached_key = key_val
+            try:
+                data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
+                _cached_key = str(data.get("gemini_api_key") or "")
+            except Exception:
+                _cached_key = ""
         return _cached_key
 
 
@@ -223,9 +216,7 @@ def client(timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = ""):
 
     key = key or api_key()
     if not key:
-        raise RuntimeError(
-            f"no Gemini API key is configured (checked {_KEY_FILE} and GEMINI_API_KEY env/.env)"
-        )
+        raise RuntimeError("no Gemini API key is configured")
     return genai.Client(
         api_key=key,
         http_options=gtypes.HttpOptions(timeout=max(MIN_TIMEOUT_MS, int(timeout_ms))),
@@ -393,6 +384,37 @@ def call(contents, tier: str = FAST, config=None,
 
     resolved_key = key or api_key()
     if not resolved_key:
+        if tier != SEARCH:
+            try:
+                from core.ai_router import get_ai_router
+                router = get_ai_router()
+                cfg = router.active_config()
+                if cfg.get("provider") != "gemini":
+                    parts = _to_live_parts(contents)
+                    prompts = [p["text"] for p in parts if isinstance(p, dict) and p.get("text")]
+                    imgs = []
+                    import base64 as _b64
+                    for p in parts:
+                        if isinstance(p, dict) and "inline_data" in p:
+                            ind = p["inline_data"]
+                            raw_d = ind.get("data", "")
+                            raw_b = _b64.b64decode(raw_d) if isinstance(raw_d, str) else raw_d
+                            imgs.append((raw_b, ind.get("mime_type", "image/jpeg")))
+                    system = ""
+                    if config is not None:
+                        system = getattr(config, "system_instruction", None) or (
+                            config.get("system_instruction") if isinstance(config, dict) else ""
+                        ) or ""
+                    ans = router.generate_text(
+                        "\n".join(prompts) or "Describe or answer.",
+                        system=str(system),
+                        images=imgs or None,
+                        timeout=max(15.0, timeout_ms / 1000.0),
+                    )
+                    if ans:
+                        return _Reply(ans)
+            except Exception as exc:
+                print(f"[Gemini->Router] fallback error: {exc}")
         print("[Gemini] no Gemini API key is configured")
         return None
 

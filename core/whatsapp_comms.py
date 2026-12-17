@@ -203,25 +203,18 @@ class WhatsAppWindowController:
     # ── Tier 2: Check Open Browser Tabs (Firefox / Chrome / Brave) ─────────
 
     def find_browser_whatsapp_tab(self) -> Tuple[bool, str, str]:
-        """Scan open browser sessions for background WhatsApp tabs.
-        Returns:
-            (found, browser_type, browser_window_id)
-        """
-        # 1. Check Firefox session recovery stores
+        """Scan open browser sessions for background WhatsApp tabs cross-platform."""
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        roam_app = os.environ.get("APPDATA", "")
         firefox_patterns = [
             os.path.expanduser("~/.config/mozilla/firefox/*/sessionstore-backups/recovery.jsonlz4"),
             os.path.expanduser("~/.config/mozilla/firefox/*/sessionstore-backups/recovery.baklz4"),
             os.path.expanduser("~/.config/mozilla/firefox/*/sessionstore-backups/previous.jsonlz4"),
             os.path.expanduser("~/.mozilla/firefox/*/sessionstore-backups/*.jsonlz4"),
         ]
-        if sys.platform == "win32":
-            appdata = os.environ.get("APPDATA", "")
-            if appdata:
-                firefox_patterns.extend([
-                    os.path.join(appdata, "Mozilla", "Firefox", "Profiles", "*", "sessionstore-backups", "recovery.jsonlz4"),
-                    os.path.join(appdata, "Mozilla", "Firefox", "Profiles", "*", "sessionstore-backups", "recovery.baklz4"),
-                    os.path.join(appdata, "Mozilla", "Firefox", "Profiles", "*", "sessionstore-backups", "previous.jsonlz4"),
-                ])
+        if roam_app:
+            firefox_patterns.append(os.path.join(roam_app, "Mozilla", "Firefox", "Profiles", "*", "sessionstore-backups", "*.jsonlz4"))
+
         firefox_has_whatsapp = False
         for pat in firefox_patterns:
             for f in glob.glob(pat):
@@ -241,28 +234,30 @@ class WhatsAppWindowController:
             if wid:
                 return True, "firefox", wid
 
-        # 2. Check Chromium / Google Chrome / Brave / Edge session stores
         chromium_patterns = [
             os.path.expanduser("~/.config/google-chrome/*/Sessions/Tabs_*"),
             os.path.expanduser("~/.config/chromium/*/Sessions/Tabs_*"),
             os.path.expanduser("~/.config/BraveSoftware/Brave-Browser/*/Sessions/Tabs_*"),
             os.path.expanduser("~/.config/microsoft-edge/*/Sessions/Tabs_*"),
         ]
-        if sys.platform == "win32":
-            localapp = os.environ.get("LOCALAPPDATA", "")
-            if localapp:
-                chromium_patterns.extend([
-                    os.path.join(localapp, "Google", "Chrome", "User Data", "*", "Sessions", "Tabs_*"),
-                    os.path.join(localapp, "Microsoft", "Edge", "User Data", "*", "Sessions", "Tabs_*"),
-                    os.path.join(localapp, "BraveSoftware", "Brave-Browser", "User Data", "*", "Sessions", "Tabs_*"),
-                ])
+        if local_app:
+            chromium_patterns.extend([
+                os.path.join(local_app, "Google", "Chrome", "User Data", "*", "Sessions", "Tabs_*"),
+                os.path.join(local_app, "Microsoft", "Edge", "User Data", "*", "Sessions", "Tabs_*"),
+                os.path.join(local_app, "BraveSoftware", "Brave-Browser", "User Data", "*", "Sessions", "Tabs_*"),
+            ])
+
         for pat in chromium_patterns:
             for f in glob.glob(pat):
                 try:
                     with open(f, "rb") as fp:
                         data = fp.read()
                         if b"web.whatsapp.com" in data or b"https://web.whatsapp.com" in data:
-                            b_type = "brave" if "Brave" in f else ("chrome" if "google-chrome" in f else "chromium")
+                            b_type = (
+                                "brave" if "Brave" in f
+                                else ("edge" if "Edge" in f or "microsoft-edge" in f
+                                      else ("chrome" if "Chrome" in f or "google-chrome" in f else "chromium"))
+                            )
                             wid = self._find_browser_window_id(b_type)
                             if wid:
                                 return True, b_type, wid
@@ -272,33 +267,16 @@ class WhatsAppWindowController:
         return False, "", ""
 
     def _find_browser_window_id(self, browser_name: str) -> Optional[str]:
-        """Locate the window ID of an open browser."""
+        """Locate the window ID of an open browser cross-platform."""
         b_low = browser_name.lower()
-        if shutil.which("kdotool"):
-            try:
-                res = subprocess.run(["kdotool", "search", ".*"], capture_output=True, text=True, timeout=0.25)
-                for wid in res.stdout.strip().splitlines():
-                    wid = wid.strip()
-                    if not wid:
-                        continue
-                    cls = subprocess.run(["kdotool", "getwindowclassname", wid], capture_output=True, text=True, timeout=0.15).stdout.strip().lower()
-                    name = subprocess.run(["kdotool", "getwindowname", wid], capture_output=True, text=True, timeout=0.15).stdout.strip().lower()
-                    if b_low in cls or b_low in name:
-                        return wid
-            except Exception:
-                pass
-
-        if shutil.which("wmctrl"):
-            try:
-                res = subprocess.run(["wmctrl", "-l", "-x"], capture_output=True, text=True, timeout=0.25)
-                for line in res.stdout.splitlines():
-                    if b_low in line.lower():
-                        parts = line.split(None, 4)
-                        if parts:
-                            return parts[0]
-            except Exception:
-                pass
-
+        try:
+            from core.platform import get_platform_adapter
+            for win in get_platform_adapter().list_windows():
+                hay = f"{win.class_name} {win.app_name} {win.title}".lower()
+                if b_low in hay:
+                    return win.window_id or win.title
+        except Exception:
+            pass
         return None
 
     def _activate_window_id(self, wid: str, settle: float = 0.25) -> bool:
@@ -370,31 +348,17 @@ class WhatsAppWindowController:
             # This completely bypasses the address bar, preventing stray characters ('%')
             # and avoiding extension/search hijacking (e.g. WA Web Plus).
             try:
-                if sys.platform == "win32":
-                    import pyautogui
-                    for step in range(25):
-                        found_step, wid_step, title_step = self.find_active_whatsapp_window()
-                        if found_step:
-                            status_log = f"WHATSAPP: FOCUSED EXISTING [Switched {b_type.title()} Tab: '{title_step}']"
-                            speech_msg = f"WhatsApp located in your open {b_type.title()} tab; switched and focused, Pilot."
-                            log.info(status_log)
-                            return True, status_log, speech_msg
-                        pyautogui.hotkey("ctrl", "pagedown")
-                        time.sleep(0.18)
-                else:
-                    from plugins._comms_core import get_engine
-                    engine = get_engine()
-                    with engine.session():
-                        for step in range(25):
-                            found_step, wid_step, title_step = self.find_active_whatsapp_window()
-                            if found_step:
-                                status_log = f"WHATSAPP: FOCUSED EXISTING [Switched {b_type.title()} Tab: '{title_step}']"
-                                speech_msg = f"WhatsApp located in your open {b_type.title()} tab; switched and focused, Pilot."
-                                log.info(status_log)
-                                return True, status_log, speech_msg
-                            # Step to next tab (Ctrl+PageDown: 29=Ctrl, 109=PageDown)
-                            engine._ydotool("key", "29:1", "109:1", "109:0", "29:0")
-                            time.sleep(0.18)
+                from core.platform import get_platform_adapter
+                adapter = get_platform_adapter()
+                for _ in range(25):
+                    found_step, _, title_step = self.find_active_whatsapp_window()
+                    if found_step:
+                        status_log = f"WHATSAPP: FOCUSED EXISTING [Switched {b_type.title()} Tab: '{title_step}']"
+                        speech_msg = f"WhatsApp located in your open {b_type.title()} tab; switched and focused, Pilot."
+                        log.info(status_log)
+                        return True, status_log, speech_msg
+                    adapter.send_keys("ctrl", "pagedown")
+                    time.sleep(0.18)
             except Exception as e:
                 log.warning("Tab cycle attempt encountered error: %s", e)
 
@@ -433,15 +397,15 @@ class WhatsAppWindowController:
                 except Exception:
                     pass
 
-        # 3. Launch WhatsApp Web in default browser
+        # 3. Launch WhatsApp Web in default browser via core.platform
         url = "https://web.whatsapp.com"
         try:
-            webbrowser.open(url)
+            from core.platform import get_platform_adapter
+            res = get_platform_adapter().open_url(url)
+            if not res.ok:
+                return False, res.message
         except Exception as e:
-            if shutil.which("xdg-open"):
-                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                return False, f"Could not launch browser for WhatsApp Web: {e}"
+            return False, f"Could not launch browser for WhatsApp Web: {e}"
 
         # 4. Wait briefly (up to 2.5s) for new window/tab to appear and register focus
         for _ in range(8):

@@ -36,14 +36,10 @@ except ImportError:
 from config import get_os, is_windows, is_mac, is_linux
 
 
-def _get_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+from core.paths import get_api_keys_path, get_project_root
 
-
-BASE_DIR        = _get_base_dir()
-API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+BASE_DIR        = get_project_root()
+API_CONFIG_PATH = get_api_keys_path()
 
 HEADERS = {
     "User-Agent": (

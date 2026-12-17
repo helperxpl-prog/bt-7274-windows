@@ -55,10 +55,19 @@ def stage_non_secret_assets(target_dir: Path):
 
     src_config = ROOT_DIR / "config"
     for item in src_config.iterdir():
-        if item.name in ("api_keys.json", "__pycache__"):
+        if item.name in ("api_keys.json", "secrets.enc", ".keystore", "__pycache__"):
             continue
         if item.is_file():
             shutil.copy2(item, dist_config / item.name)
+
+    # Bundled tactile HUD sound cues
+    src_sounds = src_config / "sounds"
+    if src_sounds.exists():
+        dist_sounds = dist_config / "sounds"
+        dist_sounds.mkdir(parents=True, exist_ok=True)
+        for sfile in src_sounds.iterdir():
+            if sfile.is_file():
+                shutil.copy2(sfile, dist_sounds / sfile.name)
 
     # Ensure api_keys.example.json exists in config
     example_cfg = src_config / "api_keys.example.json"
@@ -74,13 +83,17 @@ def stage_non_secret_assets(target_dir: Path):
             if cert_file.is_file():
                 shutil.copy2(cert_file, dist_certs / cert_file.name)
 
-    # 2. Core assets
+    # 2. Core & root UI assets
     dist_core = target_dir / "core"
     dist_core.mkdir(parents=True, exist_ok=True)
-    for core_asset in ("prompt.txt", "face_model.obj"):
-        asset_file = ROOT_DIR / "core" / core_asset
-        if asset_file.exists():
-            shutil.copy2(asset_file, dist_core / core_asset)
+    for rel in ("core/prompt.txt", "core/face_model.obj"):
+        src_f = ROOT_DIR / rel
+        if src_f.exists():
+            shutil.copy2(src_f, dist_core / src_f.name)
+
+    face_png = ROOT_DIR / "face.png"
+    if face_png.exists():
+        shutil.copy2(face_png, target_dir / "face.png")
 
     # 3. Dashboard static assets
     src_dash = ROOT_DIR / "dashboard" / "static"
@@ -168,25 +181,30 @@ def build_with_pyinstaller() -> bool:
         "--collect-all=plugins",
         "--collect-all=memory",
         "--collect-all=google.genai",
-        "--collect-all=cv2",
-        "--collect-all=mediapipe",
-        "--collect-all=certifi",
         "--collect-submodules=fastapi",
         "--collect-submodules=uvicorn",
         "--hidden-import=PyQt6.QtCore",
         "--hidden-import=PyQt6.QtGui",
         "--hidden-import=PyQt6.QtWidgets",
-        "--hidden-import=cv2",
-        "--hidden-import=numpy",
+        "--hidden-import=cryptography",
+        "--hidden-import=psutil",
+        "--hidden-import=mss",
+        "--hidden-import=pyperclip",
         "--hidden-import=PIL",
         "--hidden-import=PIL.Image",
-        "--hidden-import=edge_tts",
-        "--hidden-import=miniaudio",
-        "--hidden-import=ddgs",
-        "--hidden-import=mss",
         "--hidden-import=sounddevice",
-        "--hidden-import=psutil",
-        "--hidden-import=cryptography",
+        "--hidden-import=numpy",
+        "--hidden-import=requests",
+        "--hidden-import=core.platform",
+        "--hidden-import=core.platform.base",
+        "--hidden-import=core.platform.windows",
+        "--hidden-import=core.platform.darwin",
+        "--hidden-import=core.ai_router",
+        "--hidden-import=core.secrets_store",
+        "--hidden-import=core.protocols",
+        "--hidden-import=core.sound_cues",
+        "--hidden-import=core.subsystem_health",
+        "--hidden-import=core.context_router",
         "--hidden-import=comtypes",
         "--hidden-import=pycaw",
         "--hidden-import=win10toast",
@@ -197,6 +215,7 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=win32con",
         "--hidden-import=win32api",
         "--hidden-import=pythoncom",
+        "--collect-data=mediapipe",
     ]
 
     # Safely include package metadata ONLY if the package is installed in the current environment
@@ -222,15 +241,12 @@ def build_with_pyinstaller() -> bool:
 
 
 def sanitize_distribution():
-    """Ensure no raw .py files or secrets leaked into top-level distribution folders.
-    Preserves _internal/ because PyInstaller 6+ stores package loaders (e.g. cv2/__init__.py) there.
-    """
+    """Ensure no raw .py files or secrets leaked into the distribution."""
     log("Verifying distribution hygiene...")
     leaked_py = []
+    # Check that root files and core/actions/plugins don't contain raw .py files in dist
     for p in APP_DIST.rglob("*.py"):
-        rel_parts = p.relative_to(APP_DIST).parts
-        if "_internal" in rel_parts:
-            continue
+        # We allow nothing except potential empty drop-ins if specified
         leaked_py.append(p)
 
     for p in leaked_py:
@@ -239,10 +255,13 @@ def sanitize_distribution():
         except OSError:
             pass
 
-    secret_key = APP_DIST / "config" / "api_keys.json"
-    if secret_key.exists():
-        log("WARNING: api_keys.json found in dist! Removing immediately.")
-        secret_key.unlink()
+    for secret_name in ("api_keys.json", "secrets.enc", ".keystore", "long_term.json"):
+        for leaked in APP_DIST.rglob(secret_name):
+            log(f"WARNING: {secret_name} found in dist ({leaked})! Removing immediately.")
+            try:
+                leaked.unlink()
+            except OSError:
+                pass
 
     exe_file = APP_DIST / f"{APP_NAME}.exe"
     if not exe_file.exists():

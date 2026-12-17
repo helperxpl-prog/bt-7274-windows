@@ -1,180 +1,78 @@
 """
-core/context_router.py — Smart Active Context Classifier for BT-7274 MARK LV.
+core/context_router.py — Smart Active Context Classifier for BT-7274.
 
-Detects active window title and class on EndeavourOS (KDE Plasma 6 Wayland, Hyprland, X11, Windows)
-and classifies the operational context:
-- TAB: Browser windows (tab-switching, web navigation)
-- MEDIA: Video / streaming / audio players (play/pause, seek, volume priority)
-- WIN: Desktop applications & IDEs (window-switching, terminal)
-- DESKTOP: Plasma shell / root desktop (show-desktop, launcher)
+Detects active window title, app/process name, and class via `core.platform`
+across Linux (Wayland KDE/Hyprland & X11) and Windows, classifying context:
+- TAB: Browser windows
+- MEDIA: Video / streaming / audio players
+- WIN: Desktop applications & IDEs
+- DESKTOP: Desktop shell / idle desktop
 """
 from __future__ import annotations
 
-import json
 import logging
-import os
-import shutil
-import subprocess
-import sys
 import time
 from typing import Dict, Optional
 
+from core.platform import get_platform_adapter
+
 log = logging.getLogger("bt7274.context")
 
-# Browsers
 _BROWSER_IDENTIFIERS = (
     "safari", "firefox", "chromium", "chrome", "google-chrome", "brave", "brave-browser",
-    "vivaldi", "zen", "zen-browser", "floorp", "opera", "edge", "microsoft-edge",
+    "vivaldi", "zen", "zen-browser", "floorp", "opera", "edge", "microsoft-edge", "msedge",
     "librewolf", "tor", "arc", "epiphany",
 )
 
-# Media players & streaming services
 _MEDIA_IDENTIFIERS = (
     "youtube", "netflix", "twitch", "spotify", "vlc", "mpv", "music", "quicktime",
-    "quicktime player", "rhythmbox", "audacious", "media player", "soundcloud",
+    "rhythmbox", "audacious", "media player", "soundcloud",
     "bilibili", "disney", "prime video", "hulu", "crunchyroll", "tidal", "deezer", "cider",
 )
 
-# Cache state
 _CACHED_CONTEXT: Optional[Dict] = None
 _LAST_CACHE_TIME: float = 0.0
-_CACHE_TTL: float = 0.25  # seconds
+_CACHE_TTL: float = 0.25
 
 
 def _check_mpris_playing() -> bool:
-    """Check if any media player is actively in 'Playing' state on Linux or macOS."""
-    if sys.platform == "darwin":
-        try:
-            script = '''
-            if application "Music" is running then
-                tell application "Music"
-                    if player state is playing then return "playing"
-                end tell
-            end if
-            if application "Spotify" is running then
-                tell application "Spotify"
-                    if player state is playing then return "playing"
-                end tell
-            end if
-            return "stopped"
-            '''
-            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=0.15)
-            return "playing" in res.stdout.lower()
-        except Exception:
-            return False
-
-    if sys.platform == "win32" or not shutil.which("playerctl"):
-        return False
+    """Check whether any media player reports active playback."""
     try:
-        res = subprocess.run(
-            ["playerctl", "status"],
-            capture_output=True,
-            text=True,
-            timeout=0.10,
-        )
-        return "playing" in res.stdout.lower()
+        res = get_platform_adapter().media_control("status")
+        return bool(res.ok and "playing" in (res.message or "").lower())
     except Exception:
         return False
 
 
 def get_active_context(force: bool = False) -> Dict:
-    """Query and return active window context dict with caching."""
+    """Query active window context through the cross-platform adapter."""
     global _CACHED_CONTEXT, _LAST_CACHE_TIME
 
     now = time.monotonic()
     if not force and _CACHED_CONTEXT is not None and (now - _LAST_CACHE_TIME < _CACHE_TTL):
         return _CACHED_CONTEXT
 
-    cls = ""
-    title = ""
+    try:
+        info = get_platform_adapter().get_active_window()
+        cls = (info.class_name or "").lower()
+        title = (info.title or "").lower()
+        app_name = (info.app_name or "").lower()
+        pid = info.pid
+    except Exception:
+        cls, title, app_name, pid = "", "", "", 0
 
-    # 1. Windows Win32 ctypes
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            hwnd = ctypes.windll.user32.GetForegroundWindow()
-            if hwnd:
-                length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-                if length > 0:
-                    buf = ctypes.create_unicode_buffer(length + 1)
-                    ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
-                    title = buf.value.lower()
-                class_buf = ctypes.create_unicode_buffer(256)
-                ctypes.windll.user32.GetClassNameW(hwnd, class_buf, 256)
-                cls = class_buf.value.lower()
-        except Exception:
-            pass
-
-    # 2. macOS AppleScript via System Events
-    elif sys.platform == "darwin":
-        try:
-            script = '''
-            tell application "System Events"
-                set frontProc to first process whose frontmost is true
-                set pName to name of frontProc
-                set wTitle to ""
-                try
-                    set wTitle to name of front window of frontProc
-                end try
-                return pName & "|||" & wTitle
-            end tell
-            '''
-            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=0.15)
-            if res.returncode == 0 and "|||" in res.stdout:
-                parts = res.stdout.strip().split("|||", 1)
-                cls = parts[0].strip().lower()
-                title = parts[1].strip().lower() if len(parts) > 1 else ""
-        except Exception:
-            pass
-
-    # 3. KDE Plasma 6 Wayland (kdotool)
-    elif shutil.which("kdotool"):
-        try:
-            w_res = subprocess.run(["kdotool", "getactivewindow"], capture_output=True, text=True, timeout=0.12)
-            w_id = w_res.stdout.strip()
-            if w_id:
-                c_res = subprocess.run(["kdotool", "getwindowclassname", w_id], capture_output=True, text=True, timeout=0.10)
-                t_res = subprocess.run(["kdotool", "getwindowname", w_id], capture_output=True, text=True, timeout=0.10)
-                cls = c_res.stdout.strip().lower()
-                title = t_res.stdout.strip().lower()
-        except Exception:
-            pass
-
-    # 4. Hyprland Wayland (hyprctl)
-    elif shutil.which("hyprctl"):
-        try:
-            h_res = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=0.12)
-            if h_res.returncode == 0 and h_res.stdout:
-                data = json.loads(h_res.stdout)
-                cls = data.get("class", "").lower()
-                title = data.get("title", "").lower()
-        except Exception:
-            pass
-
-    # 5. X11 fallback (xdotool / wmctrl)
-    elif shutil.which("xdotool"):
-        try:
-            w_res = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True, timeout=0.12)
-            w_id = w_res.stdout.strip()
-            if w_id:
-                t_res = subprocess.run(["xdotool", "getwindowname", w_id], capture_output=True, text=True, timeout=0.10)
-                title = t_res.stdout.strip().lower()
-                try:
-                    c_res = subprocess.run(["xdotool", "getwindowclassname", w_id], capture_output=True, text=True, timeout=0.10)
-                    cls = c_res.stdout.strip().lower()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    is_browser = any(b in cls or b in title for b in _BROWSER_IDENTIFIERS)
-    is_media = any(m in title or m in cls for m in _MEDIA_IDENTIFIERS)
+    hay = f"{cls} {app_name} {title}"
+    is_browser = any(b in hay for b in _BROWSER_IDENTIFIERS)
+    is_media = any(m in hay for m in _MEDIA_IDENTIFIERS)
     is_desktop = (
-        "plasmashell" in cls or "kwin" in cls or "finder" in cls or "desktop" in cls
-        or (not cls and not title)
+        "plasmashell" in cls
+        or "kwin" in cls
+        or "progman" in cls
+        or "workerw" in cls
+        or "shell_traywnd" in cls
+        or (not cls and not title and not app_name)
     )
 
-    # If media is streaming in a browser tab (e.g. YouTube in Firefox), tag it MEDIA first
     if is_media:
         tag = "MEDIA"
     elif is_browser:
@@ -187,6 +85,8 @@ def get_active_context(force: bool = False) -> Dict:
     _CACHED_CONTEXT = {
         "class": cls,
         "title": title,
+        "app_name": app_name,
+        "pid": pid,
         "is_browser": is_browser,
         "is_media": is_media,
         "is_desktop": is_desktop,
@@ -197,5 +97,61 @@ def get_active_context(force: bool = False) -> Dict:
 
 
 def get_context_tag() -> str:
-    """Return the short operational context tag ('TAB', 'MEDIA', 'WIN', 'DESKTOP')."""
+    """Return short operational context tag ('TAB', 'MEDIA', 'WIN', 'DESKTOP')."""
     return get_active_context().get("tag", "WIN")
+
+
+_LAST_EXTERNAL_CTX: Optional[Dict] = None
+
+
+def snapshot_external_context(ignore_titles: tuple[str, ...] = ("bt-7274", "srs //")) -> Dict:
+    """
+    Capture the current active window + highlighted/clipboard text.
+    If the currently focused window is BT-7274 itself, returns the last
+    recorded external window context combined with current clipboard/selection.
+    """
+    global _LAST_EXTERNAL_CTX
+    adapter = get_platform_adapter()
+    win = adapter.get_active_window()
+    title_l = (win.title or "").lower()
+    is_self = any(tok in title_l for tok in ignore_titles)
+
+    if not is_self and (win.title or win.app_name):
+        _LAST_EXTERNAL_CTX = {
+            "title": win.title,
+            "app_name": win.app_name,
+            "class_name": win.class_name,
+            "display_label": win.display_label,
+        }
+    base = dict(_LAST_EXTERNAL_CTX or {
+        "title": "" if is_self else win.title,
+        "app_name": "" if is_self else win.app_name,
+        "class_name": "" if is_self else win.class_name,
+        "display_label": "Desktop" if is_self else win.display_label,
+    })
+
+    selected = ""
+    try:
+        selected = adapter.get_selected_text(fallback_to_clipboard=True)
+    except Exception:
+        pass
+    base["text"] = (selected or "").strip()
+    base["captured_at"] = time.time()
+    return base
+
+
+def update_external_context_cache(ignore_titles: tuple[str, ...] = ("bt-7274", "srs //")) -> None:
+    """Refresh cached external window whenever a non-BT window is active."""
+    global _LAST_EXTERNAL_CTX
+    try:
+        win = get_platform_adapter().get_active_window()
+        title_l = (win.title or "").lower()
+        if (win.title or win.app_name) and not any(tok in title_l for tok in ignore_titles):
+            _LAST_EXTERNAL_CTX = {
+                "title": win.title,
+                "app_name": win.app_name,
+                "class_name": win.class_name,
+                "display_label": win.display_label,
+            }
+    except Exception:
+        pass

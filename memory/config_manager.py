@@ -3,54 +3,27 @@ import os
 import sys
 from pathlib import Path
 
+from core.paths import (
+    enforce_private_file_permissions,
+    ensure_user_config_initialized,
+    get_api_keys_path,
+    get_project_root,
+    get_user_config_dir,
+)
+from core.secrets_store import get_secret, set_secret
+
+
 def get_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
-
-
-def _user_data_dir() -> Path:
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "BT-7274"
-    if sys.platform == "win32":
-        return Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "BT-7274"
-    return Path.home() / ".local" / "share" / "bt7274"
-
-
-def _is_dir_writable(d: Path) -> bool:
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-        probe = d / ".write_test"
-        probe.write_text("", encoding="utf-8")
-        probe.unlink()
-        return True
-    except Exception:
-        return False
-
-
-def get_config_dir() -> Path:
-    """Return a writable config directory for api_keys.json.
-
-    Uses <BASE_DIR>/config when running from source or when that directory is
-    writable; falls back to the per-user AppData/Application Support directory
-    when the install directory is read-only (e.g. C:\\Program Files\\BT-7274).
-    """
-    local_dir = BASE_DIR / "config"
-    if not getattr(sys, "frozen", False) or _is_dir_writable(local_dir):
-        return local_dir
-    return _user_data_dir() / "config"
-
-
-def get_api_keys_path() -> Path:
-    """Return the path to api_keys.json in the active config directory."""
-    return CONFIG_FILE
+    return get_project_root()
 
 
 BASE_DIR    = get_base_dir()
-CONFIG_DIR  = get_config_dir()
-CONFIG_FILE = CONFIG_DIR / "api_keys.json"
+CONFIG_DIR  = get_user_config_dir()
+CONFIG_FILE = get_api_keys_path()
+
 
 def ensure_config_dir() -> None:
+    ensure_user_config_initialized()
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
 def config_exists() -> bool:
@@ -58,6 +31,8 @@ def config_exists() -> bool:
 
 def save_api_keys(gemini_api_key: str) -> None:
     ensure_config_dir()
+    cleaned = (gemini_api_key or "").strip()
+    set_secret("gemini_api_key", cleaned)
 
     data: dict = {}
     if CONFIG_FILE.exists():
@@ -66,28 +41,196 @@ def save_api_keys(gemini_api_key: str) -> None:
         except Exception:
             data = {}
 
-    data["gemini_api_key"] = gemini_api_key.strip()
+    # Do not store raw key in plaintext JSON once persisted in encrypted vault
+    data["gemini_api_key"] = "" if cleaned else ""
+    data["gemini_key_stored"] = bool(cleaned)
 
-    CONFIG_FILE.write_text(
-        json.dumps(data, indent=2),
-        encoding="utf-8"
-    )
+    CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    enforce_private_file_permissions(CONFIG_FILE)
+
 
 def load_api_keys() -> dict:
     if not CONFIG_FILE.exists():
         return {}
     try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception as e:
         print(f"❌ Failed to load api_keys.json: {e}")
         return {}
 
+
+def _read_secret_or_legacy(secret_key: str, env_var: str = "") -> str:
+    val = get_secret(secret_key)
+    if val:
+        return val
+    cfg = load_api_keys()
+    legacy = str(cfg.get(secret_key) or "").strip()
+    if legacy:
+        # Migrate plaintext key into encrypted local store
+        try:
+            set_secret(secret_key, legacy)
+            cfg[secret_key] = ""
+            cfg[f"{secret_key}_stored"] = True
+            CONFIG_FILE.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+            enforce_private_file_permissions(CONFIG_FILE)
+        except Exception:
+            pass
+        return legacy
+    if env_var:
+        return (os.environ.get(env_var) or "").strip()
+    return ""
+
+
 def get_gemini_key() -> str | None:
-    return (load_api_keys().get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip() or None
+    val = _read_secret_or_legacy("gemini_api_key", "GEMINI_API_KEY")
+    return val or None
+
+
+AI_PROVIDERS = (
+    "gemini",
+    "ollama",
+    "lmstudio",
+    "groq",
+    "openrouter",
+    "openai_compatible",
+)
+
+PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
+    "gemini": {
+        "label": "Google Gemini",
+        "base_url": "",
+        "model": "gemini-2.5-flash",
+        "env_var": "GEMINI_API_KEY",
+        "secret_key": "gemini_api_key",
+    },
+    "ollama": {
+        "label": "Ollama (Local)",
+        "base_url": "http://localhost:11434",
+        "model": "llama3.2",
+        "env_var": "",
+        "secret_key": "",
+    },
+    "lmstudio": {
+        "label": "LM Studio (Local)",
+        "base_url": "http://localhost:1234",
+        "model": "",
+        "env_var": "",
+        "secret_key": "",
+    },
+    "groq": {
+        "label": "Groq Cloud",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "env_var": "GROQ_API_KEY",
+        "secret_key": "groq_api_key",
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "google/gemini-2.5-flash",
+        "env_var": "OPENROUTER_API_KEY",
+        "secret_key": "openrouter_api_key",
+    },
+    "openai_compatible": {
+        "label": "OpenAI-Compatible",
+        "base_url": "http://localhost:1234/v1",
+        "model": "",
+        "env_var": "OPENAI_API_KEY",
+        "secret_key": "openai_api_key",
+    },
+}
+
+
+def get_provider_api_key(provider: str) -> str:
+    p = (provider or "gemini").strip().lower()
+    meta = PROVIDER_DEFAULTS.get(p, {})
+    sk = meta.get("secret_key", "")
+    ev = meta.get("env_var", "")
+    if sk:
+        return _read_secret_or_legacy(sk, ev)
+    return ""
+
+
+def get_ai_config() -> dict:
+    cfg = load_api_keys()
+    raw_provider = str(cfg.get("ai_provider") or "").strip().lower()
+    if not raw_provider or raw_provider == "auto":
+        # Backward compatibility with legacy llm_provider or gemini_api_key
+        legacy_llm = str(cfg.get("llm_provider") or "").strip().lower()
+        if get_gemini_key():
+            raw_provider = "gemini"
+        elif legacy_llm in ("ollama", "openai", "lmstudio"):
+            raw_provider = "lmstudio" if legacy_llm == "lmstudio" else ("ollama" if legacy_llm == "ollama" else "openai_compatible")
+        else:
+            raw_provider = "gemini"
+
+    if raw_provider not in AI_PROVIDERS:
+        raw_provider = "gemini"
+
+    defaults = PROVIDER_DEFAULTS[raw_provider]
+    base_url = str(cfg.get("ai_base_url") or cfg.get("llm_url") or defaults["base_url"]).strip().rstrip("/")
+    model = str(cfg.get("ai_model") or cfg.get("llm_model") or defaults["model"]).strip()
+    api_key = get_provider_api_key(raw_provider)
+
+    return {
+        "provider": raw_provider,
+        "model": model,
+        "base_url": base_url,
+        "api_key": api_key,
+        "gemini_api_key": get_gemini_key() or "",
+        "live_voice_enabled": bool(cfg.get("gemini_live_enabled", raw_provider == "gemini")),
+    }
+
+
+def save_ai_config(
+    provider: str,
+    model: str = "",
+    base_url: str = "",
+    api_key: str | None = None,
+    live_voice_enabled: bool | None = None,
+) -> None:
+    ensure_config_dir()
+    p = (provider or "gemini").strip().lower()
+    if p not in AI_PROVIDERS:
+        p = "gemini"
+
+    defaults = PROVIDER_DEFAULTS[p]
+    sk = defaults.get("secret_key", "")
+    if api_key is not None and sk:
+        set_secret(sk, api_key.strip())
+
+    fields: dict = {
+        "ai_provider": p,
+        "ai_model": (model or defaults["model"]).strip(),
+        "ai_base_url": (base_url or defaults["base_url"]).strip().rstrip("/"),
+    }
+    if sk and api_key is not None:
+        fields[f"{sk}_stored"] = bool(api_key.strip())
+    if live_voice_enabled is not None:
+        fields["gemini_live_enabled"] = bool(live_voice_enabled)
+
+    # Keep legacy fields synchronized so existing helper modules continue working
+    if p in ("ollama", "lmstudio", "openai_compatible"):
+        fields["llm_provider"] = "ollama" if p == "ollama" else "openai"
+        fields["llm_url"] = fields["ai_base_url"]
+        fields["llm_model"] = fields["ai_model"]
+
+    _patch_config(**fields)
+
 
 def is_configured() -> bool:
-    key = get_gemini_key()
-    return bool(key and len(key) > 15)
+    cfg = load_api_keys()
+    provider = str(cfg.get("ai_provider") or "").strip().lower()
+    if get_gemini_key() and (provider in ("", "auto", "gemini")):
+        return True
+    if provider in ("ollama", "lmstudio"):
+        return bool(cfg.get("ai_model") or cfg.get("ai_base_url"))
+    if provider in ("groq", "openrouter", "openai_compatible"):
+        if provider == "openai_compatible" and cfg.get("ai_base_url") and not cfg.get("ai_base_url", "").startswith("https://api.openai.com"):
+            return True
+        return bool(get_provider_api_key(provider))
+    return bool(get_gemini_key())
 
 
 def get_assistant_name() -> str:
@@ -143,51 +286,55 @@ def save_voice(voice_name: str) -> None:
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
 
 
-AVAILABLE_ENGINES = ["gemini_live", "elevenlabs", "fish_audio"]
+AVAILABLE_ENGINES = (
+    "gemini_live",
+    "local_auto",
+    "piper",
+    "os_tts",
+    "kokoro",
+    "edgetts",
+    "elevenlabs",
+    "fish_audio",
+)
 
 
 def get_tts_engine() -> str:
-    eng = load_api_keys().get("tts_engine", "gemini_live") or "gemini_live"
+    eng = (load_api_keys().get("tts_engine") or "gemini_live").strip().lower()
     return eng if eng in AVAILABLE_ENGINES else "gemini_live"
 
 
 def save_tts_engine(engine_name: str) -> None:
     ensure_config_dir()
-    data = load_api_keys()
-    data["tts_engine"] = engine_name.strip()
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    eng = (engine_name or "gemini_live").strip().lower()
+    _patch_config(tts_engine=eng if eng in AVAILABLE_ENGINES else "gemini_live")
 
 
 def get_elevenlabs_config() -> dict:
     cfg = load_api_keys()
     return {
-        "api_key": cfg.get("elevenlabs_api_key", ""),
+        "api_key": _read_secret_or_legacy("elevenlabs_api_key", "ELEVENLABS_API_KEY"),
         "voice_id": cfg.get("elevenlabs_voice_id", "") or cfg.get("tts_voice", "pNInz6obpgDQGcFmaJgB"),
     }
 
 
 def save_elevenlabs_config(api_key: str, voice_id: str) -> None:
     ensure_config_dir()
-    data = load_api_keys()
-    data["elevenlabs_api_key"] = api_key.strip()
-    data["elevenlabs_voice_id"] = voice_id.strip()
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    set_secret("elevenlabs_api_key", api_key.strip())
+    _patch_config(elevenlabs_api_key="", elevenlabs_voice_id=voice_id.strip())
 
 
 def get_fish_audio_config() -> dict:
     cfg = load_api_keys()
     return {
-        "api_key": cfg.get("fish_audio_api_key", ""),
+        "api_key": _read_secret_or_legacy("fish_audio_api_key", "FISH_AUDIO_API_KEY"),
         "voice_id": cfg.get("fish_voice_id", ""),
     }
 
 
 def save_fish_audio_config(api_key: str, voice_id: str) -> None:
     ensure_config_dir()
-    data = load_api_keys()
-    data["fish_audio_api_key"] = api_key.strip()
-    data["fish_voice_id"] = voice_id.strip()
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    set_secret("fish_audio_api_key", api_key.strip())
+    _patch_config(fish_audio_api_key="", fish_voice_id=voice_id.strip())
 
 
 def get_wake_word_enabled() -> bool:
@@ -389,6 +536,7 @@ def _patch_config(**fields) -> None:
             data = {}
     data.update(fields)
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    enforce_private_file_permissions(CONFIG_FILE)
 
 
 def get_input_device() -> str:
@@ -482,14 +630,78 @@ def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
     plugins_cfg[plugin_name] = enabled
     data["plugins_enabled"] = plugins_cfg
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    enforce_private_file_permissions(CONFIG_FILE)
 
 
-def get_hud_style() -> str:
-    """Return HUD visual style ('face' or 'core'). Defaults to 'face'."""
-    return str(load_api_keys().get("hud_style", "face")).strip().lower() or "face"
+# ── Protocol Modes, Global Hotkey, Voice & Sound Cues ─────────────────────────
+
+def get_protocol_mode() -> int:
+    try:
+        m = int(load_api_keys().get("protocol_mode", 1))
+        return 2 if m == 2 else 1
+    except (TypeError, ValueError):
+        return 1
 
 
-def save_hud_style(style: str) -> None:
-    """Persist the selected HUD visual style ('face' or 'core')."""
-    s = "core" if str(style).strip().lower() == "core" else "face"
-    _patch_config(hud_style=s)
+def save_protocol_mode(mode: int) -> None:
+    m = 2 if int(mode) == 2 else 1
+    _patch_config(protocol_mode=m)
+
+
+def get_protocol_config() -> dict:
+    cfg = load_api_keys().get("protocol_config")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    apps = cfg.get("protocol2_apps")
+    if not isinstance(apps, list):
+        apps = []
+    return {
+        "protocol2_apps": [str(a).strip() for a in apps if str(a).strip()],
+        "pomodoro_work_min": max(1, min(180, int(cfg.get("pomodoro_work_min", 25)))),
+        "pomodoro_break_min": max(1, min(60, int(cfg.get("pomodoro_break_min", 5)))),
+        "protocol2_enable_dnd": bool(cfg.get("protocol2_enable_dnd", True)),
+        "protocol3_cpu_temp_c": float(cfg.get("protocol3_cpu_temp_c", 85.0)),
+        "protocol3_ram_pct": float(cfg.get("protocol3_ram_pct", 88.0)),
+        "protocol3_runaway_cpu_pct": float(cfg.get("protocol3_runaway_cpu_pct", 85.0)),
+        "protocol3_battery_low_pct": float(cfg.get("protocol3_battery_low_pct", 15.0)),
+        "protocol3_break_min": max(10, min(240, int(cfg.get("protocol3_break_min", 60)))),
+    }
+
+
+def save_protocol_config(values: dict) -> None:
+    cur = get_protocol_config()
+    cur.update(values or {})
+    _patch_config(protocol_config=cur)
+
+
+def get_global_hotkey() -> str:
+    from core.hotkey import DEFAULT_GLOBAL_HOTKEY
+    return (load_api_keys().get("global_hotkey", DEFAULT_GLOBAL_HOTKEY) or DEFAULT_GLOBAL_HOTKEY).strip()
+
+
+def save_global_hotkey(chord: str) -> None:
+    from core.hotkey import DEFAULT_GLOBAL_HOTKEY
+    _patch_config(global_hotkey=(chord or DEFAULT_GLOBAL_HOTKEY).strip())
+
+
+def get_voice_output_enabled() -> bool:
+    return bool(load_api_keys().get("voice_output_enabled", True))
+
+
+def save_voice_output_enabled(enabled: bool) -> None:
+    _patch_config(voice_output_enabled=bool(enabled))
+
+
+def get_sound_cues_enabled() -> bool:
+    return bool(load_api_keys().get("sound_cues_enabled", True))
+
+
+def save_sound_cues_enabled(enabled: bool) -> None:
+    _patch_config(sound_cues_enabled=bool(enabled))
+
+
+def get_piper_model_path() -> str:
+    return str(load_api_keys().get("piper_model_path", "") or "").strip()
+
+
+def save_piper_model_path(path: str) -> None:
+    _patch_config(piper_model_path=(path or "").strip())

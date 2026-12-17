@@ -30,15 +30,11 @@ try:
 except ImportError:
     _PYPERCLIP = False
 
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+from core.paths import get_api_keys_path, get_memory_path, get_project_root
 
-
-_BASE         = _base_dir()
-_CONFIG_PATH  = _BASE / "config" / "api_keys.json"
-_MEMORY_PATH  = _BASE / "memory" / "long_term.json"
+_BASE         = get_project_root()
+_CONFIG_PATH  = get_api_keys_path()
+_MEMORY_PATH  = get_memory_path()
 
 def _load_config() -> dict:
     try:
@@ -46,13 +42,10 @@ def _load_config() -> dict:
     except Exception:
         return {}
 
-def _platform_os() -> str:
+def _get_os() -> str:
     return {"Windows": "windows", "Darwin": "mac", "Linux": "linux"}.get(
         platform.system(), "linux"
     )
-
-def _get_os() -> str:
-    return _load_config().get("os_system", _platform_os()).lower()
 
 
 def _get_api_key() -> str:
@@ -238,22 +231,22 @@ def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
 
 
 def _clipboard_get() -> str:
-    if _PYPERCLIP:
-        return pyperclip.paste()
-    _hotkey("ctrl", "c")
-    time.sleep(0.2)
-    return "(copied — pyperclip unavailable for read)"
+    from core.platform import get_platform_adapter
+    return get_platform_adapter().get_clipboard_text()
 
 
 def _clipboard_paste(text: str) -> str:
-    if _PYPERCLIP:
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        _require_pyautogui()
+    from core.platform import get_platform_adapter
+    adapter = get_platform_adapter()
+    if adapter.set_clipboard_text(text):
+        time.sleep(0.08)
         paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
+        if _PYAUTOGUI:
+            pyautogui.hotkey(paste_key, "v")
+        else:
+            adapter.send_keys(paste_key, "v")
         return f"Pasted: {text[:60]}{'…' if len(text) > 60 else ''}"
-    return "pyperclip not available"
+    return "Clipboard unavailable"
 
 
 def _screenshot(save_path: str | None = None) -> str:
@@ -273,59 +266,9 @@ def _clear_field() -> str:
     return "Field cleared"
 
 def _focus_window(title: str) -> str:
-    os_name = _get_os()
-
-    if os_name == "windows":
-        try:
-            script = f'(New-Object -ComObject WScript.Shell).AppActivate("{title}")'
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=5, **_WIN_HIDE,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except Exception as e:
-            return f"focus_window (Windows) failed: {e}"
-
-    if os_name == "mac":
-        script = (
-            f'tell application "System Events" to '
-            f'set frontmost of (first process whose name contains "{title}") to true'
-        )
-        try:
-            subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, timeout=5,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except Exception as e:
-            return f"focus_window (macOS) failed: {e}"
-
-    if os_name == "linux":
-        try:
-            result = subprocess.run(
-                ["wmctrl", "-a", title],
-                capture_output=True, timeout=5,
-            )
-            if result.returncode == 0:
-                time.sleep(0.3)
-                return f"Focused window: {title}"
-        except FileNotFoundError:
-            pass
-        try:
-            result = subprocess.run(
-                ["xdotool", "search", "--name", title, "windowactivate"],
-                capture_output=True, timeout=5,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except FileNotFoundError:
-            return "focus_window (Linux) requires wmctrl or xdotool"
-        except Exception as e:
-            return f"focus_window (Linux) failed: {e}"
-
-    return f"focus_window: unknown OS '{os_name}'"
+    from core.platform import get_platform_adapter
+    res = get_platform_adapter().window_action("focus", target=title)
+    return res.message
 
 def _screen_find(description: str) -> tuple[int, int] | None:
     api_key = _get_api_key()

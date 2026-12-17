@@ -164,7 +164,10 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
     skipped — they NEVER raise out of this function.
     """
     reserved = reserved_names or set()
-    actions_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        actions_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     valid: dict[str, ActionRecord] = {}
     all_records: list[ActionRecord] = []
 
@@ -191,7 +194,7 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
             "background_monitor", "browser_control", "code_helper",
             "computer_control", "computer_settings", "desktop", "dev_agent",
             "file_controller", "file_processor", "flight_finder", "game_updater",
-            "open_app", "proactive", "reminder", "screen_processor",
+            "open_app", "proactive", "protocol_control", "reminder", "screen_processor",
             "send_message", "system_monitor", "weather_report", "web_search",
             "youtube_video",
         ]

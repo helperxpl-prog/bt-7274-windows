@@ -1,12 +1,9 @@
 # config/__init__.py
 import json, os, platform
 from pathlib import Path
+from core.paths import get_api_keys_path
 
-try:
-    from memory.config_manager import get_api_keys_path
-    _CONFIG_PATH = get_api_keys_path()
-except Exception:
-    _CONFIG_PATH = Path(__file__).parent / "api_keys.json"
+_CONFIG_PATH = get_api_keys_path()
 
 def _platform_os() -> str:
     """Auto-detect OS when config file is absent."""
@@ -22,8 +19,8 @@ def get_config() -> dict:
         return {}
 
 def get_os() -> str:
-    """Returns: 'windows' | 'mac' | 'linux'"""
-    return get_config().get("os_system", _platform_os()).lower()
+    """Returns live host OS: 'windows' | 'mac' | 'linux'."""
+    return _platform_os()
 
 def is_windows() -> bool: return get_os() == "windows"
 def is_mac()     -> bool: return get_os() == "mac"

@@ -6,14 +6,10 @@ import time
 from pathlib import Path
 
 
-def get_base_dir():
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+from core.paths import get_api_keys_path, get_project_root
 
-
-BASE_DIR         = get_base_dir()
-API_CONFIG_PATH  = BASE_DIR / "config" / "api_keys.json"
+BASE_DIR         = get_project_root()
+API_CONFIG_PATH  = get_api_keys_path()
 PROJECTS_DIR     = Path.home() / "Desktop" / "BTProjects"
 MAX_FIX_ATTEMPTS = 5
 # Model choice, timeout and fallback ladder all live in core/gemini.py.

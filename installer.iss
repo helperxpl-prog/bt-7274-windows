@@ -12,9 +12,9 @@ AppId={{C8E28135-6FD9-4B52-87F1-38A73E477F92}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-AppPublisherURL=https://github.com/helperxpl-prog/bt-7274-Windows
-AppSupportURL=https://github.com/helperxpl-prog/bt-7274-Windows
-AppUpdatesURL=https://github.com/helperxpl-prog/bt-7274-Windows
+AppPublisherURL=https://github.com/helperxpl-prog/bt-7274
+AppSupportURL=https://github.com/helperxpl-prog/bt-7274
+AppUpdatesURL=https://github.com/helperxpl-prog/bt-7274
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -36,11 +36,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; Standalone compiled distribution
+; Standalone compiled distribution (per-user config lives in %APPDATA%\BT-7274)
 Source: "dist\BT-7274\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-
-; Seed fresh api_keys.json from clean example template ONLY if user has no existing config
-Source: "dist\BT-7274\config\api_keys.example.json"; DestDir: "{app}\config"; DestName: "api_keys.json"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\config\bt-7274.ico"
@@ -57,6 +54,7 @@ Type: filesandordirs; Name: "{app}\__pycache__"
 Type: dirifempty; Name: "{app}\plugins"
 Type: dirifempty; Name: "{app}\actions"
 Type: dirifempty; Name: "{app}\config\certs"
+Type: dirifempty; Name: "{app}\config\sounds"
 Type: dirifempty; Name: "{app}\config"
 Type: dirifempty; Name: "{app}\dashboard\static"
 Type: dirifempty; Name: "{app}\dashboard"

@@ -7,15 +7,12 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from core.paths import get_reminders_dir
+
 _CNW: dict = (
     {"creationflags": subprocess.CREATE_NO_WINDOW}
     if platform.system() == "Windows" else {}
 )
-
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
 
 
 def _get_os() -> str:
@@ -28,13 +25,7 @@ def _get_os() -> str:
 
 
 def _scripts_dir() -> Path:
-    if sys.platform == "win32":
-        from core.paths import get_user_config_dir
-        d = get_user_config_dir() / "reminders"
-    else:
-        d = Path.home() / ".bt" / "reminders"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return get_reminders_dir()
 
 
 def _sanitise(text: str, max_len: int = 200) -> str:
@@ -149,52 +140,23 @@ except Exception:
 
 def _schedule_windows(target_dt: datetime, task_name: str,
                       script_path: Path, message: str) -> str:
-    if getattr(sys, "frozen", False):
-        ps_path = _scripts_dir() / f"{task_name}.ps1"
-        safe_msg = message.replace("'", "''")
-        ps_body = (
-            f"$msg = '{safe_msg}'\n"
-            "try {\n"
-            "  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
-            "  $tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)\n"
-            "  $txt = $tpl.GetElementsByTagName('text')\n"
-            "  $txt.Item(0).AppendChild($tpl.CreateTextNode('BT-7274 Reminder')) | Out-Null\n"
-            "  $txt.Item(1).AppendChild($tpl.CreateTextNode($msg)) | Out-Null\n"
-            "  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('BT-7274').Show([Windows.UI.Notifications.ToastNotification]::new($tpl))\n"
-            "} catch {\n"
-            "  Add-Type -AssemblyName PresentationFramework\n"
-            "  [System.Windows.MessageBox]::Show($msg, 'BT-7274 Reminder') | Out-Null\n"
-            "}\n"
-            "[console]::beep(800, 180); [console]::beep(1000, 180); [console]::beep(1200, 180)\n"
-            "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
-        )
-        ps_path.write_text(ps_body, encoding="utf-8")
-        try:
-            script_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        exec_cmd = "powershell.exe"
-        exec_args = f'-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{ps_path}"'
-    else:
-        python_exe = Path(sys.executable)
-        pythonw = python_exe.parent / "pythonw.exe"
-        if pythonw.exists():
-            python_exe = pythonw
-        exec_cmd = str(python_exe)
-        exec_args = f'"{script_path}"'
+    python_exe = Path(sys.executable)
+    pythonw = python_exe.parent / "pythonw.exe"
+    if pythonw.exists():
+        python_exe = pythonw
 
     xml_path = _scripts_dir() / f"{task_name}.xml"
     xml_content = (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
         '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
-        '  <RegistrationInfo><Description>BT-7274 Reminder</Description></RegistrationInfo>\n'
+        '  <RegistrationInfo><Description>J.A.R.V.I.S Reminder</Description></RegistrationInfo>\n'
         '  <Triggers><TimeTrigger>\n'
         f'    <StartBoundary>{target_dt.strftime("%Y-%m-%dT%H:%M:%S")}</StartBoundary>\n'
         '    <Enabled>true</Enabled>\n'
         '  </TimeTrigger></Triggers>\n'
         '  <Actions><Exec>\n'
-        f'    <Command>{exec_cmd}</Command>\n'
-        f'    <Arguments>{exec_args}</Arguments>\n'
+        f'    <Command>{python_exe}</Command>\n'
+        f'    <Arguments>"{script_path}"</Arguments>\n'
         '  </Exec></Actions>\n'
         '  <Settings>\n'
         '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'

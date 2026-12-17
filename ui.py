@@ -25,14 +25,14 @@ from PyQt6.QtCore import (
     QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QBrush, QColor, QConicalGradient, QCursor, QDragEnterEvent, QDropEvent, QFont,
-    QFontDatabase, QGuiApplication, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath,
+    QAction, QBrush, QColor, QConicalGradient, QCursor, QDragEnterEvent, QDropEvent, QFont,
+    QFontDatabase, QGuiApplication, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath,
     QPen, QPixmap, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
-    QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
+    QStackedWidget, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
 )
 
 try:
@@ -46,15 +46,18 @@ except Exception:
     GestureTracker = None
 
 
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent
+from core.paths import (
+    ensure_user_config_initialized,
+    get_api_keys_path,
+    get_project_root,
+    get_user_config_dir,
+    resource_path,
+)
 
-from memory.config_manager import get_api_keys_path
+ensure_user_config_initialized()
 
-BASE_DIR   = _base_dir()
-CONFIG_DIR = BASE_DIR / "config"
+BASE_DIR   = get_project_root()
+CONFIG_DIR = get_user_config_dir()
 API_FILE   = get_api_keys_path()
 
 
@@ -69,7 +72,7 @@ def _read_full_config() -> dict:
 # Single source of truth for the release name — the window title, the header
 # badge and the readme must never disagree again.
 APP_VERSION  = "SRS // BT-7274 — MARK LV"
-APP_PROTOCOL = "PROTOCOL 3 // ONLINE"
+APP_PROTOCOL = "ONLINE"
 
 _DEFAULT_W, _DEFAULT_H = 1024, 762
 _MIN_W,     _MIN_H     = 880,  640
@@ -192,69 +195,21 @@ def qcol(h: str, a: int = 255) -> QColor:
 
 
 def _play_bt_hologram_sound():
-    """Synthesize and play an instant BT holographic sci-fi opening sweep."""
-    def _synth():
-        try:
-            if _OS == "Windows":
-                import winsound
-                import struct
-                import math
-                sr = 22050
-                duration = 0.22
-                n_samples = int(sr * duration)
-                data = bytearray()
-                for i in range(n_samples):
-                    t = i / sr
-                    f1 = 520 + 820 * (t / duration) ** 1.5
-                    f2 = 1040 + 1300 * (t / duration) ** 1.2
-                    env = (1.0 - (t / duration) ** 1.8) * min(1.0, t / 0.012)
-                    val = 0.55 * math.sin(2 * math.pi * f1 * t) + 0.45 * math.sin(2 * math.pi * f2 * t)
-                    sample = int(max(-32767, min(32767, val * env * 22000)))
-                    data.extend(struct.pack('<h', sample))
-                header = struct.pack(
-                    '<4sI4s4sIHHIIHH4sI',
-                    b'RIFF', 36 + len(data), b'WAVE',
-                    b'fmt ', 16, 1, 1, sr, sr * 2, 2, 16,
-                    b'data', len(data)
-                )
-                winsound.PlaySound(header + bytes(data), winsound.SND_MEMORY | winsound.SND_ASYNC)
-        except Exception:
-            pass
-    threading.Thread(target=_synth, daemon=True, name="bt-holo-sound").start()
+    """Play tactile BT HUD open sound cue cross-platform (no-op if disabled)."""
+    try:
+        from core.sound_cues import play_cue
+        play_cue("hud_open")
+    except Exception:
+        pass
 
 
 def _play_bt_transition_sound():
-    """Synthesize and play an epic BT holographic fullscreen transition sweep & chime."""
-    def _synth():
-        try:
-            if _OS == "Windows":
-                import winsound
-                import struct
-                import math
-                sr = 22050
-                duration = 0.36
-                n_samples = int(sr * duration)
-                data = bytearray()
-                for i in range(n_samples):
-                    t = i / sr
-                    # Ascending sci-fi power chord transition
-                    f1 = 440 + 880 * math.sqrt(t / duration)
-                    f2 = 880 + 1320 * (t / duration) ** 1.3
-                    f3 = 1760 + 440 * math.sin(t * 30.0)
-                    env = (1.0 - (t / duration) ** 1.4) * min(1.0, t / 0.008)
-                    val = 0.40 * math.sin(2 * math.pi * f1 * t) + 0.35 * math.sin(2 * math.pi * f2 * t) + 0.25 * math.sin(2 * math.pi * f3 * t)
-                    sample = int(max(-32767, min(32767, val * env * 24000)))
-                    data.extend(struct.pack('<h', sample))
-                header = struct.pack(
-                    '<4sI4s4sIHHIIHH4sI',
-                    b'RIFF', 36 + len(data), b'WAVE',
-                    b'fmt ', 16, 1, 1, sr, sr * 2, 2, 16,
-                    b'data', len(data)
-                )
-                winsound.PlaySound(header + bytes(data), winsound.SND_MEMORY | winsound.SND_ASYNC)
-        except Exception:
-            pass
-    threading.Thread(target=_synth, daemon=True, name="bt-trans-sound").start()
+    """Play tactile BT protocol / transition sound cue cross-platform."""
+    try:
+        from core.sound_cues import play_cue
+        play_cue("protocol_switch")
+    except Exception:
+        pass
 
 
 
@@ -350,13 +305,16 @@ class _SysMetrics:
         self._last_net   = nc
         self._last_net_t = now
 
-        # GPU and temperature change slowly and are the most expensive probes
-        # (NVML / WMI) — refresh them every 3rd cycle (~6 s) instead of every
-        # cycle, reusing the previous reading in between.
         self._slow_tick = (self._slow_tick + 1) % 3
         if self._slow_tick == 1:
-            gpu = self._get_gpu()
-            tmp = self._get_temp()
+            try:
+                from core.platform import get_platform_adapter
+                stats = get_platform_adapter().get_system_stats()
+                gpu = float(stats.gpu_percent) if stats.gpu_percent is not None else -1.0
+                tmp = float(stats.cpu_temp_c) if stats.cpu_temp_c is not None else -1.0
+            except Exception:
+                gpu = -1.0
+                tmp = -1.0
         else:
             gpu = self.gpu
             tmp = self.tmp
@@ -369,79 +327,20 @@ class _SysMetrics:
             self.tmp = tmp
 
     def _get_gpu(self) -> float:
-        # pynvml — subprocess-free; initialise once and reuse the handle.
-        # Re-initialising NVML on every poll is slow, so cache it and stop
-        # retrying pynvml entirely once it proves unavailable here.
-        if self._pynvml_ok is not False:
-            try:
-                if self._pynvml_h is None:
-                    import pynvml  # type: ignore
-                    pynvml.nvmlInit()
-                    self._pynvml    = pynvml
-                    self._pynvml_h  = pynvml.nvmlDeviceGetHandleByIndex(0)
-                    self._pynvml_ok = True
-                return float(self._pynvml.nvmlDeviceGetUtilizationRates(self._pynvml_h).gpu)
-            except Exception:
-                self._pynvml_ok = False
-
-        # Windows: nvml.dll via ctypes (already cached in _nvml_gpu_windows)
-        if _OS == "Windows":
-            return _nvml_gpu_windows()
-
-        # Linux / macOS: libnvidia-ml shared lib via ctypes — init once, reuse
         try:
-            import ctypes
-
-            class _Util(ctypes.Structure):
-                _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
-
-            if self._nv_unix is None:
-                _lib = "libnvidia-ml.so.1" if _OS == "Linux" else "libnvidia-ml.dylib"
-                nv = ctypes.CDLL(_lib)
-                nv.nvmlInit_v2()
-                dev = ctypes.c_void_p()
-                nv.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev))
-                self._nv_unix = (nv, dev)
-
-            nv, dev = self._nv_unix
-            u = _Util()
-            nv.nvmlDeviceGetUtilizationRates(dev, ctypes.byref(u))
-            return float(u.gpu)
+            from core.platform import get_platform_adapter
+            val = get_platform_adapter().get_system_stats().gpu_percent
+            return float(val) if val is not None else -1.0
         except Exception:
-            pass
-
-        return -1.0   # N/A — zero subprocess on all platforms
+            return -1.0
 
     def _get_temp(self) -> float:
-        # psutil — works on Linux; occasionally Windows with driver support
         try:
-            temps = psutil.sensors_temperatures()
-            for name in ["coretemp", "k10temp", "cpu_thermal", "acpitz",
-                         "cpu-thermal", "zenpower", "it8688"]:
-                if name in temps and temps[name]:
-                    return temps[name][0].current
-            for entries in temps.values():
-                if entries:
-                    return entries[0].current
+            from core.platform import get_platform_adapter
+            val = get_platform_adapter().get_system_stats().cpu_temp_c
+            return float(val) if val is not None else -1.0
         except Exception:
-            pass
-
-        # Windows: wmi module (pure Python COM, zero subprocess). Reuse a single
-        # connection — building a fresh wmi.WMI() on every poll spins up a COM
-        # connection each time and is very slow. Give up after one failure.
-        if _OS == "Windows" and self._wmi_ok is not False:
-            try:
-                if self._wmi_conn is None:
-                    import wmi  # type: ignore
-                    self._wmi_conn = wmi.WMI(namespace="root/wmi")
-                tz = self._wmi_conn.MSAcpi_ThermalZoneTemperature()
-                if tz:
-                    return (tz[0].CurrentTemperature / 10.0) - 273.15
-            except Exception:
-                self._wmi_ok   = False
-                self._wmi_conn = None
-
-        return -1.0   # N/A — zero subprocess on all platforms
+            return -1.0
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -536,11 +435,11 @@ class HudCanvas(QWidget):
         self.on_card_open_fullscreen = None
 
         self._bg_pix = None
-        bg_path = CONFIG_DIR / "chassis_backdrop.png"
+        bg_path = resource_path("config/chassis_backdrop.png")
         if bg_path.exists():
             self._bg_pix = QPixmap(str(bg_path))
         self._logo_pix = None
-        logo_path = CONFIG_DIR / "srs_delta_logo.png"
+        logo_path = resource_path("config/srs_delta_logo.png")
         if logo_path.exists():
             self._logo_pix = QPixmap(str(logo_path)).scaled(54, 46, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
@@ -2000,7 +1899,7 @@ class SysMonitorCard(QWidget):
             os_icon_lbl.setText("🍎")
             os_name = "MACOS"
         else:
-            tux_path = CONFIG_DIR / "tux_icon.png"
+            tux_path = resource_path("config/tux_icon.png")
             if tux_path.exists():
                 pix = QPixmap(str(tux_path)).scaled(16, 16, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
                 os_icon_lbl.setPixmap(pix)
@@ -2033,14 +1932,16 @@ class StatusStackCard(QWidget):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(5)
 
+        self._rows: dict[str, tuple[QWidget, QLabel, QLabel]] = {}
         items = [
-            ("LIGHTNING", "AI CORE", "ACTIVE", True),
-            ("BELL", "SEC", "CLEANED", False),
-            ("PROTOCOL_DOC", "PROTOCOL 3", "LINKED", False),
+            ("ai_backend", "LIGHTNING", "AI CORE", "STARTING", True),
+            ("tts", "BELL", "VOICE / TTS", "AUTO", False),
+            ("protocols", "PROTOCOL_DOC", "MODE", "NORMAL", False),
+            ("gestures", "PROTOCOL_DOC", "SUBSYSTEMS", "NOMINAL", False),
         ]
-        for icon_kind, title, val, is_highlight in items:
+        for key, icon_kind, title, val, is_highlight in items:
             tile = QWidget()
-            tile.setFixedHeight(34)
+            tile.setFixedHeight(32)
             if is_highlight:
                 tile.setStyleSheet("background: #041c30; border: 1.5px solid #00a8ff; border-radius: 4px;")
             else:
@@ -2066,10 +1967,31 @@ class StatusStackCard(QWidget):
             t_lay.addLayout(txt_col)
             t_lay.addStretch()
             lay.addWidget(tile)
+            self._rows[key] = (tile, t_top, t_val)
+
+    def update_status(self, key: str, title: str, value: str, state: str = "online"):
+        row = self._rows.get(key)
+        if not row:
+            return
+        tile, t_top, t_val = row
+        t_top.setText(title[:18])
+        t_val.setText((value or "ONLINE")[:22])
+        color = {
+            "online": "#00ff88",
+            "ok": "#00ff88",
+            "degraded": "#ffaa00",
+            "offline": "#ff4d6d",
+            "error": "#ff4d6d",
+            "disabled": "#5a8fa8",
+            "initializing": "#00e5ff",
+        }.get(state, "#00ff88")
+        border = "#ff4d6d" if state in ("error", "offline") else ("#ffaa00" if state == "degraded" else "#0f3850")
+        tile.setStyleSheet(f"background: #031422; border: 1px solid {border}; border-radius: 4px;")
+        t_val.setStyleSheet(f"color: {color}; background: transparent;")
 
 
 class CustomTitleBar(QWidget):
-    def __init__(self, title="SRS // BT-7274 — PROTOCOL 3 // ONLINE", parent=None):
+    def __init__(self, title="SRS // BT-7274 — ONLINE", parent=None):
         super().__init__(parent)
         self.setFixedHeight(30)
         self.setStyleSheet("background: #01070e; border-bottom: 1px solid #0c2434;")
@@ -2082,7 +2004,7 @@ class CustomTitleBar(QWidget):
         lay.setSpacing(8)
 
         srs_lbl = QLabel()
-        srs_p = CONFIG_DIR / "srs_badge.png"
+        srs_p = resource_path("config/srs_badge.png")
         if srs_p.exists():
             pix = QPixmap(str(srs_p)).scaled(24, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             srs_lbl.setPixmap(pix)
@@ -2228,6 +2150,9 @@ class MetricBar(QWidget):
 
 class LogWidget(QTextEdit):
     _sig = pyqtSignal(str)
+    _stream_start_sig = pyqtSignal(str)
+    _stream_chunk_sig = pyqtSignal(str)
+    _stream_end_sig   = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2259,6 +2184,7 @@ class LogWidget(QTextEdit):
         """)
         self._queue: list[str] = []
         self._typing  = False
+        self._streaming_active = False
         self._text    = ""
         self._pos     = 0
         self._tag     = "sys"
@@ -2266,13 +2192,65 @@ class LogWidget(QTextEdit):
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
         self._sig.connect(self._enqueue)
+        self._stream_start_sig.connect(self._on_stream_start)
+        self._stream_chunk_sig.connect(self._on_stream_chunk)
+        self._stream_end_sig.connect(self._on_stream_end)
+
+    def start_stream(self, prefix: str = "BT-7274: "):
+        self._stream_start_sig.emit(prefix)
+
+    def append_stream_chunk(self, chunk: str):
+        if chunk:
+            self._stream_chunk_sig.emit(chunk)
+
+    def end_stream(self):
+        self._stream_end_sig.emit()
+
+    def _on_stream_start(self, prefix: str):
+        if self._typing:
+            self._tmr.stop()
+            cur = self.textCursor()
+            cur.movePosition(cur.MoveOperation.End)
+            cur.insertText(self._text[self._pos:] + "\n")
+            self.setTextCursor(cur)
+            self._typing = False
+        self._streaming_active = True
+        cur = self.textCursor()
+        cur.movePosition(cur.MoveOperation.End)
+        fmt = cur.charFormat()
+        fmt.setForeground(QBrush(qcol(C.PRI)))
+        cur.insertText(prefix, fmt)
+        self.setTextCursor(cur)
+        self.ensureCursorVisible()
+
+    def _on_stream_chunk(self, chunk: str):
+        if not self._streaming_active:
+            return
+        cur = self.textCursor()
+        cur.movePosition(cur.MoveOperation.End)
+        fmt = cur.charFormat()
+        fmt.setForeground(QBrush(qcol(C.PRI)))
+        cur.insertText(chunk, fmt)
+        self.setTextCursor(cur)
+        self.ensureCursorVisible()
+
+    def _on_stream_end(self):
+        if self._streaming_active:
+            self._streaming_active = False
+            cur = self.textCursor()
+            cur.movePosition(cur.MoveOperation.End)
+            cur.insertText("\n")
+            self.setTextCursor(cur)
+            self.ensureCursorVisible()
+            if not self._typing and self._queue:
+                QTimer.singleShot(20, self._next)
 
     def append_log(self, text: str):
         self._sig.emit(text)
 
     def _enqueue(self, text: str):
         self._queue.append(text)
-        if not self._typing:
+        if not self._typing and not self._streaming_active:
             self._next()
 
     def _next(self):
@@ -2826,153 +2804,315 @@ class WebcamPIPOverlay(QWidget):
 
 
 class SetupOverlay(QWidget):
-    done = pyqtSignal(str, str)
+    """Zero-friction first-launch onboarding wizard with local server discovery & connection test."""
+
+    done = pyqtSignal(object)  # emits dict with provider/model/base_url/api_key/os_system/live_voice
+    _scan_done_sig = pyqtSignal(object)
+    _test_done_sig = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             SetupOverlay {{
-                background: rgba(0, 6, 10, 245);
-                border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                background: rgba(1, 10, 18, 248);
+                border: 1.5px solid {C.BORDER_A};
+                border-radius: 8px;
             }}
         """)
 
-        detected = {"darwin": "mac", "windows": "windows"}.get(
-            _OS.lower(), "linux"
-        )
-        self._sel_os = detected
+        self._sel_os = {"darwin": "mac", "windows": "windows"}.get(_OS.lower(), "linux")
+        self._scan_results: list[dict] = []
+
+        from memory.config_manager import AI_PROVIDERS, PROVIDER_DEFAULTS, get_ai_config
+        cur_ai = get_ai_config()
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 22, 30, 22)
-        layout.setSpacing(8)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(7)
 
         def _lbl(txt, font_size=9, bold=False, color=C.PRI,
                  align=Qt.AlignmentFlag.AlignCenter):
             w = QLabel(txt)
             w.setAlignment(align)
-            w.setFont(QFont("Courier New", font_size,
+            w.setFont(QFont("Segoe UI", font_size,
                             QFont.Weight.Bold if bold else QFont.Weight.Normal))
             w.setStyleSheet(f"color: {color}; background: transparent;")
             return w
 
-        layout.addWidget(_lbl("◈  INITIALISATION REQUIRED", 13, True))
-        layout.addWidget(_lbl("Configure J.A.R.V.I.S. before first boot.", 9, color=C.PRI_DIM))
-        layout.addSpacing(6)
+        layout.addWidget(_lbl("◈  BT-7274 NEURAL LINK ONBOARDING", 12, True))
+        layout.addWidget(_lbl("Choose a local LLM or cloud provider — zero .env editing required.", 8, color=C.PRI_DIM))
 
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"color: {C.BORDER};"); layout.addWidget(sep)
-        layout.addSpacing(4)
+        sep.setStyleSheet(f"background: {C.BORDER};"); sep.setFixedHeight(1)
+        layout.addWidget(sep)
 
-        key_header = QHBoxLayout()
-        key_header.setSpacing(6)
-        key_header.addWidget(_lbl("GEMINI API KEY", 8, color=C.TEXT_DIM,
-                                   align=Qt.AlignmentFlag.AlignLeft))
-        key_header.addStretch()
+        # ── Local Server Discovery Bar ──
+        scan_row = QHBoxLayout(); scan_row.setSpacing(6)
+        self._scan_lbl = _lbl("Scanning local LLM servers (Ollama :11434, LM Studio :1234)...", 8,
+                              color="#ffaa00", align=Qt.AlignmentFlag.AlignLeft)
+        scan_row.addWidget(self._scan_lbl, 1)
+        rescan_btn = QPushButton("↻ RESCAN LOCAL")
+        rescan_btn.setFixedHeight(22)
+        rescan_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        rescan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rescan_btn.setStyleSheet(f"""
+            QPushButton {{ background: #011320; color: {C.PRI}; border: 1px solid {C.BORDER_B}; border-radius: 3px; padding: 0 8px; }}
+            QPushButton:hover {{ border-color: {C.PRI}; }}
+        """)
+        rescan_btn.clicked.connect(self._start_scan)
+        scan_row.addWidget(rescan_btn)
+        layout.addLayout(scan_row)
 
-        studio_link = QLabel('<a href="https://aistudio.google.com/app/apikey" style="color: #00d4ff; text-decoration: none; font-weight: bold;">🔑 Get Free Key ↗</a>')
-        studio_link.setFont(QFont("Courier New", 8))
-        studio_link.setOpenExternalLinks(True)
-        studio_link.setCursor(Qt.CursorShape.PointingHandCursor)
-        studio_link.setStyleSheet("background: transparent;")
-        studio_link.setToolTip("Open Google AI Studio in your default browser to generate a free Gemini API key")
-        key_header.addWidget(studio_link)
-        layout.addLayout(key_header)
+        self._local_chips_row = QHBoxLayout(); self._local_chips_row.setSpacing(6)
+        layout.addLayout(self._local_chips_row)
 
+        # ── Provider Selector ──
+        layout.addWidget(_lbl("AI BACKEND PROVIDER", 8, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
+        self._provider_combo = QComboBox()
+        self._provider_combo.setFixedHeight(30)
+        self._provider_combo.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        self._provider_combo.setStyleSheet("""
+            QComboBox { background: #010e1a; color: #ffffff; border: 1px solid #144460; border-radius: 4px; padding: 2px 8px; }
+            QComboBox QAbstractItemView { background: #021220; color: #00e5ff; selection-background-color: #06304c; }
+        """)
+        for p_key in AI_PROVIDERS:
+            meta = PROVIDER_DEFAULTS[p_key]
+            self._provider_combo.addItem(meta["label"], p_key)
+        layout.addWidget(self._provider_combo)
+
+        # ── Model + Base URL ──
+        mb_row = QHBoxLayout(); mb_row.setSpacing(8)
+        m_col = QVBoxLayout(); m_col.setSpacing(2)
+        m_col.addWidget(_lbl("MODEL", 7, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
+        self._model_combo = QComboBox()
+        self._model_combo.setEditable(True)
+        self._model_combo.setFixedHeight(28)
+        self._model_combo.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        self._model_combo.setStyleSheet("""
+            QComboBox { background: #010e1a; color: #ffffff; border: 1px solid #144460; border-radius: 4px; padding: 2px 6px; }
+            QComboBox QAbstractItemView { background: #021220; color: #00e5ff; }
+        """)
+        m_col.addWidget(self._model_combo)
+        mb_row.addLayout(m_col, 1)
+
+        u_col = QVBoxLayout(); u_col.setSpacing(2)
+        u_col.addWidget(_lbl("BASE URL / ENDPOINT", 7, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
+        self._url_input = QLineEdit()
+        self._url_input.setFixedHeight(28)
+        self._url_input.setFont(QFont("Segoe UI", 8))
+        self._url_input.setStyleSheet(f"QLineEdit {{ background: #010e1a; color: {C.TEXT}; border: 1px solid {C.BORDER_B}; border-radius: 4px; padding: 2px 8px; }}")
+        u_col.addWidget(self._url_input)
+        mb_row.addLayout(u_col, 1)
+        layout.addLayout(mb_row)
+
+        # ── API Key + Test Connection ──
+        key_hdr = QHBoxLayout(); key_hdr.setSpacing(6)
+        self._key_title_lbl = _lbl("API KEY", 7, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft)
+        key_hdr.addWidget(self._key_title_lbl)
+        key_hdr.addStretch()
+        self._studio_link = QLabel('<a href="https://aistudio.google.com/app/apikey" style="color: #00d4ff; text-decoration: none; font-weight: bold;">🔑 Get Gemini Key ↗</a>')
+        self._studio_link.setFont(QFont("Segoe UI", 8))
+        self._studio_link.setOpenExternalLinks(True)
+        self._studio_link.setStyleSheet("background: transparent;")
+        key_hdr.addWidget(self._studio_link)
+        layout.addLayout(key_hdr)
+
+        key_row = QHBoxLayout(); key_row.setSpacing(6)
         self._key_input = QLineEdit()
         self._key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._key_input.setPlaceholderText("Paste Gemini API Key (AIza...)")
-        self._key_input.setFont(QFont("Courier New", 10))
-        self._key_input.setFixedHeight(32)
-        self._key_input.returnPressed.connect(self._submit)
+        self._key_input.setPlaceholderText("Paste API key (optional for Ollama / LM Studio)")
+        self._key_input.setFixedHeight(30)
         self._key_input.setStyleSheet(f"""
-            QLineEdit {{
-                background: #000d12; color: {C.TEXT};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px;
-            }}
+            QLineEdit {{ background: #010e1a; color: {C.TEXT}; border: 1px solid {C.BORDER_B}; border-radius: 4px; padding: 4px 8px; }}
             QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
         """)
-        layout.addWidget(self._key_input)
+        key_row.addWidget(self._key_input, 1)
 
-        help_lbl = QLabel('Get your free API key at <a href="https://aistudio.google.com/app/apikey" style="color: #00d4ff; text-decoration: underline;">Google AI Studio</a>')
-        help_lbl.setFont(QFont("Courier New", 7))
-        help_lbl.setOpenExternalLinks(True)
-        help_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
-        help_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; padding-top: 1px;")
-        layout.addWidget(help_lbl)
-        layout.addSpacing(8)
+        self._test_btn = QPushButton("▸ TEST CONNECTION")
+        self._test_btn.setFixedHeight(30)
+        self._test_btn.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        self._test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._test_btn.setStyleSheet(f"""
+            QPushButton {{ background: rgba(0, 229, 255, 0.12); color: {C.PRI}; border: 1px solid {C.PRI}; border-radius: 4px; padding: 0 10px; }}
+            QPushButton:hover {{ background: rgba(0, 229, 255, 0.25); }}
+        """)
+        self._test_btn.clicked.connect(self._run_test_connection)
+        key_row.addWidget(self._test_btn)
+        layout.addLayout(key_row)
 
-        sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
-        sep2.setStyleSheet(f"color: {C.BORDER};"); layout.addWidget(sep2)
-        layout.addSpacing(4)
+        self._diag_lbl = _lbl("Local servers can run offline; cloud APIs require a key.", 8,
+                              color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft)
+        self._diag_lbl.setWordWrap(True)
+        layout.addWidget(self._diag_lbl)
 
-        layout.addWidget(_lbl("OPERATING SYSTEM", 8, color=C.TEXT_DIM,
-                               align=Qt.AlignmentFlag.AlignLeft))
-        det_name = {"windows": "Windows", "mac": "macOS", "linux": "Linux"}[detected]
-        layout.addWidget(_lbl(f"Auto-detected: {det_name}", 8, color=C.ACC2,
-                               align=Qt.AlignmentFlag.AlignLeft))
+        self._live_voice_chk = QCheckBox("Enable Gemini Live Bidirectional Audio (when using Gemini)")
+        self._live_voice_chk.setChecked(bool(cur_ai.get("live_voice_enabled", True)))
+        self._live_voice_chk.setFont(QFont("Segoe UI", 8))
+        self._live_voice_chk.setStyleSheet(f"QCheckBox {{ color: {C.TEXT}; background: transparent; }}")
+        layout.addWidget(self._live_voice_chk)
 
-        os_row = QHBoxLayout(); os_row.setSpacing(6)
-        self._os_btns: dict[str, QPushButton] = {}
-        for key, label in [("windows","⊞  Windows"),("mac","  macOS"),("linux","🐧  Linux")]:
-            btn = QPushButton(label)
-            btn.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
-            btn.setFixedHeight(32)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _, k=key: self._sel(k))
-            os_row.addWidget(btn)
-            self._os_btns[key] = btn
-        layout.addLayout(os_row)
-        self._sel(detected)
-        layout.addSpacing(12)
+        # ── Submit ──
+        det_label = {"windows": "Windows", "mac": "macOS", "linux": "Linux"}.get(self._sel_os, "Linux")
+        layout.addWidget(_lbl(f"Host OS Detected: {det_label}  (100% Native Adapter Active)", 7,
+                              color="#00ff88", align=Qt.AlignmentFlag.AlignLeft))
 
-        init_btn = QPushButton("▸  INITIALISE SYSTEMS")
-        init_btn.setFont(QFont("Courier New", 10, QFont.Weight.Bold))
-        init_btn.setFixedHeight(36)
+        init_btn = QPushButton("▸  INITIALISE BT-7274 SYSTEMS")
+        init_btn.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        init_btn.setFixedHeight(34)
         init_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         init_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
-            }}
-            QPushButton:hover {{
-                background: {C.PRI_GHO}; border: 1px solid {C.PRI};
-            }}
+            QPushButton {{ background: rgba(0, 255, 136, 0.14); color: #00ff88; border: 1.5px solid #00ff88; border-radius: 4px; letter-spacing: 1px; }}
+            QPushButton:hover {{ background: rgba(0, 255, 136, 0.28); }}
         """)
         init_btn.clicked.connect(self._submit)
         layout.addWidget(init_btn)
 
-    def _sel(self, key: str):
-        self._sel_os = key
-        pal = {"windows":(C.PRI,"#001a22"),"mac":(C.ACC2,"#1a1400"),"linux":(C.GREEN,"#001a0d")}
-        for k, btn in self._os_btns.items():
-            if k == key:
-                fg, bg = pal[k]
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background: {fg}; color: {bg};
-                        border: none; border-radius: 3px; font-weight: bold;
-                    }}
-                """)
-            else:
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background: #000d12; color: {C.TEXT_DIM};
-                        border: 1px solid {C.BORDER}; border-radius: 3px;
-                    }}
-                    QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
-                """)
+        self._scan_done_sig.connect(self._on_scan_finished)
+        self._test_done_sig.connect(self._on_test_finished)
+        self._provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+
+        idx = self._provider_combo.findData(cur_ai.get("provider", "gemini"))
+        if idx >= 0:
+            self._provider_combo.setCurrentIndex(idx)
+        self._on_provider_changed()
+        if cur_ai.get("model"):
+            self._model_combo.setCurrentText(cur_ai["model"])
+        if cur_ai.get("base_url"):
+            self._url_input.setText(cur_ai["base_url"])
+        if cur_ai.get("api_key"):
+            self._key_input.setText(cur_ai["api_key"])
+
+        self._start_scan()
+
+    def _on_provider_changed(self):
+        from memory.config_manager import PROVIDER_DEFAULTS, get_provider_api_key
+        p = self._provider_combo.currentData() or "gemini"
+        meta = PROVIDER_DEFAULTS.get(p, PROVIDER_DEFAULTS["gemini"])
+        self._url_input.setText(meta.get("base_url", ""))
+        self._model_combo.clear()
+        self._model_combo.addItem(meta.get("model", ""))
+        for srv in self._scan_results:
+            if srv.get("provider") == p and (srv.get("online") or srv.get("reachable")):
+                for m in srv.get("models", []):
+                    if self._model_combo.findText(m) < 0:
+                        self._model_combo.addItem(m)
+                if srv.get("models"):
+                    self._model_combo.setCurrentText(srv["models"][0])
+        needs_key = meta.get("needs_key", True)
+        self._key_title_lbl.setText("API KEY (REQUIRED)" if needs_key else "API KEY (OPTIONAL FOR LOCAL)")
+        self._studio_link.setVisible(p == "gemini")
+        self._live_voice_chk.setVisible(p == "gemini")
+        saved_key = get_provider_api_key(p)
+        if saved_key:
+            self._key_input.setText(saved_key)
+        else:
+            self._key_input.clear()
+
+    def _start_scan(self):
+        self._scan_lbl.setText("Scanning http://localhost:11434 & :1234 ...")
+        def _worker():
+            try:
+                from core.ai_router import scan_local_llm_servers
+                res = scan_local_llm_servers(timeout=1.2)
+            except Exception:
+                res = []
+            self._scan_done_sig.emit(res)
+        threading.Thread(target=_worker, daemon=True, name="bt-local-scan").start()
+
+    def _on_scan_finished(self, results: list[dict]):
+        self._scan_results = results or []
+        while self._local_chips_row.count():
+            item = self._local_chips_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        found = [r for r in self._scan_results if r.get("online") or r.get("reachable")]
+        if not found:
+            self._scan_lbl.setText("No local servers active (:11434 / :1234). Configure cloud or start Ollama/LM Studio.")
+            self._scan_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            return
+
+        summary = " • ".join(f"{r.get('name', r.get('label', r['provider']))} ({len(r.get('models', []))} models)" for r in found)
+        self._scan_lbl.setText(f"● Detected local LLMs: {summary}")
+        self._scan_lbl.setStyleSheet("color: #00ff88; background: transparent;")
+
+        for srv in found:
+            prov = srv["provider"]
+            models = srv.get("models") or [""]
+            srv_lbl = srv.get("name") or srv.get("label") or prov
+            btn = QPushButton(f"Use {srv_lbl}: {models[0] or 'ready'}")
+            btn.setFixedHeight(24)
+            btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet("QPushButton { background: rgba(0,255,136,0.12); color: #00ff88; border: 1px solid #00ff88; border-radius: 3px; padding: 0 8px; }")
+            btn.clicked.connect(lambda _=False, s=srv: self._select_scanned(s))
+            self._local_chips_row.addWidget(btn)
+
+    def _select_scanned(self, srv: dict):
+        idx = self._provider_combo.findData(srv["provider"])
+        if idx >= 0:
+            self._provider_combo.setCurrentIndex(idx)
+        self._url_input.setText(srv.get("url") or srv.get("base_url") or "")
+        self._model_combo.clear()
+        for m in srv.get("models", []):
+            self._model_combo.addItem(m)
+        if srv.get("models"):
+            self._model_combo.setCurrentText(srv["models"][0])
+        srv_lbl = srv.get("name") or srv.get("label") or srv.get("provider", "local")
+        self._diag_lbl.setText(f"● Selected {srv_lbl} ({srv.get('latency_ms', 0)} ms) — ready to test or initialise.")
+        self._diag_lbl.setStyleSheet("color: #00ff88; background: transparent;")
+
+    def _run_test_connection(self):
+        p = self._provider_combo.currentData() or "gemini"
+        model = self._model_combo.currentText().strip()
+        url = self._url_input.text().strip()
+        key = self._key_input.text().strip()
+        self._test_btn.setEnabled(False)
+        self._diag_lbl.setText("Testing connection...")
+        self._diag_lbl.setStyleSheet("color: #ffaa00; background: transparent;")
+
+        def _worker():
+            from core.ai_router import test_provider_connection
+            res = test_provider_connection(p, base_url=url, model=model, api_key=key, timeout=8.0)
+            self._test_done_sig.emit(res)
+        threading.Thread(target=_worker, daemon=True, name="bt-test-conn").start()
+
+    def _on_test_finished(self, res):
+        self._test_btn.setEnabled(True)
+        if getattr(res, "ok", False):
+            self._diag_lbl.setText(f"● {res.message}")
+            self._diag_lbl.setStyleSheet("color: #00ff88; background: transparent;")
+            for m in getattr(res, "models", [])[:15]:
+                if self._model_combo.findText(m) < 0:
+                    self._model_combo.addItem(m)
+        else:
+            msg = getattr(res, "diagnostic", "") or getattr(res, "message", "Connection failed.")
+            self._diag_lbl.setText(f"✕ {msg}")
+            self._diag_lbl.setStyleSheet("color: #ff4d6d; background: transparent;")
 
     def _submit(self):
+        from memory.config_manager import PROVIDER_DEFAULTS
+        p = self._provider_combo.currentData() or "gemini"
+        meta = PROVIDER_DEFAULTS.get(p, PROVIDER_DEFAULTS["gemini"])
         key = self._key_input.text().strip()
-        if not key:
-            self._key_input.setStyleSheet(
-                self._key_input.styleSheet() +
-                f" QLineEdit {{ border: 1px solid {C.RED}; }}"
-            )
+        model = self._model_combo.currentText().strip()
+        url = self._url_input.text().strip() or meta.get("base_url", "")
+
+        if meta.get("needs_key") and not key and not (p == "openai_compatible" and "localhost" in url):
+            self._diag_lbl.setText("✕ Cloud provider requires an API key (or choose Ollama / LM Studio for offline).")
+            self._diag_lbl.setStyleSheet("color: #ff4d6d; background: transparent;")
+            self._key_input.setFocus()
             return
-        self.done.emit(key, self._sel_os)
+
+        self.done.emit({
+            "provider": p,
+            "model": model or meta.get("model", ""),
+            "base_url": url,
+            "api_key": key,
+            "os_system": self._sel_os,
+            "live_voice": bool(self._live_voice_chk.isChecked()),
+        })
 
 
 class HueWheel(QWidget):
@@ -3073,7 +3213,9 @@ class CustomizeOverlay(QWidget):
     """Vanguard-Class Titan Cockpit HUD Settings Modal."""
 
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
-    _OW, _OH = 560, 600
+    _ai_scan_sig = pyqtSignal(object)
+    _ai_test_sig = pyqtSignal(object)
+    _OW, _OH = 660, 620
 
     def __init__(self, assistant_name="BT-7274", user_name="",
                  ui_color=DEFAULT_UI_COLOR, voice="", pip_enabled=False, gestures_enabled=False,
@@ -3107,6 +3249,11 @@ class CustomizeOverlay(QWidget):
         self.on_wake_toggle = None
         self.on_ptt_toggle = None
         self.on_brief_toggle = None
+        self.on_backend_changed = None
+        self.on_voice_output_toggled = None
+        self.on_sound_cues_toggled = None
+        self.on_hotkey_changed = None
+        self.on_protocol_selected = None
 
         self._pip_enabled = pip_enabled
         self._gestures_enabled = gestures_enabled
@@ -3170,10 +3317,12 @@ class CustomizeOverlay(QWidget):
         tab_row.setSpacing(6)
         self._tab_btns: list[QPushButton] = []
         tabs_def = [
-            ("◈ IDENTITY && THEMES", 0),
-            ("◈ VOICE && AUDIO", 1),
-            ("◈ SENSORS && VISION", 2),
-            ("◈ SUBSYSTEMS", 3),
+            ("◈ IDENTITY", 0),
+            ("◈ AI BACKEND", 1),
+            ("◈ VOICE && TTS", 2),
+            ("◈ FOCUS && HOTKEY", 3),
+            ("◈ SENSORS", 4),
+            ("◈ SYSTEM", 5),
         ]
         for label, idx in tabs_def:
             tb = QPushButton(label)
@@ -3185,14 +3334,25 @@ class CustomizeOverlay(QWidget):
             tab_row.addWidget(tb)
         main_lay.addLayout(tab_row)
 
-        # ── Stacked Tab Container ─────────────────────────────────────────────
+        # ── Stacked Tab Container (scrollable on smaller screens) ────────────
         self._stack = QStackedWidget()
         self._stack.setStyleSheet("background: transparent;")
-        main_lay.addWidget(self._stack, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("""
+            QScrollArea { background: transparent; border: none; }
+            QScrollBar:vertical { background: #010a14; width: 6px; border: none; }
+            QScrollBar::handle:vertical { background: #144460; border-radius: 3px; min-height: 20px; }
+        """)
+        scroll.setWidget(self._stack)
+        main_lay.addWidget(scroll, 1)
 
         # Build each tab
         self._build_tab_identity(assistant_name, user_name, ui_color)
+        self._build_tab_ai_backend()
         self._build_tab_voice(voice)
+        self._build_tab_protocols()
         self._build_tab_sensors()
         self._build_tab_subsystems()
 
@@ -3394,35 +3554,267 @@ class CustomizeOverlay(QWidget):
         lay.addStretch()
         self._stack.addWidget(page)
 
-    # ── TAB 2: VOICE & AUDIO ─────────────────────────────────────────────────
+    # ── TAB 2: AI BACKEND ROUTER ─────────────────────────────────────────────
+    def _build_tab_ai_backend(self):
+        from memory.config_manager import AI_PROVIDERS, PROVIDER_DEFAULTS, get_ai_config
+        cur_ai = get_ai_config()
+        self._orig_ai_cfg = dict(cur_ai)
+        self._ai_scan_results: list[dict] = []
+
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 6, 4, 6)
+        lay.setSpacing(7)
+
+        scan_hdr = QHBoxLayout()
+        self._ai_scan_lbl = self._lbl("LOCAL LLM DISCOVERY (OLLAMA :11434 / LM STUDIO :1234)", 8)
+        scan_hdr.addWidget(self._ai_scan_lbl, 1)
+        scan_btn = QPushButton("↻ SCAN LOCAL")
+        scan_btn.setFixedHeight(22)
+        scan_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        scan_btn.setStyleSheet("QPushButton { background: #011320; color: #00e5ff; border: 1px solid #144460; border-radius: 3px; padding: 0 8px; }")
+        scan_btn.clicked.connect(self._ai_start_scan)
+        scan_hdr.addWidget(scan_btn)
+        lay.addLayout(scan_hdr)
+
+        self._ai_chips_row = QHBoxLayout(); self._ai_chips_row.setSpacing(6)
+        lay.addLayout(self._ai_chips_row)
+
+        lay.addWidget(self._lbl("ACTIVE AI PROVIDER", 8))
+        self._ai_provider_combo = QComboBox()
+        self._ai_provider_combo.setFixedHeight(30)
+        self._ai_provider_combo.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        self._ai_provider_combo.setStyleSheet("""
+            QComboBox { background: #010e1a; color: #ffffff; border: 1px solid #144460; border-radius: 4px; padding: 2px 8px; }
+            QComboBox QAbstractItemView { background: #021220; color: #00e5ff; }
+        """)
+        for p_key in AI_PROVIDERS:
+            self._ai_provider_combo.addItem(PROVIDER_DEFAULTS[p_key]["label"], p_key)
+        lay.addWidget(self._ai_provider_combo)
+
+        row2 = QHBoxLayout(); row2.setSpacing(8)
+        mc = QVBoxLayout(); mc.setSpacing(2)
+        mc.addWidget(self._lbl("MODEL IDENTIFIER", 7))
+        self._ai_model_combo = QComboBox()
+        self._ai_model_combo.setEditable(True)
+        self._ai_model_combo.setFixedHeight(28)
+        self._ai_model_combo.setStyleSheet("QComboBox { background: #010e1a; color: #ffffff; border: 1px solid #144460; border-radius: 4px; padding: 2px 6px; }")
+        mc.addWidget(self._ai_model_combo)
+        row2.addLayout(mc, 1)
+
+        uc = QVBoxLayout(); uc.setSpacing(2)
+        uc.addWidget(self._lbl("ENDPOINT BASE URL", 7))
+        self._ai_url_input = QLineEdit()
+        self._ai_url_input.setFixedHeight(28)
+        self._ai_url_input.setStyleSheet(self._input_style())
+        uc.addWidget(self._ai_url_input)
+        row2.addLayout(uc, 1)
+        lay.addLayout(row2)
+
+        lay.addWidget(self._lbl("API KEY (ENCRYPTED LOCAL STORAGE — BLANK KEEPS EXISTING)", 7))
+        k_row = QHBoxLayout(); k_row.setSpacing(6)
+        self._ai_key_input = QLineEdit()
+        self._ai_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ai_key_input.setPlaceholderText("Paste API key or leave blank for Ollama / LM Studio")
+        self._ai_key_input.setFixedHeight(28)
+        self._ai_key_input.setStyleSheet(self._input_style())
+        k_row.addWidget(self._ai_key_input, 1)
+
+        self._ai_test_btn = QPushButton("▸ TEST CONNECTION")
+        self._ai_test_btn.setFixedHeight(28)
+        self._ai_test_btn.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        self._ai_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ai_test_btn.setStyleSheet("QPushButton { background: rgba(0,229,255,0.14); color: #00e5ff; border: 1px solid #00e5ff; border-radius: 4px; padding: 0 10px; }")
+        self._ai_test_btn.clicked.connect(self._ai_run_test)
+        k_row.addWidget(self._ai_test_btn)
+        lay.addLayout(k_row)
+
+        self._ai_diag_lbl = self._lbl("Select a provider & test connectivity before applying.", 8, color="#5a8fa8")
+        self._ai_diag_lbl.setWordWrap(True)
+        lay.addWidget(self._ai_diag_lbl)
+
+        self._ai_live_chk = QCheckBox("Use Gemini Live bidirectional voice stream (when Gemini provider active)")
+        self._ai_live_chk.setChecked(bool(cur_ai.get("live_voice_enabled", True)))
+        self._ai_live_chk.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        self._ai_live_chk.setStyleSheet("QCheckBox { color: #d0f4fc; background: transparent; }")
+        lay.addWidget(self._ai_live_chk)
+
+        lay.addStretch()
+        self._stack.addWidget(page)
+
+        self._ai_scan_sig.connect(self._ai_on_scan_done)
+        self._ai_test_sig.connect(self._ai_on_test_done)
+        self._ai_provider_combo.currentIndexChanged.connect(self._ai_on_provider_pick)
+
+        idx = self._ai_provider_combo.findData(cur_ai.get("provider", "gemini"))
+        if idx >= 0:
+            self._ai_provider_combo.setCurrentIndex(idx)
+        self._ai_on_provider_pick()
+        if cur_ai.get("model"):
+            self._ai_model_combo.setCurrentText(cur_ai["model"])
+        if cur_ai.get("base_url"):
+            self._ai_url_input.setText(cur_ai["base_url"])
+        if cur_ai.get("api_key"):
+            self._ai_key_input.setText(cur_ai["api_key"])
+        self._ai_start_scan()
+
+    def _ai_on_provider_pick(self):
+        from memory.config_manager import PROVIDER_DEFAULTS, get_provider_api_key
+        p = self._ai_provider_combo.currentData() or "gemini"
+        meta = PROVIDER_DEFAULTS.get(p, PROVIDER_DEFAULTS["gemini"])
+        self._ai_url_input.setText(meta.get("base_url", ""))
+        self._ai_model_combo.clear()
+        self._ai_model_combo.addItem(meta.get("model", ""))
+        for srv in self._ai_scan_results:
+            if srv.get("provider") == p and (srv.get("online") or srv.get("reachable")):
+                for m in srv.get("models", []):
+                    if self._ai_model_combo.findText(m) < 0:
+                        self._ai_model_combo.addItem(m)
+                if srv.get("models"):
+                    self._ai_model_combo.setCurrentText(srv["models"][0])
+        self._ai_live_chk.setVisible(p == "gemini")
+        k = get_provider_api_key(p)
+        if k:
+            self._ai_key_input.setText(k)
+        else:
+            self._ai_key_input.clear()
+
+    def _ai_start_scan(self):
+        def _w():
+            try:
+                from core.ai_router import scan_local_llm_servers
+                self._ai_scan_sig.emit(scan_local_llm_servers(timeout=1.2))
+            except Exception:
+                self._ai_scan_sig.emit([])
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _ai_on_scan_done(self, results: list[dict]):
+        self._ai_scan_results = results or []
+        while self._ai_chips_row.count():
+            it = self._ai_chips_row.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        found = [r for r in self._ai_scan_results if r.get("online") or r.get("reachable")]
+        if not found:
+            self._ai_scan_lbl.setText("LOCAL LLM DISCOVERY: None detected on :11434 / :1234")
+            return
+        self._ai_scan_lbl.setText("● LOCAL SERVERS ONLINE — CLICK TO SELECT:")
+        for srv in found:
+            models = srv.get("models") or [""]
+            srv_lbl = srv.get("name") or srv.get("label") or srv["provider"]
+            btn = QPushButton(f"{srv_lbl} ({models[0] or 'ready'})")
+            btn.setFixedHeight(22)
+            btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+            btn.setStyleSheet("QPushButton { background: rgba(0,255,136,0.12); color: #00ff88; border: 1px solid #00ff88; border-radius: 3px; padding: 0 8px; }")
+            btn.clicked.connect(lambda _=False, s=srv: self._ai_pick_local(s))
+            self._ai_chips_row.addWidget(btn)
+
+    def _ai_pick_local(self, srv: dict):
+        idx = self._ai_provider_combo.findData(srv["provider"])
+        if idx >= 0:
+            self._ai_provider_combo.setCurrentIndex(idx)
+        self._ai_url_input.setText(srv.get("url") or srv.get("base_url") or "")
+        self._ai_model_combo.clear()
+        for m in srv.get("models", []):
+            self._ai_model_combo.addItem(m)
+        if srv.get("models"):
+            self._ai_model_combo.setCurrentText(srv["models"][0])
+
+    def _ai_run_test(self):
+        p = self._ai_provider_combo.currentData() or "gemini"
+        model = self._ai_model_combo.currentText().strip()
+        url = self._ai_url_input.text().strip()
+        key = self._ai_key_input.text().strip()
+        self._ai_test_btn.setEnabled(False)
+        self._ai_diag_lbl.setText("Testing endpoint...")
+        self._ai_diag_lbl.setStyleSheet("color: #ffaa00; background: transparent;")
+        def _w():
+            from core.ai_router import test_provider_connection
+            self._ai_test_sig.emit(test_provider_connection(p, base_url=url, model=model, api_key=key, timeout=8.0))
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _ai_on_test_done(self, res):
+        self._ai_test_btn.setEnabled(True)
+        if getattr(res, "ok", False):
+            self._ai_diag_lbl.setText(f"● {res.message}")
+            self._ai_diag_lbl.setStyleSheet("color: #00ff88; background: transparent;")
+            for m in getattr(res, "models", [])[:15]:
+                if self._ai_model_combo.findText(m) < 0:
+                    self._ai_model_combo.addItem(m)
+        else:
+            msg = getattr(res, "diagnostic", "") or getattr(res, "message", "Connection error.")
+            self._ai_diag_lbl.setText(f"✕ {msg}")
+            self._ai_diag_lbl.setStyleSheet("color: #ff4d6d; background: transparent;")
+
+    # ── TAB 3: VOICE & AUDIO ─────────────────────────────────────────────────
     def _build_tab_voice(self, voice: str):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(4, 6, 4, 6)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         from memory.config_manager import (
             AVAILABLE_VOICES, DEFAULT_VOICE, get_tts_engine,
             get_elevenlabs_config, get_fish_audio_config,
+            get_voice_output_enabled, get_sound_cues_enabled, get_piper_model_path,
         )
+
+        tog_row = QHBoxLayout(); tog_row.setSpacing(8)
+        self._voice_out_btn = self._toggle_row(
+            "🔊  OFFLINE VOICE OUTPUT (TTS)", get_voice_output_enabled(), self._on_voice_out_click
+        )
+        tog_row.addWidget(self._voice_out_btn)
+        self._cues_btn = self._toggle_row(
+            "♪  TACTILE HUD SOUND CUES", get_sound_cues_enabled(), self._on_cues_click
+        )
+        tog_row.addWidget(self._cues_btn)
+        lay.addLayout(tog_row)
 
         lay.addWidget(self._lbl("SYNTHETIC NEURAL VOICE ENGINE", 8))
         self._sel_engine = get_tts_engine()
         self._engine_btns: dict[str, QPushButton] = {}
-        eng_row = QHBoxLayout(); eng_row.setSpacing(6)
-        for e_key, e_label in [
+        eng_row1 = QHBoxLayout(); eng_row1.setSpacing(5)
+        eng_row2 = QHBoxLayout(); eng_row2.setSpacing(5)
+        for idx_e, (e_key, e_label) in enumerate([
             ("gemini_live", "⚡ Gemini Live"),
+            ("local_auto", "🔊 Local Auto"),
+            ("piper", "🦜 Piper Offline"),
+            ("os_tts", "🗣 OS Native TTS"),
             ("elevenlabs", "🎙 ElevenLabs"),
             ("fish_audio", "🐟 Fish Audio"),
-        ]:
+        ]):
             eb = QPushButton(e_label)
-            eb.setFixedHeight(30)
-            eb.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            eb.setFixedHeight(26)
+            eb.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
             eb.setCursor(Qt.CursorShape.PointingHandCursor)
             eb.clicked.connect(lambda _=False, k=e_key: self._on_engine_pick(k))
             self._engine_btns[e_key] = eb
-            eng_row.addWidget(eb)
-        lay.addLayout(eng_row)
+            (eng_row1 if idx_e < 3 else eng_row2).addWidget(eb)
+        lay.addLayout(eng_row1)
+        lay.addLayout(eng_row2)
+
+        # Local / Piper container
+        self._piper_cont = QWidget()
+        self._piper_cont.setStyleSheet("background: transparent;")
+        pip_lay = QVBoxLayout(self._piper_cont)
+        pip_lay.setContentsMargins(0, 2, 0, 2)
+        pip_lay.setSpacing(4)
+        pip_lay.addWidget(self._lbl("LOCAL PIPER MODEL (.ONNX) — FALLS BACK TO OS TTS / TEXT", 7))
+        pip_row = QHBoxLayout(); pip_row.setSpacing(6)
+        self._piper_path_input = QLineEdit(get_piper_model_path())
+        self._piper_path_input.setPlaceholderText("Optional path to voice.onnx (leave blank for auto-scan / OS TTS)")
+        self._piper_path_input.setFixedHeight(26)
+        self._piper_path_input.setStyleSheet(self._input_style())
+        pip_row.addWidget(self._piper_path_input, 1)
+        pip_browse = QPushButton("BROWSE")
+        pip_browse.setFixedHeight(26)
+        pip_browse.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        pip_browse.setStyleSheet("QPushButton { background: #011320; color: #00e5ff; border: 1px solid #144460; border-radius: 3px; padding: 0 8px; }")
+        pip_browse.clicked.connect(self._browse_piper_model)
+        pip_row.addWidget(pip_browse)
+        pip_lay.addLayout(pip_row)
+        lay.addWidget(self._piper_cont)
 
         # Gemini Voices container
         self._gemini_cont = QWidget()
@@ -3530,9 +3922,121 @@ class CustomizeOverlay(QWidget):
         lay.addStretch()
         self._stack.addWidget(page)
 
+    def _browse_piper_model(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Piper Voice Model", "", "ONNX Models (*.onnx);;All Files (*)")
+        if path:
+            self._piper_path_input.setText(path)
+
+    def _on_voice_out_click(self):
+        on = not self._voice_out_btn.property("active")
+        self._update_toggle_btn(self._voice_out_btn, on)
+        from memory.config_manager import save_voice_output_enabled
+        save_voice_output_enabled(on)
+        if callable(getattr(self, "on_voice_output_toggled", None)):
+            self.on_voice_output_toggled(on)
+
+    def _on_cues_click(self):
+        on = not self._cues_btn.property("active")
+        self._update_toggle_btn(self._cues_btn, on)
+        from memory.config_manager import save_sound_cues_enabled
+        save_sound_cues_enabled(on)
+        if callable(getattr(self, "on_sound_cues_toggled", None)):
+            self.on_sound_cues_toggled(on)
+
     def _trigger_audio_devices(self):
         if callable(getattr(self, 'on_audio_devices', None)):
             self.on_audio_devices()
+
+    # ── TAB 4: FOCUS MODE & HOTKEY ───────────────────────────────────────────
+    def _build_tab_protocols(self):
+        from memory.config_manager import get_global_hotkey, get_protocol_config, get_protocol_mode
+        pcfg = get_protocol_config()
+        self._sel_proto_mode = 2 if get_protocol_mode() == 2 else 1
+
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 6, 4, 6)
+        lay.setSpacing(8)
+
+        lay.addWidget(self._lbl("ASSISTANT OPERATING MODE", 8))
+        p_row = QHBoxLayout(); p_row.setSpacing(8)
+        self._proto_btns: dict[int, QPushButton] = {}
+        for m, lbl_txt in [
+            (1, "●  NORMAL MODE  (Standard)"),
+            (2, "🎯  FOCUS MODE  (DND + Pomodoro + Concise AI)"),
+        ]:
+            b = QPushButton(lbl_txt)
+            b.setFixedHeight(32)
+            b.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, mode=m: self._pick_proto_mode(mode))
+            self._proto_btns[m] = b
+            p_row.addWidget(b)
+        lay.addLayout(p_row)
+        self._refresh_proto_btns()
+
+        p2_row = QHBoxLayout(); p2_row.setSpacing(8)
+        p2_row.addWidget(self._lbl("Focus Timer (min):", 7))
+        self._pom_spin = QSpinBox(); self._pom_spin.setRange(5, 180)
+        self._pom_spin.setValue(int(pcfg.get("pomodoro_work_min", 25)))
+        self._pom_spin.setFixedHeight(26)
+        self._pom_spin.setStyleSheet("QSpinBox { background: #010e1a; color: #ffffff; border: 1px solid #144460; border-radius: 3px; padding: 2px 6px; }")
+        p2_row.addWidget(self._pom_spin)
+
+        self._p2_dnd_chk = QCheckBox("Enable OS Do-Not-Disturb in Focus Mode")
+        self._p2_dnd_chk.setChecked(bool(pcfg.get("protocol2_enable_dnd", True)))
+        self._p2_dnd_chk.setFont(QFont("Segoe UI", 8))
+        self._p2_dnd_chk.setStyleSheet("QCheckBox { color: #d0f4fc; background: transparent; }")
+        p2_row.addWidget(self._p2_dnd_chk, 1)
+        lay.addLayout(p2_row)
+
+        lay.addWidget(self._lbl("OPTIONAL FOCUS APPS TO LAUNCH (COMMA SEPARATED — BLANK FOR NONE)", 7))
+        self._focus_apps_input = QLineEdit(", ".join(pcfg.get("protocol2_apps") or []))
+        self._focus_apps_input.setPlaceholderText("Optional: e.g. code, obsidian (leave blank to launch nothing)")
+        self._focus_apps_input.setFixedHeight(28)
+        self._focus_apps_input.setStyleSheet(self._input_style())
+        lay.addWidget(self._focus_apps_input)
+
+        lay.addWidget(self._lbl("BACKGROUND SYSTEM GUARD THRESHOLDS", 7))
+        g_row = QHBoxLayout(); g_row.setSpacing(6)
+        def _spin(val, lo, hi, sfx):
+            sp = QSpinBox(); sp.setRange(lo, hi); sp.setValue(int(val)); sp.setSuffix(sfx)
+            sp.setFixedHeight(26)
+            sp.setStyleSheet("QSpinBox { background: #010e1a; color: #ffffff; border: 1px solid #144460; border-radius: 3px; padding: 2px 4px; }")
+            return sp
+        self._guard_cpu_spin = _spin(pcfg.get("protocol3_runaway_cpu_pct", 85), 50, 100, "% CPU")
+        self._guard_ram_spin = _spin(pcfg.get("protocol3_ram_pct", 88), 50, 100, "% RAM")
+        self._guard_tmp_spin = _spin(pcfg.get("protocol3_cpu_temp_c", 85), 55, 110, "°C")
+        self._guard_brk_spin = _spin(pcfg.get("protocol3_break_min", 60), 10, 240, "m break")
+        for sp in (self._guard_cpu_spin, self._guard_ram_spin, self._guard_tmp_spin, self._guard_brk_spin):
+            g_row.addWidget(sp)
+        lay.addLayout(g_row)
+
+        from core.hotkey import DEFAULT_GLOBAL_HOTKEY
+        lay.addWidget(self._lbl(f"GLOBAL HUD HOTKEY CHORD (DEFAULT: {DEFAULT_GLOBAL_HOTKEY})", 7))
+        self._hotkey_input = QLineEdit(get_global_hotkey())
+        self._hotkey_input.setPlaceholderText(DEFAULT_GLOBAL_HOTKEY)
+        self._hotkey_input.setFixedHeight(28)
+        self._hotkey_input.setStyleSheet(self._input_style())
+        lay.addWidget(self._hotkey_input)
+
+        lay.addStretch()
+        self._stack.addWidget(page)
+
+    def _pick_proto_mode(self, mode: int):
+        self._sel_proto_mode = 2 if mode == 2 else 1
+        self._refresh_proto_btns()
+
+    def _refresh_proto_btns(self):
+        for m, b in self._proto_btns.items():
+            on = (m == self._sel_proto_mode)
+            accent = "#ffaa00" if m == 2 else "#00e5ff"
+            bg = "rgba(255,170,0,0.18)" if m == 2 else "rgba(0,229,255,0.18)"
+            b.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {accent}; border: 1.5px solid {accent}; border-radius: 4px; font-weight: bold; }}"
+                if on else
+                "QPushButton { background: #010e1a; color: #5a8fa8; border: 1px solid #144460; border-radius: 4px; }"
+            )
 
     # ── TAB 3: SENSORS & VISION ──────────────────────────────────────────────
     def _build_tab_sensors(self):
@@ -3775,7 +4279,21 @@ class CustomizeOverlay(QWidget):
         lay.addStretch()
         self._stack.addWidget(page)
 
+    def _toggle_row(self, label: str, active: bool, slot) -> QPushButton:
+        btn = QPushButton(f"{label}: {'ON' if active else 'OFF'}")
+        btn.setFixedHeight(26)
+        btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setProperty("base_label", label)
+        self._update_toggle_btn(btn, active)
+        btn.clicked.connect(slot)
+        return btn
+
     def _update_toggle_btn(self, btn: QPushButton, state: bool):
+        btn.setProperty("active", bool(state))
+        base = btn.property("base_label")
+        if base:
+            btn.setText(f"{base}: {'ON' if state else 'OFF'}")
         if state:
             btn.setStyleSheet("""
                 QPushButton {
@@ -3855,6 +4373,8 @@ class CustomizeOverlay(QWidget):
                     QPushButton:hover { color: #00e5ff; border-color: #00e5ff; }
                 """)
         self._gemini_cont.setVisible(self._sel_engine == "gemini_live")
+        if hasattr(self, "_piper_cont"):
+            self._piper_cont.setVisible(self._sel_engine in ("local_auto", "piper", "os_tts"))
         self._eleven_cont.setVisible(self._sel_engine == "elevenlabs")
         self._fish_cont.setVisible(self._sel_engine == "fish_audio")
 
@@ -3935,13 +4455,16 @@ class CustomizeOverlay(QWidget):
     def _save(self):
         try:
             from memory.config_manager import (
-                save_tts_engine, save_elevenlabs_config, save_fish_audio_config,
-                get_camera_index, save_camera_index,
+                save_ai_config, save_tts_engine, save_elevenlabs_config, save_fish_audio_config,
+                get_camera_index, save_camera_index, save_piper_model_path,
+                save_protocol_config, save_global_hotkey, get_global_hotkey,
             )
             name = self._name_input.text().strip() or "BT-7274"
             user = self._user_input.text().strip()
 
             save_tts_engine(self._sel_engine)
+            if hasattr(self, "_piper_path_input"):
+                save_piper_model_path(self._piper_path_input.text().strip())
             if self._sel_engine == "elevenlabs":
                 save_elevenlabs_config(
                     self._eleven_key_input.text().strip(),
@@ -3952,6 +4475,57 @@ class CustomizeOverlay(QWidget):
                     self._fish_key_input.text().strip(),
                     self._fish_voice_input.text().strip(),
                 )
+
+            if hasattr(self, "_focus_apps_input"):
+                apps = [a.strip() for a in self._focus_apps_input.text().split(",") if a.strip()]
+                save_protocol_config({
+                    "protocol2_apps": apps,
+                    "pomodoro_work_min": self._pom_spin.value(),
+                    "protocol2_enable_dnd": bool(self._p2_dnd_chk.isChecked()),
+                    "protocol3_runaway_cpu_pct": float(self._guard_cpu_spin.value()),
+                    "protocol3_ram_pct": float(self._guard_ram_spin.value()),
+                    "protocol3_cpu_temp_c": float(self._guard_tmp_spin.value()),
+                    "protocol3_break_min": self._guard_brk_spin.value(),
+                })
+                try:
+                    from core.protocols import get_protocol_manager
+                    get_protocol_manager().reload_config()
+                except Exception:
+                    pass
+                if callable(getattr(self, "on_protocol_selected", None)):
+                    self.on_protocol_selected(self._sel_proto_mode)
+
+            if hasattr(self, "_ai_provider_combo"):
+                new_p = self._ai_provider_combo.currentData() or "gemini"
+                new_m = self._ai_model_combo.currentText().strip()
+                new_u = self._ai_url_input.text().strip()
+                new_k = self._ai_key_input.text().strip()
+                new_live = bool(self._ai_live_chk.isChecked())
+                orig = getattr(self, "_orig_ai_cfg", {})
+                changed = (
+                    new_p != orig.get("provider")
+                    or new_m != orig.get("model")
+                    or new_u != orig.get("base_url")
+                    or new_k != (orig.get("api_key") or "")
+                    or new_live != bool(orig.get("live_voice_enabled", True))
+                )
+                save_ai_config(
+                    provider=new_p,
+                    model=new_m,
+                    base_url=new_u,
+                    api_key=new_k if new_k else None,
+                    live_voice_enabled=new_live,
+                )
+                if changed and callable(getattr(self, "on_backend_changed", None)):
+                    self.on_backend_changed()
+
+            if hasattr(self, "_hotkey_input"):
+                from core.hotkey import DEFAULT_GLOBAL_HOTKEY
+                hk = self._hotkey_input.text().strip() or DEFAULT_GLOBAL_HOTKEY
+                if hk != get_global_hotkey():
+                    save_global_hotkey(hk)
+                    if callable(getattr(self, "on_hotkey_changed", None)):
+                        self.on_hotkey_changed(hk)
 
             cur_cam = self._cam_combo.currentData()
             if cur_cam is not None:
@@ -5340,6 +5914,12 @@ class MainWindow(QMainWindow):
     _disable_gestures_sig = pyqtSignal()                # closed fist -> thread-safe gesture disable
     _sleep_sig          = pyqtSignal(bool)              # low-power standby mode toggle (thread-safe)
     _toggle_gestures_sig = pyqtSignal(object)          # thread-safe gesture toggle (bool | None)
+    _hotkey_sig         = pyqtSignal()                  # global HUD toggle hotkey pressed
+    _health_sig         = pyqtSignal(object)            # SubsystemHealth dict snapshot
+    _proto_mode_sig     = pyqtSignal(int, object)       # (mode, ProtocolMeta)
+    _pomodoro_sig       = pyqtSignal(object)            # PomodoroState
+    _guard_sig          = pyqtSignal(object)            # GuardWarning
+    _screen_cap_sig     = pyqtSignal(bytes, str)        # captured screenshot (bytes, mime) -> main thread
 
 
     def __init__(self, face_path: str):
@@ -5368,10 +5948,21 @@ class MainWindow(QMainWindow):
         )
 
         self.on_text_command   = None
+        self.on_rich_command   = None   # callable: (payload: dict) -> None (text + context + image)
         self.on_remote_clicked = None   # callable: () -> (url, key) | None
         self.on_interrupt      = None   # callable: () -> None — stop BT mid-speech
         self.on_voice_change   = None   # callable: () -> None — rebuild session with new voice
         self.on_audio_device_change = None  # callable: () -> None — reopen audio streams
+        self.on_backend_changed = None  # callable: () -> None — AI backend/key updated
+        self.on_protocol_changed = None # callable: (mode: int) -> None
+        self.on_voice_output_toggled = None  # callable: (enabled: bool) -> None
+        self._force_quit       = False
+        self._pending_context: dict | None = None
+        self._pending_image: tuple[bytes, str] | None = None
+        self._hotkey_mgr       = None
+        self._hotkey_shortcut  = None
+        self._tray_icon        = None
+        self._guard_banner     = None
         self._confirm_overlay  = None   # live ConfirmBanner, if one is on screen
         self.get_plugins       = None   # callable: () -> list[dict], set by BTLive
         self.get_plugin_settings = None # callable: () -> list[dict] settings schemas, set by BTLive
@@ -5557,6 +6148,39 @@ class MainWindow(QMainWindow):
         sc_gest_failsafe.setContext(Qt.ShortcutContext.ApplicationShortcut)
         sc_gest_failsafe.activated.connect(self._emergency_stop_gestures)
 
+        # Wire cross-platform HUD upgrades (hotkey, tray, context cache, protocols, health)
+        self._hotkey_sig.connect(self._on_global_hotkey_triggered)
+        self._health_sig.connect(self._on_health_update)
+        self._proto_mode_sig.connect(self._on_protocol_mode_update)
+        self._pomodoro_sig.connect(self._on_pomodoro_update)
+        self._guard_sig.connect(self._on_guard_warning)
+        self._screen_cap_sig.connect(self._set_captured_image)
+
+        try:
+            from core.subsystem_health import get_health_tracker
+            get_health_tracker().subscribe(lambda snap: self._health_sig.emit(snap))
+            self._on_health_update(get_health_tracker().snapshot())
+        except Exception:
+            pass
+
+        try:
+            from core.protocols import PROTOCOL_META, get_protocol_manager
+            pm = get_protocol_manager()
+            pm.subscribe_mode(lambda m, meta: self._proto_mode_sig.emit(m, meta))
+            pm.subscribe_pomodoro(lambda st: self._pomodoro_sig.emit(st))
+            pm.subscribe_guard(lambda w: self._guard_sig.emit(w))
+            pm.subscribe_log(lambda msg: self._log.append_log(msg))
+            self._on_protocol_mode_update(pm.mode, PROTOCOL_META.get(pm.mode, {}))
+        except Exception:
+            pass
+
+        self._ctx_cache_tmr = QTimer(self)
+        self._ctx_cache_tmr.timeout.connect(self._poll_external_context)
+        self._ctx_cache_tmr.start(1500)
+
+        self._init_tray_icon()
+        self._init_hotkey_manager()
+
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
         self._cam_preview.show_frame(img_bytes)
@@ -5612,17 +6236,27 @@ class MainWindow(QMainWindow):
         try:
             import cv2
             from memory.config_manager import get_camera_index
-            from core.camera_devices import open_camera
             cam_idx = get_camera_index()
-            cap, reading_vcam = open_camera(cam_idx)
-            if cap is None or not cap.isOpened():
+            try:
+                backend = cv2.CAP_DSHOW if _OS == "Windows" else cv2.CAP_ANY
+            except AttributeError:
+                backend = 0
+            cap = cv2.VideoCapture(cam_idx, backend)
+            reading_vcam = False
+            if not cap.isOpened() and cam_idx != 0:
+                cap = cv2.VideoCapture(0)
+            if not cap.isOpened() and os.path.exists("/dev/video10"):
+                cap = cv2.VideoCapture("/dev/video10")
+                if cap.isOpened():
+                    reading_vcam = True
+            if not cap.isOpened():
                 return
             # warm-up frames
             for _ in range(5):
                 cap.read()
 
             vcam_fd = None
-            if sys.platform == "linux" and os.path.exists("/dev/video10") and not reading_vcam:
+            if os.path.exists("/dev/video10") and not reading_vcam:
                 try:
                     vcam_fd = os.open("/dev/video10", os.O_WRONLY | os.O_NONBLOCK)
                 except Exception:
@@ -5817,200 +6451,20 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _get_desktop_dir() -> Path:
-        """
-        Resolve the user's REAL desktop directory instead of assuming
-        ~/Desktop, which breaks when:
-          • OneDrive "Known Folder Move" relocates the desktop
-            (C:/Users/x/OneDrive/Desktop) — very common on Win 10/11;
-          • the XDG desktop is localized on Linux (~/Masaüstü,
-            ~/Schreibtisch, ~/Bureau, …).
-        Falls back to ~/Desktop only as a last resort.
-        """
-        home = Path.home()
-        _os = platform.system()
-
-        if _os == "Windows":
-            # ── 1) SHGetKnownFolderPath(FOLDERID_Desktop) — the canonical
-            #       answer; follows OneDrive redirection. No dependencies. ──
-            try:
-                import ctypes
-                from ctypes import wintypes
-
-                class _GUID(ctypes.Structure):
-                    _fields_ = [("Data1", wintypes.DWORD),
-                                ("Data2", wintypes.WORD),
-                                ("Data3", wintypes.WORD),
-                                ("Data4", ctypes.c_ubyte * 8)]
-
-                # FOLDERID_Desktop {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
-                fid = _GUID(0xB4BFCC3A, 0xDB2C, 0x424C,
-                            (ctypes.c_ubyte * 8)(0xB0, 0x29, 0x7F, 0xE9,
-                                                 0x9A, 0x87, 0xC6, 0x41))
-                buf = ctypes.c_wchar_p()
-                if ctypes.windll.shell32.SHGetKnownFolderPath(
-                        ctypes.byref(fid), 0, None, ctypes.byref(buf)) == 0:
-                    p = Path(buf.value)
-                    ctypes.windll.ole32.CoTaskMemFree(buf)
-                    if p.is_dir():
-                        return p
-            except Exception:
-                pass
-
-            # ── 2) Registry: User Shell Folders (may contain %VARS%) ──────
-            try:
-                import winreg
-                with winreg.OpenKey(
-                        winreg.HKEY_CURRENT_USER,
-                        r"Software\Microsoft\Windows\CurrentVersion"
-                        r"\Explorer\User Shell Folders") as key:
-                    val, _t = winreg.QueryValueEx(key, "Desktop")
-                p = Path(os.path.expandvars(val))
-                if p.is_dir():
-                    return p
-            except Exception:
-                pass
-
-        elif _os == "Linux":
-            # ── xdg-user-dir honours localized names (~/Masaüstü, …) ──────
-            try:
-                out = subprocess.run(["xdg-user-dir", "DESKTOP"],
-                                     capture_output=True, text=True, timeout=5)
-                p = Path(out.stdout.strip())
-                if out.stdout.strip() and p != home and p.is_dir():
-                    return p
-            except Exception:
-                pass
-            try:
-                cfg = home / ".config" / "user-dirs.dirs"
-                for line in cfg.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if line.startswith("XDG_DESKTOP_DIR"):
-                        val = line.split("=", 1)[1].strip().strip('"')
-                        p = Path(val.replace("$HOME", str(home)))
-                        if p != home and p.is_dir():
-                            return p
-            except Exception:
-                pass
-
-        # macOS: ~/Desktop is always the real path (localization is
-        # display-only). Everything else lands here as a last resort.
-        return home / "Desktop"
+        from core.platform import get_platform_adapter
+        return get_platform_adapter().get_desktop_dir()
 
     def _create_desktop_shortcut(self):
-        """
-        Create a desktop shortcut on Windows / macOS / Linux.
-        Never opens a terminal, console, or PowerShell window on any platform.
-        """
-        import stat as _stat
-        script  = Path(__file__).resolve().parent / "main.py"
-        python  = Path(sys.executable)
-        desktop = self._get_desktop_dir()
-
-        # Arc-reactor icon (.ico — also exported as .png for Linux/macOS)
-        from core.paths import resource_path
+        """Create a desktop shortcut via the active OS platform adapter."""
+        script = resource_path("main.py")
         ico_path = resource_path("config/bt-7274.ico")
         if not ico_path.exists():
+            ico_path = CONFIG_DIR / "bt-7274.ico"
             self._build_bt_icon(ico_path)
-
         try:
-            _os = platform.system()
-
-            # ── Windows ───────────────────────────────────────────────────────
-            if _os == "Windows":
-                is_frozen = getattr(sys, "frozen", False)
-                if is_frozen:
-                    target   = str(Path(sys.executable))
-                    args     = ""
-                    work_dir = str(Path(sys.executable).parent)
-                else:
-                    pythonw  = python.parent / "pythonw.exe"
-                    target   = str(pythonw if pythonw.exists() else python)
-                    args     = str(script)
-                    work_dir = str(script.parent)
-                lnk      = str(desktop / "BT-7274.lnk")
-                icon_loc = str(ico_path) if ico_path.exists() else f"{target},0"
-                self._create_lnk_windows(lnk, target, args, work_dir, icon_loc)
-
-            # ── macOS — proper .app bundle (no Terminal window) ───────────────
-            elif _os == "Darwin":
-                app     = desktop / "BT-7274.app"
-                mac_dir = app / "Contents" / "MacOS"
-                res_dir = app / "Contents" / "Resources"
-                mac_dir.mkdir(parents=True, exist_ok=True)
-                res_dir.mkdir(exist_ok=True)
-
-                # Launcher executable (bash — runs as background process,
-                # macOS does NOT open Terminal for executables inside .app bundles)
-                launcher = mac_dir / "BT-7274"
-                launcher.write_text(
-                    "#!/usr/bin/env bash\n"
-                    f'cd "{script.parent}"\n'
-                    f'exec "{python}" "{script}"\n'
-                )
-                launcher.chmod(launcher.stat().st_mode
-                               | _stat.S_IEXEC | _stat.S_IXGRP | _stat.S_IXOTH)
-
-                # Minimal Info.plist (required for .app recognition)
-                (app / "Contents" / "Info.plist").write_text(
-                    '<?xml version="1.0" encoding="UTF-8"?>\n'
-                    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-                    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                    '<plist version="1.0"><dict>\n'
-                    '  <key>CFBundleExecutable</key><string>BT-7274</string>\n'
-                    '  <key>CFBundleIdentifier</key>'
-                    '<string>com.bt.assistant</string>\n'
-                    '  <key>CFBundleName</key><string>BT-7274</string>\n'
-                    '  <key>CFBundlePackageType</key><string>APPL</string>\n'
-                    '  <key>CFBundleVersion</key><string>1.0</string>\n'
-                    '</dict></plist>\n'
-                )
-
-                # Optional: copy icon as .icns (skip silently if Pillow is missing)
-                try:
-                    import PIL.Image
-                    icns = res_dir / "AppIcon.icns"
-                    PIL.Image.open(ico_path).save(icns, format="ICNS")
-                    # Inject icon reference into plist
-                    plist = app / "Contents" / "Info.plist"
-                    txt = plist.read_text()
-                    plist.write_text(
-                        txt.replace(
-                            '</dict></plist>',
-                            '  <key>CFBundleIconFile</key>'
-                            '<string>AppIcon</string>\n</dict></plist>\n',
-                        )
-                    )
-                except Exception:
-                    pass  # icon is optional
-
-            # ── Linux — .desktop file (Terminal=false, no console) ────────────
-            else:
-                # Export .ico → .png for better desktop integration
-                png_path = ico_path.with_suffix(".png")
-                if not png_path.exists() and ico_path.exists():
-                    try:
-                        import PIL.Image
-                        PIL.Image.open(ico_path).resize(
-                            (256, 256), PIL.Image.LANCZOS
-                        ).save(png_path, format="PNG")
-                    except Exception:
-                        png_path = ico_path  # fallback to .ico
-
-                icon_line = f"Icon={png_path}\n" if png_path.exists() else ""
-                desk = desktop / "BT-7274.desktop"
-                desk.write_text(
-                    "[Desktop Entry]\n"
-                    "Name=BT-7274\n"
-                    f"Exec={python} {script}\n"
-                    f"Path={script.parent}\n"
-                    "Type=Application\n"
-                    "Terminal=false\n"
-                    "Categories=Utility;\n"
-                    + icon_line
-                )
-                desk.chmod(desk.stat().st_mode | 0o755)
-
-            self._log.append_log("SYS: Desktop shortcut created.")
+            from core.platform import get_platform_adapter
+            res = get_platform_adapter().create_desktop_shortcut(script, ico_path if ico_path.exists() else None)
+            self._log.append_log(("SYS: " if res.ok else "ERR: ") + res.message)
         except Exception as e:
             self._log.append_log(f"ERR: Shortcut failed — {e}")
 
@@ -6024,7 +6478,8 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         cw = self.centralWidget()
         if self._overlay and self._overlay.isVisible():
-            ow, oh = 460, 390
+            ow = min(560, cw.width() - 24)
+            oh = min(500, cw.height() - 16)
             self._overlay.setGeometry(
                 (cw.width()  - ow) // 2,
                 (cw.height() - oh) // 2,
@@ -6038,7 +6493,9 @@ class MainWindow(QMainWindow):
                 ow, oh,
             )
         if self._customize_overlay and self._customize_overlay.isVisible():
-            ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
+            ow = min(CustomizeOverlay._OW, cw.width() - 16)
+            oh = min(CustomizeOverlay._OH, cw.height() - 16)
+            self._customize_overlay.setFixedSize(ow, oh)
             self._customize_overlay.setGeometry(
                 (cw.width()  - ow) // 2,
                 (cw.height() - oh) // 2,
@@ -6066,14 +6523,52 @@ class MainWindow(QMainWindow):
             self._reposition_pip()
 
     def closeEvent(self, event):
+        self._force_quit = True
+        for tmr_name in ("_clock_tmr", "_metric_tmr", "_ctx_cache_tmr"):
+            tmr = getattr(self, tmr_name, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
+        if getattr(self, "_hotkey_mgr", None):
+            try:
+                self._hotkey_mgr.stop()
+            except Exception:
+                pass
+            self._hotkey_mgr = None
+        try:
+            from core.protocols import get_protocol_manager
+            get_protocol_manager().stop()
+        except Exception:
+            pass
         if self._gesture_tracker:
             try:
+                self._gesture_tracker._running = False
                 self._gesture_tracker.stop()
             except Exception:
                 pass
             self._gesture_tracker = None
         self.stop_camera_stream()
+        if getattr(self, "_pip_overlay", None):
+            try:
+                self._pip_overlay.close()
+            except Exception:
+                pass
+        tray = getattr(self, "_tray_icon", None)
+        if tray is not None:
+            self._tray_icon = None
+            try:
+                tray.hide()
+                tray.setVisible(False)
+                tray.deleteLater()
+            except Exception:
+                pass
         super().closeEvent(event)
+        event.accept()
+        app = QApplication.instance()
+        if app is not None:
+            QTimer.singleShot(0, app.quit)
 
 
     def _update_metrics(self):
@@ -6156,28 +6651,38 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(12, 0, 12, 0)
         lay.setSpacing(10)
 
-        # 1. ● PROTOCOL 3 // ONLINE
-        self._prot_btn = QFrame()
+        # 1. Clean Focus / Normal Mode Toggle
+        self._prot_btn = QPushButton("●  NORMAL MODE")
         self._prot_btn.setFixedHeight(28)
+        self._prot_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._prot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._prot_btn.setToolTip("Switch between Normal Mode and Focus Mode (DND + Pomodoro timer + concise AI)")
         self._prot_btn.setStyleSheet("""
-            QFrame {
-                background: rgba(0, 229, 255, 0.08);
-                border: 1.5px solid #00e5ff;
-                border-radius: 14px;
+            QPushButton {
+                background: rgba(0, 229, 255, 0.08); color: #00e5ff;
+                border: 1.5px solid #00e5ff; border-radius: 14px; padding: 0 12px;
+                letter-spacing: 0.8px;
+            }
+            QPushButton:hover { background: rgba(0, 229, 255, 0.20); }
+        """)
+        self._prot_btn.clicked.connect(self._cycle_protocol_mode)
+        lay.addWidget(self._prot_btn)
+
+        # 1B. Pomodoro countdown pill (shown when Focus Mode is active)
+        self._pom_btn = QPushButton("⏱ 25:00")
+        self._pom_btn.setFixedHeight(28)
+        self._pom_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._pom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pom_btn.setToolTip("Click to Pause / Resume Pomodoro Timer")
+        self._pom_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(255, 170, 0, 0.14); color: #ffaa00;
+                border: 1px solid #ffaa00; border-radius: 14px; padding: 0 10px;
             }
         """)
-        pb_lay = QHBoxLayout(self._prot_btn)
-        pb_lay.setContentsMargins(12, 0, 14, 0)
-        pb_lay.setSpacing(6)
-        p_dot = QLabel("●")
-        p_dot.setFont(QFont("Segoe UI", 8))
-        p_dot.setStyleSheet("color: #00ff88; background: transparent; border: none;")
-        pb_lay.addWidget(p_dot)
-        p_txt = QLabel("PROTOCOL 3 // ONLINE")
-        p_txt.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-        p_txt.setStyleSheet("color: #00e5ff; background: transparent; border: none; letter-spacing: 1px;")
-        pb_lay.addWidget(p_txt)
-        lay.addWidget(self._prot_btn)
+        self._pom_btn.clicked.connect(self._toggle_pomodoro_click)
+        self._pom_btn.setVisible(False)
+        lay.addWidget(self._pom_btn)
 
         # 2. 🖐 GESTURES: OFF
         self._gesture_btn = QPushButton("🖐  GESTURES: OFF")
@@ -6288,18 +6793,14 @@ class MainWindow(QMainWindow):
         mid.setSpacing(0)
         _disp = self._assistant_name.upper()
         self._title_lbl = QLabel(_disp)
-        _title_font = QFont("Segoe UI", 18, QFont.Weight.Bold)
-        _title_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.0)
-        self._title_lbl.setFont(_title_font)
-        self._title_lbl.setStyleSheet("color: #ffffff; background: transparent; padding: 0 6px;")
+        self._title_lbl.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
+        self._title_lbl.setStyleSheet("color: #ffffff; background: transparent; letter-spacing: 2px;")
         self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mid.addWidget(self._title_lbl)
 
         self._sub_lbl = QLabel("VANGUARD-CLASS TITAN // NEURAL LINK")
-        _sub_font = QFont("Segoe UI", 7, QFont.Weight.Bold)
-        _sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.0)
-        self._sub_lbl.setFont(_sub_font)
-        self._sub_lbl.setStyleSheet("color: #ffaa00; background: transparent; padding: 0 8px;")
+        self._sub_lbl.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._sub_lbl.setStyleSheet("color: #ffaa00; background: transparent; letter-spacing: 1px;")
         self._sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mid.addWidget(self._sub_lbl)
         lay.addLayout(mid)
@@ -6453,7 +6954,6 @@ class MainWindow(QMainWindow):
                 background: #144460; border-radius: 3px; min-height: 20px;
             }
         """)
-        self._log.setPlainText(f"[{time.strftime('%I:%M:%S')}] SYS: BT-7274 NEURAL LINK ESTABLISHED.")
         self._clear_btn.clicked.connect(self._log.clear)
         lc_lay.addWidget(self._log)
         lay.addWidget(log_card, stretch=1)
@@ -6514,7 +7014,49 @@ class MainWindow(QMainWindow):
         c_title.setStyleSheet("color: #00e5ff; background: transparent; letter-spacing: 1px;")
         c_hdr.addWidget(c_title)
         c_hdr.addStretch()
+
+        from memory.config_manager import get_voice_output_enabled, get_sound_cues_enabled
+        self._hdr_tts_btn = QPushButton("🔊" if get_voice_output_enabled() else "🔇")
+        self._hdr_tts_btn.setFixedSize(24, 20)
+        self._hdr_tts_btn.setToolTip("Toggle Voice Output (TTS)")
+        self._hdr_tts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hdr_tts_btn.setStyleSheet("QPushButton { background: #010e1a; color: #00e5ff; border: 1px solid #144460; border-radius: 3px; }")
+        self._hdr_tts_btn.clicked.connect(self._toggle_voice_output_quick)
+        c_hdr.addWidget(self._hdr_tts_btn)
+
+        self._hdr_cue_btn = QPushButton("♪" if get_sound_cues_enabled() else "♪̶")
+        self._hdr_cue_btn.setFixedSize(24, 20)
+        self._hdr_cue_btn.setToolTip("Toggle Tactile UI Sound Cues")
+        self._hdr_cue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hdr_cue_btn.setStyleSheet("QPushButton { background: #010e1a; color: #00ff88; border: 1px solid #144460; border-radius: 3px; }")
+        self._hdr_cue_btn.clicked.connect(self._toggle_cues_quick)
+        c_hdr.addWidget(self._hdr_cue_btn)
         cc_lay.addLayout(c_hdr)
+
+        # Attachment chips (Active Context / Screenshot)
+        self._attach_row = QWidget()
+        self._attach_row.setStyleSheet("background: transparent;")
+        att_lay = QHBoxLayout(self._attach_row)
+        att_lay.setContentsMargins(0, 0, 0, 0)
+        att_lay.setSpacing(4)
+        self._ctx_chip_btn = QPushButton("")
+        self._ctx_chip_btn.setFixedHeight(20)
+        self._ctx_chip_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._ctx_chip_btn.setStyleSheet("QPushButton { background: rgba(0,229,255,0.14); color: #00e5ff; border: 1px solid #00e5ff; border-radius: 3px; padding: 0 6px; }")
+        self._ctx_chip_btn.clicked.connect(self._clear_context_attachment)
+        self._ctx_chip_btn.setVisible(False)
+        att_lay.addWidget(self._ctx_chip_btn)
+
+        self._img_chip_btn = QPushButton("")
+        self._img_chip_btn.setFixedHeight(20)
+        self._img_chip_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._img_chip_btn.setStyleSheet("QPushButton { background: rgba(0,255,136,0.14); color: #00ff88; border: 1px solid #00ff88; border-radius: 3px; padding: 0 6px; }")
+        self._img_chip_btn.clicked.connect(self._clear_image_attachment)
+        self._img_chip_btn.setVisible(False)
+        att_lay.addWidget(self._img_chip_btn)
+        att_lay.addStretch()
+        self._attach_row.setVisible(False)
+        cc_lay.addWidget(self._attach_row)
 
         # Input row
         inp_row = QHBoxLayout()
@@ -6548,6 +7090,35 @@ class MainWindow(QMainWindow):
         self._send_btn.clicked.connect(self._send)
         inp_row.addWidget(self._send_btn)
         cc_lay.addLayout(inp_row)
+
+        # Quick-capture action bar
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(4)
+        _cap_css = """
+            QPushButton {
+                background: #010e1a; color: #88c0d0;
+                border: 1px solid #144460; border-radius: 3px; padding: 0 6px;
+            }
+            QPushButton:hover { color: #00e5ff; border-color: #00e5ff; background: rgba(0,229,255,0.10); }
+        """
+        btn_ctx = QPushButton("📋 ACTIVE CTX")
+        btn_ctx.setFixedHeight(22)
+        btn_ctx.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        btn_ctx.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ctx.setToolTip("Attach active window + highlighted/clipboard text")
+        btn_ctx.setStyleSheet(_cap_css)
+        btn_ctx.clicked.connect(self._attach_active_context)
+        cap_row.addWidget(btn_ctx, 1)
+
+        btn_scr = QPushButton("🖥 SCREEN")
+        btn_scr.setFixedHeight(22)
+        btn_scr.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        btn_scr.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_scr.setToolTip("Attach full screenshot for vision reasoning")
+        btn_scr.setStyleSheet(_cap_css)
+        btn_scr.clicked.connect(self._capture_screen_context)
+        cap_row.addWidget(btn_scr, 1)
+        cc_lay.addLayout(cap_row)
 
         self._interrupt_btn = QPushButton("■  INTERRUPT (ESC)")
         self._interrupt_btn.setFixedHeight(28)
@@ -6838,25 +7409,49 @@ class MainWindow(QMainWindow):
             # Stop standalone pip/camera stream so GestureTracker can grab camera exclusively
             self.stop_camera_stream()
 
-            self._gesture_tracker = _GT(
-                camera_index=cam_idx,
-                on_feedback=lambda txt: self._gesture_feedback_sig.emit(txt),
-                on_swipe=lambda d: self._gesture_swipe_sig.emit(d),
-                on_pan=lambda dx, dy: self._gesture_pan_sig.emit(dx, dy),
-                on_finger_pointer=lambda x, y, act: self._finger_pointer_sig.emit(x, y, act),
-                on_frame=lambda fr: self._pip_np_frame_sig.emit(fr),
-                on_log=lambda txt: self._log.append_log(txt),
-                on_disable=lambda: self._disable_gestures_sig.emit(),
-            )
-            if hasattr(self, "_current_gesture_profile"):
-                self._gesture_tracker.set_profile(self._current_gesture_profile)
-            if self._gesture_tracker.start():
+            try:
+                self._gesture_tracker = _GT(
+                    camera_index=cam_idx,
+                    on_feedback=lambda txt: self._gesture_feedback_sig.emit(txt),
+                    on_swipe=lambda d: self._gesture_swipe_sig.emit(d),
+                    on_pan=lambda dx, dy: self._gesture_pan_sig.emit(dx, dy),
+                    on_finger_pointer=lambda x, y, act: self._finger_pointer_sig.emit(x, y, act),
+                    on_frame=lambda fr: self._pip_np_frame_sig.emit(fr),
+                    on_log=lambda txt: self._log.append_log(txt),
+                    on_disable=lambda: self._disable_gestures_sig.emit(),
+                )
+                if hasattr(self, "_current_gesture_profile"):
+                    self._gesture_tracker.set_profile(self._current_gesture_profile)
+                started = bool(self._gesture_tracker.start())
+            except Exception as exc:
+                started = False
+                self._gesture_tracker = None
+                self._log.append_log(f"ERR: Gesture module isolated safely ({exc}).")
+                try:
+                    from core.subsystem_health import get_health_tracker
+                    get_health_tracker().set_status("gestures", "degraded", str(exc)[:40], str(exc))
+                except Exception:
+                    pass
+                self._update_gesture_btn_ui(False)
+                return
+
+            if started:
                 self.hud.show_gesture_feedback("◈ GESTURE TRACKING ONLINE")
                 self._log.append_log("SYS: BT-7274 Gesture Tracking online (Fist->Open Desktop, Pointer, Click, 2F-Scroll/Skip, ThumbsUp-Play/Pause, ClosedFist-Off, 3F-Switch, Shaka-Vol).")
                 self._update_gesture_btn_ui(True)
+                try:
+                    from core.subsystem_health import get_health_tracker
+                    get_health_tracker().set_status("gestures", "online", "OPTICAL ACTIVE")
+                except Exception:
+                    pass
             else:
                 self._gesture_tracker = None
                 self._log.append_log("ERR: Failed to open camera for gesture tracking.")
+                try:
+                    from core.subsystem_health import get_health_tracker
+                    get_health_tracker().set_status("gestures", "degraded", "Camera unavailable")
+                except Exception:
+                    pass
                 self._update_gesture_btn_ui(False)
         else:
             gt = self._gesture_tracker
@@ -7893,86 +8488,22 @@ class MainWindow(QMainWindow):
     def _check_autostart(self) -> bool:
         """Returns True if auto-start is currently registered on this OS."""
         try:
-            if _OS == "Windows":
-                import winreg
-                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ)
-                try:
-                    winreg.QueryValueEx(key, "BT_AI")
-                    return True
-                except FileNotFoundError:
-                    return False
-                finally:
-                    winreg.CloseKey(key)
-            elif _OS == "Darwin":
-                return (Path.home() / "Library" / "LaunchAgents"
-                        / "com.bt.assistant.plist").exists()
-            else:
-                return (Path.home() / ".config" / "autostart" / "bt-7274.desktop").exists()
+            from core.platform import get_platform_adapter
+            return get_platform_adapter().is_autostart_enabled()
         except Exception:
             return False
 
     def _toggle_autostart(self):
         currently_on = self._check_autostart()
         try:
-            script = str(Path(__file__).resolve().parent / "main.py")
-            if _OS == "Windows":
-                import winreg
-                reg = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_ALL_ACCESS)
-                if currently_on:
-                    try:
-                        winreg.DeleteValue(reg, "BT_AI")
-                    except Exception:
-                        pass
-                else:
-                    is_frozen = getattr(sys, "frozen", False)
-                    if is_frozen:
-                        run_cmd = f'\"{sys.executable}\"'
-                    else:
-                        pythonw = Path(sys.executable).parent / "pythonw.exe"
-                        exe = str(pythonw if pythonw.exists() else sys.executable)
-                        run_cmd = f'\"{exe}\" \"{script}\"'
-                    winreg.SetValueEx(reg, "BT_AI", 0, winreg.REG_SZ, run_cmd)
-                winreg.CloseKey(reg)
-            elif _OS == "Darwin":
-                plist_dir = Path.home() / "Library" / "LaunchAgents"
-                plist_dir.mkdir(parents=True, exist_ok=True)
-                plist = plist_dir / "com.bt.assistant.plist"
-                if currently_on:
-                    plist.unlink(missing_ok=True)
-                else:
-                    plist.write_text(
-                        '<?xml version="1.0" encoding="UTF-8"?>\n'
-                        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-                        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                        '<plist version="1.0"><dict>\n'
-                        '  <key>Label</key><string>com.bt.assistant</string>\n'
-                        '  <key>ProgramArguments</key><array>\n'
-                        f'    <string>{sys.executable}</string>\n'
-                        f'    <string>{script}</string>\n'
-                        '  </array>\n'
-                        '  <key>RunAtLoad</key><true/>\n'
-                        '</dict></plist>\n'
-                    )
-            else:
-                desk_dir = Path.home() / ".config" / "autostart"
-                desk_dir.mkdir(parents=True, exist_ok=True)
-                desk = desk_dir / "bt-7274.desktop"
-                if currently_on:
-                    desk.unlink(missing_ok=True)
-                else:
-                    desk.write_text(
-                        "[Desktop Entry]\n"
-                        f"Name={self._assistant_name}\n"
-                        f"Exec={sys.executable} {script}\n"
-                        "Type=Application\nTerminal=false\n"
-                        "X-GNOME-Autostart-enabled=true\n"
-                    )
-            enabled = not currently_on
+            from core.platform import get_platform_adapter
+            script = resource_path("main.py")
+            res = get_platform_adapter().set_autostart(
+                not currently_on, script, assistant_name=self._assistant_name
+            )
+            enabled = not currently_on if res.ok else currently_on
             self._update_autostart_btn(enabled)
-            self._log.append_log(
-                f"SYS: Auto-start {'enabled' if enabled else 'disabled'}.")
+            self._log.append_log(("SYS: " if res.ok else "ERR: ") + res.message)
         except Exception as e:
             self._log.append_log(f"ERR: Auto-start failed — {e}")
 
@@ -8222,6 +8753,8 @@ class MainWindow(QMainWindow):
         cfg = _read_full_config()
         if self._customize_overlay:
             self._customize_overlay.hide()
+            self._customize_overlay.deleteLater()
+            self._customize_overlay = None
         cw = self.centralWidget()
         is_gestures = bool(getattr(self, '_gesture_tracker', None) and self._gesture_tracker.is_running)
         wake_on = self._wake_state().get("enabled", False)
@@ -8243,8 +8776,9 @@ class MainWindow(QMainWindow):
             brief_enabled=brief_on,
             parent=cw,
         )
-        ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
-        oh = min(oh, cw.height() - 16)
+        ow = min(CustomizeOverlay._OW, cw.width() - 16)
+        oh = min(CustomizeOverlay._OH, cw.height() - 16)
+        ov.setFixedSize(ow, oh)
         ov.setGeometry(
             (cw.width()  - ow) // 2,
             (cw.height() - oh) // 2,
@@ -8265,6 +8799,11 @@ class MainWindow(QMainWindow):
         ov.on_wake_toggle = self._toggle_wake_word
         ov.on_ptt_toggle = self._toggle_ptt
         ov.on_brief_toggle = self._toggle_brief
+        ov.on_backend_changed = lambda: self.on_backend_changed() if callable(self.on_backend_changed) else None
+        ov.on_voice_output_toggled = self._sync_voice_output_state
+        ov.on_sound_cues_toggled = self._sync_cues_state
+        ov.on_hotkey_changed = self._update_global_hotkey
+        ov.on_protocol_selected = self._set_protocol_mode
         ov.saved.connect(self._apply_name_update)
         ov.show()
         ov.raise_()
@@ -8310,12 +8849,14 @@ class MainWindow(QMainWindow):
                 voice_changed = True
 
         try:
-            data = _read_full_config()
-            data["assistant_name"] = self._assistant_name
-            data["user_name"] = user_name.strip()
+            from memory.config_manager import _patch_config
+            patch = {
+                "assistant_name": self._assistant_name,
+                "user_name": user_name.strip(),
+            }
             if ui_color:
-                data["ui_color"] = ui_color.strip().lower()
-            API_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+                patch["ui_color"] = ui_color.strip().lower()
+            _patch_config(**patch)
             self._log.append_log(f"SYS: Identity updated — {display}")
             if color_changed:
                 self._log.append_log(f"SYS: UI colour applied — {ui_color}")
@@ -8497,12 +9038,374 @@ class MainWindow(QMainWindow):
                 QPushButton:hover {{ background: #001f10; }}
             """)
 
+    # ── Tray, Global Hotkey, Quick Capture, Protocols & System Guard ──────────
+
+    def _init_tray_icon(self):
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            icon_p = resource_path("config/bt-7274.ico")
+            if not icon_p.exists():
+                icon_p = resource_path("face.png")
+            qicon = QIcon(str(icon_p)) if icon_p.exists() else self.windowIcon()
+            tray = QSystemTrayIcon(qicon, self)
+            tray.setToolTip("BT-7274 // Desktop Assistant")
+
+            menu = QMenu(self)
+            self._tray_menu = menu
+            menu.setStyleSheet("QMenu { background: #020d18; color: #e0f7fc; border: 1px solid #144460; } QMenu::item:selected { background: #06304c; color: #00e5ff; }")
+
+            act_show = QAction("Show / Hide HUD", self)
+            act_show.triggered.connect(self._toggle_visibility_from_tray)
+            menu.addAction(act_show)
+            menu.addSeparator()
+
+            act_ctx = QAction("Quick Capture: Active Context", self)
+            act_ctx.triggered.connect(lambda: (self._summon_hud(), self._attach_active_context()))
+            menu.addAction(act_ctx)
+
+            act_scr = QAction("Quick Capture: Full Screen", self)
+            act_scr.triggered.connect(lambda: (self._summon_hud(), self._capture_screen_context()))
+            menu.addAction(act_scr)
+            menu.addSeparator()
+
+            for m, lbl_txt in [
+                (1, "Normal Mode (Default)"),
+                (2, "Focus Mode (DND + Pomodoro)"),
+            ]:
+                pa = QAction(lbl_txt, self)
+                pa.triggered.connect(lambda _=False, mode=m: self._set_protocol_mode(mode))
+                menu.addAction(pa)
+            menu.addSeparator()
+
+            act_tts = QAction("Toggle Voice Output (TTS)", self)
+            act_tts.triggered.connect(self._toggle_voice_output_quick)
+            menu.addAction(act_tts)
+
+            act_cue = QAction("Toggle UI Sound Cues", self)
+            act_cue.triggered.connect(self._toggle_cues_quick)
+            menu.addAction(act_cue)
+
+            act_set = QAction("Settings", self)
+            act_set.triggered.connect(lambda: (self._summon_hud(), self._open_customize()))
+            menu.addAction(act_set)
+            menu.addSeparator()
+
+            act_quit = QAction("Quit BT-7274", self)
+            act_quit.triggered.connect(self._quit_from_tray)
+            menu.addAction(act_quit)
+
+            tray.setContextMenu(menu)
+            tray.activated.connect(self._on_tray_activated)
+            tray.show()
+            self._tray_icon = tray
+        except Exception as exc:
+            print(f"[Tray] Unavailable: {exc}")
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._toggle_visibility_from_tray()
+
+    def _toggle_visibility_from_tray(self):
+        if self.isVisible() and not self.isMinimized() and self.isActiveWindow():
+            self.hide()
+            try:
+                from core.sound_cues import play_cue
+                play_cue("hud_close")
+            except Exception:
+                pass
+        else:
+            self._summon_hud()
+
+    def _quit_from_tray(self):
+        self._force_quit = True
+        self.close()
+
+    def _init_hotkey_manager(self):
+        from memory.config_manager import get_global_hotkey
+        chord = get_global_hotkey()
+        self._register_qt_hotkey_fallback(chord)
+        try:
+            from core.hotkey import GlobalHotkeyManager
+            mgr = GlobalHotkeyManager(
+                on_trigger=lambda: self._hotkey_sig.emit(),
+                chord=chord,
+            )
+            scope, detail = mgr.start()
+            self._hotkey_mgr = mgr
+            try:
+                from core.subsystem_health import get_health_tracker
+                st = "online" if scope == "global" else "degraded"
+                get_health_tracker().set_status("hotkey", st, detail)
+            except Exception:
+                pass
+        except Exception as exc:
+            print(f"[Hotkey] Init note: {exc}")
+
+    def _register_qt_hotkey_fallback(self, chord: str):
+        try:
+            from core.hotkey import normalize_qt_hotkey
+            qt_seq = normalize_qt_hotkey(chord)
+            if self._hotkey_shortcut is not None:
+                self._hotkey_shortcut.setEnabled(False)
+                self._hotkey_shortcut.deleteLater()
+            sc = QShortcut(QKeySequence(qt_seq), self)
+            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            sc.activated.connect(self._on_global_hotkey_triggered)
+            self._hotkey_shortcut = sc
+        except Exception:
+            pass
+
+    def _update_global_hotkey(self, chord: str):
+        self._register_qt_hotkey_fallback(chord)
+        if self._hotkey_mgr:
+            scope, detail = self._hotkey_mgr.update_chord(chord)
+            self._log.append_log(f"SYS: Global hotkey updated -> {chord} ({detail})")
+
+    def _on_global_hotkey_triggered(self):
+        # Capture pre-summon active external context before focusing HUD
+        try:
+            from core.context_router import snapshot_external_context
+            ctx = snapshot_external_context()
+            if ctx and (ctx.get("title") or ctx.get("text")):
+                self._pending_context = ctx
+                self._refresh_attachment_chips()
+        except Exception:
+            pass
+
+        if self.isVisible() and self.isActiveWindow():
+            self.hide()
+            try:
+                from core.sound_cues import play_cue
+                play_cue("hud_close")
+            except Exception:
+                pass
+        else:
+            self._summon_hud()
+
+    def _summon_hud(self):
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        try:
+            from core.sound_cues import play_cue
+            play_cue("hud_open")
+        except Exception:
+            pass
+
+    def _poll_external_context(self):
+        try:
+            if not self.isActiveWindow():
+                from core.context_router import update_external_context_cache
+                update_external_context_cache()
+        except Exception:
+            pass
+
+    def _attach_active_context(self):
+        try:
+            from core.context_router import snapshot_external_context
+            ctx = snapshot_external_context()
+            self._pending_context = ctx
+            self._refresh_attachment_chips()
+            try:
+                from core.sound_cues import play_cue
+                play_cue("capture")
+            except Exception:
+                pass
+        except Exception as exc:
+            self._log.append_log(f"ERR: Context attach failed: {exc}")
+
+    def _capture_screen_context(self):
+        def _worker():
+            try:
+                from core.platform import get_platform_adapter
+                raw, cap_mime = get_platform_adapter().capture_screen("fullscreen")
+                if not raw:
+                    self._log.append_log("ERR: Screen capture returned no pixels.")
+                    return
+                self._screen_cap_sig.emit(raw, cap_mime or "image/jpeg")
+            except Exception as exc:
+                self._log.append_log(f"ERR: Screen capture failed: {exc}")
+        threading.Thread(target=_worker, daemon=True, name="bt-screen-cap").start()
+
+    def _set_captured_image(self, raw: bytes, mime: str):
+        self._pending_image = (raw, mime or "image/jpeg")
+        self._refresh_attachment_chips()
+        self._summon_hud()
+        try:
+            from core.sound_cues import play_cue
+            play_cue("capture")
+        except Exception:
+            pass
+
+    def _clear_context_attachment(self):
+        self._pending_context = None
+        self._refresh_attachment_chips()
+
+    def _clear_image_attachment(self):
+        self._pending_image = None
+        self._refresh_attachment_chips()
+
+    def _refresh_attachment_chips(self):
+        has_ctx = bool(self._pending_context)
+        has_img = bool(self._pending_image)
+        self._attach_row.setVisible(has_ctx or has_img)
+        if has_ctx:
+            lbl = str(self._pending_context.get("display_label") or "Context")[:20]
+            self._ctx_chip_btn.setText(f"📋 {lbl} ×")
+        self._ctx_chip_btn.setVisible(has_ctx)
+        if has_img:
+            kb = max(1, len(self._pending_image[0]) // 1024)
+            self._img_chip_btn.setText(f"🖼 Capture ({kb}KB) ×")
+        self._img_chip_btn.setVisible(has_img)
+
+    def _cycle_protocol_mode(self):
+        try:
+            from core.protocols import get_protocol_manager
+            pm = get_protocol_manager()
+            nxt = 1 if pm.is_focus_mode else 2
+            self._set_protocol_mode(nxt)
+        except Exception:
+            pass
+
+    def _set_protocol_mode(self, mode: int):
+        target = 2 if int(mode) == 2 else 1
+        try:
+            from core.protocols import get_protocol_manager
+            pm = get_protocol_manager()
+            if pm.mode != target:
+                pm.set_mode(target)
+                try:
+                    from core.sound_cues import play_cue
+                    play_cue("protocol_switch")
+                except Exception:
+                    pass
+                if callable(self.on_protocol_changed):
+                    self.on_protocol_changed(target)
+        except Exception as exc:
+            self._log.append_log(f"ERR: Mode switch failed: {exc}")
+
+    def _on_protocol_mode_update(self, mode: int, meta):
+        is_focus = (int(mode) == 2)
+        name = "FOCUS" if is_focus else "NORMAL"
+        accent = "#ffaa00" if is_focus else "#00e5ff"
+        bg = "rgba(255, 170, 0, 0.14)" if is_focus else "rgba(0, 229, 255, 0.08)"
+        hover = "rgba(255, 170, 0, 0.25)" if is_focus else "rgba(0, 229, 255, 0.20)"
+        self._prot_btn.setText("🎯  FOCUS MODE" if is_focus else "●  NORMAL MODE")
+        self._prot_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {bg}; color: {accent};
+                border: 1.5px solid {accent}; border-radius: 14px; padding: 0 12px;
+                letter-spacing: 0.8px;
+            }}
+            QPushButton:hover {{ background: {hover}; }}
+        """)
+        self._pom_btn.setVisible(is_focus)
+        if hasattr(self, "status_card"):
+            self.status_card.update_status("protocols", "MODE", name, "online")
+
+    def _on_pomodoro_update(self, st):
+        if st.running or st.phase != "IDLE":
+            self._pom_btn.setVisible(True)
+            tag = st.phase or "FOCUS"
+            icon = "⏸" if st.paused else ("⏱" if st.running else "●")
+            self._pom_btn.setText(f"{icon} {tag} {st.formatted}")
+        else:
+            self._pom_btn.setVisible(False)
+
+    def _toggle_pomodoro_click(self):
+        try:
+            from core.protocols import get_protocol_manager
+            pm = get_protocol_manager()
+            if pm.pomodoro.running and not pm.pomodoro.paused:
+                pm.pause_pomodoro()
+            else:
+                pm.start_pomodoro()
+        except Exception:
+            pass
+
+    def _on_guard_warning(self, warning):
+        try:
+            from core.sound_cues import play_cue
+            play_cue("alert")
+        except Exception:
+            pass
+        title = getattr(warning, "title", "System Guard Alert")
+        detail = getattr(warning, "message", "")
+        self._log.append_log(f"SYS GUARD: [{title}] {detail}")
+        self.hud.show_gesture_feedback(f"⚠ {title}: {detail[:46]}")
+
+    def _on_health_update(self, snapshot: dict):
+        if not hasattr(self, "status_card"):
+            return
+        for key, label in [
+            ("ai_backend", "AI CORE"),
+            ("tts", "VOICE / TTS"),
+            ("gestures", "SUBSYSTEMS"),
+        ]:
+            info = snapshot.get(key)
+            if info:
+                self.status_card.update_status(key, label, info.get("summary") or info.get("state", "ok"), info.get("state", "ok"))
+
+    def _toggle_voice_output_quick(self):
+        from memory.config_manager import get_voice_output_enabled, save_voice_output_enabled
+        nxt = not get_voice_output_enabled()
+        save_voice_output_enabled(nxt)
+        self._sync_voice_output_state(nxt)
+
+    def _sync_voice_output_state(self, enabled: bool):
+        if hasattr(self, "_hdr_tts_btn"):
+            self._hdr_tts_btn.setText("🔊" if enabled else "🔇")
+        if callable(self.on_voice_output_toggled):
+            self.on_voice_output_toggled(enabled)
+
+    def _toggle_cues_quick(self):
+        from memory.config_manager import get_sound_cues_enabled, save_sound_cues_enabled
+        nxt = not get_sound_cues_enabled()
+        save_sound_cues_enabled(nxt)
+        self._sync_cues_state(nxt)
+
+    def _sync_cues_state(self, enabled: bool):
+        if hasattr(self, "_hdr_cue_btn"):
+            self._hdr_cue_btn.setText("♪" if enabled else "♪̶")
+        if enabled:
+            try:
+                from core.sound_cues import play_cue
+                play_cue("hud_open")
+            except Exception:
+                pass
+
     def _send(self):
         txt = self._input.text().strip()
-        if not txt: return
+        ctx = self._pending_context
+        img = self._pending_image
+        if not txt and not ctx and not img:
+            return
         self._input.clear()
-        self._log.append_log(f"You: {txt}")
-        if self.on_text_command:
+        self._pending_context = None
+        self._pending_image = None
+        self._refresh_attachment_chips()
+
+        badges = []
+        if ctx:
+            badges.append(f"[CTX: {ctx.get('display_label', 'Window')}]")
+        if img:
+            badges.append("[IMG]")
+        pfx = " ".join(badges) + (" " if badges and txt else "")
+        self._log.append_log(f"You: {pfx}{txt}")
+
+        if self.on_rich_command:
+            payload = {
+                "text": txt,
+                "context": ctx,
+                "image_bytes": img[0] if img else None,
+                "image_mime": img[1] if img else "image/jpeg",
+            }
+            threading.Thread(target=self.on_rich_command, args=(payload,), daemon=True).start()
+        elif self.on_text_command and txt:
             threading.Thread(target=self.on_text_command, args=(txt,), daemon=True).start()
 
     def _apply_state(self, state: str):
@@ -8510,17 +9413,21 @@ class MainWindow(QMainWindow):
         self.hud.speaking = (state == "SPEAKING")
 
     def _check_config(self) -> bool:
-        if not API_FILE.exists(): return False
         try:
-            d = json.loads(API_FILE.read_text(encoding="utf-8"))
-            return bool(d.get("gemini_api_key")) and bool(d.get("os_system"))
+            from memory.config_manager import is_configured
+            return is_configured()
         except Exception:
             return False
 
     def _show_setup(self):
+        if self._overlay:
+            self._overlay.hide()
+            self._overlay.deleteLater()
+            self._overlay = None
         ov = SetupOverlay(self.centralWidget())
         cw = self.centralWidget()
-        ow, oh = 480, 430
+        ow = min(560, cw.width() - 24)
+        oh = min(500, cw.height() - 16)
         ov.setGeometry(
             (cw.width()  - ow) // 2,
             (cw.height() - oh) // 2,
@@ -8530,26 +9437,33 @@ class MainWindow(QMainWindow):
         ov.show()
         self._overlay = ov
 
-    def _on_setup_done(self, key: str, os_name: str):
-        try:
-            API_FILE.parent.mkdir(parents=True, exist_ok=True)
-            data = _read_full_config()
-            data["gemini_api_key"] = key
-            data["os_system"] = os_name
-            API_FILE.write_text(
-                json.dumps(data, indent=4),
-                encoding="utf-8",
-            )
-        except Exception as e:
-            self._log.append_log(f"ERR: Failed to save API key to {API_FILE}: {e}")
-            return
+    def _on_setup_done(self, payload: dict):
+        from memory.config_manager import save_ai_config
+        provider = str((payload or {}).get("provider") or "gemini")
+        model = str((payload or {}).get("model") or "")
+        base_url = str((payload or {}).get("base_url") or "")
+        api_key = (payload or {}).get("api_key")
+        os_name = str((payload or {}).get("os_system") or _OS)
+        live_voice = bool((payload or {}).get("live_voice", provider == "gemini"))
+
+        save_ai_config(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            live_voice_enabled=live_voice,
+        )
         self._ready = True
         if self._overlay:
             self._overlay.hide()
             self._overlay = None
         self._apply_state("LISTENING")
         self._assistant_name = _read_full_config().get("assistant_name", "BT-7274") or "BT-7274"
-        self._log.append_log(f"SYS: BT-7274 MARK LV ONLINE. OS={os_name.upper()}.")
+        self._log.append_log(
+            f"SYS: BT-7274 ONLINE — Backend={provider.upper()} ({model or 'default'}), OS={os_name.upper()}."
+        )
+        if callable(self.on_backend_changed):
+            self.on_backend_changed()
 
 
 class _RootShim:
@@ -8589,6 +9503,63 @@ class BTUI:
     @on_text_command.setter
     def on_text_command(self, cb):
         self._win.on_text_command = cb
+
+    @property
+    def on_rich_command(self):
+        return self._win.on_rich_command
+
+    @on_rich_command.setter
+    def on_rich_command(self, cb):
+        self._win.on_rich_command = cb
+
+    @property
+    def on_backend_changed(self):
+        return self._win.on_backend_changed
+
+    @on_backend_changed.setter
+    def on_backend_changed(self, cb):
+        self._win.on_backend_changed = cb
+
+    @property
+    def on_protocol_changed(self):
+        return self._win.on_protocol_changed
+
+    @on_protocol_changed.setter
+    def on_protocol_changed(self, cb):
+        self._win.on_protocol_changed = cb
+
+    @property
+    def on_voice_output_toggled(self):
+        return self._win.on_voice_output_toggled
+
+    @on_voice_output_toggled.setter
+    def on_voice_output_toggled(self, cb):
+        self._win.on_voice_output_toggled = cb
+
+    def set_protocol_mode(self, mode: int) -> None:
+        try:
+            from core.protocols import PROTOCOL_META
+            self._win._proto_mode_sig.emit(int(mode), PROTOCOL_META.get(int(mode), {}))
+        except Exception:
+            pass
+
+    def stream_log_start(self, prefix: str = "BT-7274: ") -> None:
+        try:
+            self._win._log.start_stream(prefix)
+        except Exception:
+            pass
+
+    def stream_log_chunk(self, chunk: str) -> None:
+        try:
+            self._win._log.append_stream_chunk(chunk)
+        except Exception:
+            pass
+
+    def stream_log_end(self) -> None:
+        try:
+            self._win._log.end_stream()
+        except Exception:
+            pass
 
     @property
     def on_remote_clicked(self):

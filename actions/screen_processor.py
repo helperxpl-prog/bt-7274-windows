@@ -11,13 +11,13 @@ from __future__ import annotations
 import io
 import json
 import os
-import shutil
-import subprocess
+import platform
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
+
+from core.platform import get_platform_adapter
 
 try:
     import cv2
@@ -39,14 +39,10 @@ except ImportError:
     _PIL = False
 
 
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+from core.paths import get_api_keys_path, get_project_root
 
-
-_BASE        = _base_dir()
-_CONFIG_PATH = _BASE / "config" / "api_keys.json"
+_BASE        = get_project_root()
+_CONFIG_PATH = get_api_keys_path()
 
 
 def _load_config() -> dict:
@@ -66,7 +62,7 @@ def _save_config_key(key: str, value) -> None:
 
 
 def _get_os() -> str:
-    return _load_config().get("os_system", "windows").lower()
+    return (platform.system() or "Linux").lower()
 
 
 _IMG_MAX_W = 1280
@@ -74,102 +70,9 @@ _IMG_MAX_H = 720
 _JPEG_Q    = 82
 
 
-def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]:
-    if not _PIL:
-        return img_bytes, f"image/{source_format.lower()}"
-
-    try:
-        img = PIL.Image.open(io.BytesIO(img_bytes)).convert("RGB")
-        img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
-        return buf.getvalue(), "image/jpeg"
-    except Exception as e:
-        print(f"[Vision] ⚠️  Image compress failed: {e}")
-        return img_bytes, f"image/{source_format.lower()}"
-
-
 def _capture_screen() -> tuple[bytes, str]:
-    """Capture screen cleanly, using native macOS screencapture or KDE spectacle/grim on Wayland with mss fallback."""
-    # 0. Native macOS screencapture
-    if sys.platform == "darwin" or shutil.which("screencapture"):
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                tmp_path = tf.name
-            res = subprocess.run(["screencapture", "-x", "-m", tmp_path], capture_output=True, timeout=3.0)
-            if res.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1000:
-                with open(tmp_path, "rb") as f:
-                    png_data = f.read()
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-                return _compress(png_data, "PNG")
-        except Exception as e:
-            if 'tmp_path' in locals() and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-
-    # 1. Native KDE Plasma 6 Wayland (spectacle)
-    if shutil.which("spectacle"):
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                tmp_path = tf.name
-            res = subprocess.run(
-                ["spectacle", "-b", "-n", "-f", "-o", tmp_path],
-                capture_output=True,
-                timeout=3.0,
-            )
-            if res.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1000:
-                with open(tmp_path, "rb") as f:
-                    png_data = f.read()
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-                return _compress(png_data, "PNG")
-        except Exception as e:
-            print(f"[Vision] ⚠️ spectacle screen capture failed: {e}")
-            if 'tmp_path' in locals() and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-
-    # 2. Wayland grim
-    if shutil.which("grim"):
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                tmp_path = tf.name
-            res = subprocess.run(["grim", tmp_path], capture_output=True, timeout=2.0)
-            if res.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1000:
-                with open(tmp_path, "rb") as f:
-                    png_data = f.read()
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-                return _compress(png_data, "PNG")
-        except Exception:
-            if 'tmp_path' in locals() and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-
-    # 3. MSS fallback (Windows, X11)
-    if not _MSS:
-        raise RuntimeError("Neither spectacle/grim nor mss is available for screen capture.")
-
-    with mss.mss() as sct:
-        monitors = sct.monitors          # [0] = all combined, [1..n] = real screens
-        target   = monitors[1] if len(monitors) > 1 else monitors[0]
-        shot     = sct.grab(target)
-        png      = mss.tools.to_png(shot.rgb, shot.size)
-
-    return _compress(png, "PNG")
+    """Capture screen cross-platform via core.platform adapter."""
+    return get_platform_adapter().capture_screen(mode="fullscreen")
 
 
 def _cv2_backend() -> int:
@@ -237,16 +140,11 @@ def _capture_camera() -> tuple[bytes, str]:
     if not _CV2:
         raise RuntimeError("OpenCV (cv2) is not installed. Run: pip install opencv-python")
 
-    index = _get_camera_index()
-    try:
-        from core.camera_devices import open_camera
-        cap, _ = open_camera(index)
-    except Exception:
-        cap = cv2.VideoCapture(index, _cv2_backend())
+    index   = _get_camera_index()
+    backend = _cv2_backend()
+    cap     = cv2.VideoCapture(index, backend)
 
-    if cap is None or not cap.isOpened():
-        if cap is not None:
-            cap.release()
+    if not cap.isOpened():
         raise RuntimeError(f"Camera index {index} could not be opened.")
 
     for _ in range(10):

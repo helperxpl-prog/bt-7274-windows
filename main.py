@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import platform as _platform
 import subprocess as _subprocess
 
@@ -34,19 +36,6 @@ for _stream in ("stdout", "stderr"):
 
 # ─────────────────────────────────────────────────────────────────────────────
 
-import os as _os
-try:
-    import certifi as _certifi
-    _ca_bundle = _certifi.where()
-    if _ca_bundle and _os.path.exists(_ca_bundle):
-        _os.environ.setdefault("SSL_CERT_FILE", _ca_bundle)
-        _os.environ.setdefault("REQUESTS_CA_BUNDLE", _ca_bundle)
-except Exception:
-    pass
-
-from core.paths import ensure_user_config_initialized
-ensure_user_config_initialized()
-
 import asyncio
 import re
 import threading
@@ -57,10 +46,19 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except Exception as _sd_err:
+    sd = None
+    print(f"[INFO] sounddevice/PortAudio unavailable — audio I/O disabled ({_sd_err})")
 import numpy as np
-from google import genai
-from google.genai import types
+try:
+    from google import genai
+    from google.genai import types
+except Exception as _genai_err:
+    genai = None  # type: ignore
+    types = None  # type: ignore
+    print(f"[INFO] google-genai unavailable — Gemini backend disabled ({_genai_err})")
 from ui import BTUI
 from memory.memory_manager import (
     load_memory, update_memory, format_memory_for_prompt,
@@ -82,10 +80,17 @@ from actions.background_monitor import (
 )
 from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
-    get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
-    get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
-    get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    get_ai_config, get_brief_enabled, get_gemini_key, get_media_resolution,
+    get_piper_model_path, get_proactive_audio_enabled, get_push_to_talk_enabled,
+    get_thinking_enabled, get_tts_engine, get_turn_tuning, get_voice,
+    get_voice_output_enabled, get_wake_word_enabled, is_configured,
+    load_api_keys, save_wake_word_enabled, get_input_device, get_output_device,
 )
+from core.ai_router            import get_ai_router
+from core.platform             import get_platform_adapter
+from core.protocols            import get_protocol_manager
+from core.sound_cues           import play_cue
+from core.subsystem_health     import get_health_tracker
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
@@ -99,28 +104,16 @@ from core.wake_word            import (
 from core.session_logger       import setup_session_logger, flush_logs
 
 # Initialize rotating session logging (~/.local/share/bt7274/logs/bt7274.log)
-_bt_logger = setup_session_logger()
-
-def _log_unhandled_exception(exc_type, exc_value, exc_tb):
-    if issubclass(exc_type, KeyboardInterrupt):
-        sys.__excepthook__(exc_type, exc_value, exc_tb)
-        return
-    _bt_logger.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
-    try:
-        flush_logs()
-    except Exception:
-        pass
-    if sys.__excepthook__ is not None:
-        sys.__excepthook__(exc_type, exc_value, exc_tb)
-
-sys.excepthook = _log_unhandled_exception
-if hasattr(threading, "excepthook"):
-    threading.excepthook = lambda args: _log_unhandled_exception(args.exc_type, args.exc_value, args.exc_traceback)
+setup_session_logger()
 
 import signal
 import atexit
 
 def _bt_clean_exit():
+    try:
+        get_protocol_manager().stop()
+    except Exception:
+        pass
     try:
         flush_logs()
     except Exception:
@@ -142,15 +135,17 @@ except Exception:
 # again (wake-word mode only).
 WAKE_SLEEP_TIMEOUT = 120.0   # seconds (2 minutes)
 
-def get_base_dir():
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent
+from core.paths import (
+    check_optional_integrations,
+    check_optional_linux_integrations,
+    ensure_user_config_initialized,
+    get_api_keys_path,
+    get_plugins_dir,
+    get_project_root,
+    resource_path,
+)
 
-from core.paths import resource_path
-from memory.config_manager     import get_api_keys_path
-
-BASE_DIR        = get_base_dir()
+BASE_DIR        = get_project_root()
 API_CONFIG_PATH = get_api_keys_path()
 PROMPT_PATH     = resource_path("core/prompt.txt")
 LIVE_MODEL          = "models/gemini-3.1-flash-live-preview"
@@ -340,8 +335,7 @@ def _render_prompt(template: str, values: dict) -> str:
 
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    return get_gemini_key() or ""
 
 
 def _load_system_prompt() -> str:
@@ -647,12 +641,24 @@ class BTLive:
         self.ui.on_push_to_talk   = self.set_push_to_talk
         self.ui.ptt_hold          = self._on_ptt
         self.ui.on_text_command   = self._on_text_command
+        self.ui.on_rich_command   = self._on_rich_command
         self.ui.on_remote_clicked = self._make_remote_key
         self.ui.on_interrupt      = self.interrupt
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_audio_device_change = self._on_audio_device_change
+        self.ui.on_backend_changed = self._on_backend_changed
+        self.ui.on_protocol_changed = self._on_protocol_changed
+        self.ui.on_voice_output_toggled = self._on_voice_output_toggled
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
+        self._health = get_health_tracker()
+        self._router = get_ai_router()
+        self._router_history: list[dict] = []
+        self._router_active = False
+        self._local_tts_player = None
+        self._local_tts_lock = threading.Lock()
+        self._router_req_lock = threading.Lock()
+        self._protocols = get_protocol_manager()
 
         # ── Session resumption ─────────────────────────────────────────
         # The server issues a resumption handle every few seconds and reissues
@@ -680,14 +686,13 @@ class BTLive:
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
 
-        _base_dir = BASE_DIR
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
 
         # File-backed tools: every actions/*.py with a TOOL dict, discovered the
         # same way plugins are. Reserved names = the inline tools above, so an
         # action can never shadow one.
         self._action_registry = discover_actions(
-            actions_dir=_base_dir / "actions",
+            actions_dir=resource_path("actions"),
             reserved_names=_inline_names,
             logger=lambda msg: print(f"[Actions] {msg}"),
         )
@@ -695,7 +700,7 @@ class BTLive:
         # Plugins must not collide with either an inline tool or a discovered action.
         _core_names = _inline_names | self._action_registry.names()
         self._plugin_registry = discover_plugins(
-            plugins_dir=_base_dir / "plugins",
+            plugins_dir=get_plugins_dir(),
             core_tool_names=_core_names,
             # Console gets the full boot transcript; the activity log gets only
             # what the user has to know about. Every plugin loading correctly is
@@ -922,23 +927,89 @@ class BTLive:
             print(f"[PluginSay] {e}")
 
     def _speak_external_tts(self, text: str) -> None:
-        """Synthesise and play text using external TTS (Fish Audio or ElevenLabs)."""
-        if not text:
+        """Synthesise and play text using configured local or external TTS."""
+        if not text or not get_voice_output_enabled():
             return
+
         def _worker():
             try:
-                from memory.config_manager import load_api_keys
-                from core.tts import create_tts_player
+                from core.tts import create_tts_player, probe_tts_status
                 cfg = load_api_keys()
-                player = create_tts_player(cfg)
+                cfg["tts_engine"] = get_tts_engine()
+                cfg["piper_model_path"] = get_piper_model_path()
+                cfg["voice_output_enabled"] = get_voice_output_enabled()
+                _, h_state, h_msg = probe_tts_status(cfg)
+                self._health.set_status("tts", h_state, h_msg)
+                with self._local_tts_lock:
+                    if self._local_tts_player is None:
+                        self._local_tts_player = create_tts_player(cfg)
+                    player = self._local_tts_player
                 self.set_speaking(True)
                 player.speak(text)
             except Exception as e:
-                print(f"[TTS] External engine error: {e}")
-                self.ui.write_log(f"SYS: Voice engine error: {e}")
+                print(f"[TTS] Local/external voice engine notice: {e}")
+                self._health.set_status("tts", "degraded", f"TTS fallback to text ({e})")
             finally:
                 self.set_speaking(False)
-        threading.Thread(target=_worker, daemon=True).start()
+
+        threading.Thread(target=_worker, daemon=True, name="bt-tts-worker").start()
+
+    def _speak_router_tts(self, text: str) -> None:
+        """Speak text via local/external TTS when in non-Live AI router mode."""
+        if not text or not get_voice_output_enabled():
+            return
+        eng = get_tts_engine()
+        if eng == "gemini_live":
+            # In text/router mode, transparently use local_auto (Piper -> OS TTS -> silent)
+            cfg = load_api_keys()
+            cfg["tts_engine"] = "local_auto"
+            cfg["piper_model_path"] = get_piper_model_path()
+            cfg["voice_output_enabled"] = True
+
+            def _worker():
+                try:
+                    from core.tts import create_tts_player
+                    player = create_tts_player(cfg)
+                    self.set_speaking(True)
+                    player.speak(text)
+                except Exception as exc:
+                    print(f"[TTS] Local TTS fallback notice: {exc}")
+                finally:
+                    self.set_speaking(False)
+
+            threading.Thread(target=_worker, daemon=True, name="bt-local-tts").start()
+        else:
+            self._speak_external_tts(text)
+
+    def _on_backend_changed(self) -> None:
+        """Called when the user updates AI provider/model/key in Setup or Settings."""
+        with self._local_tts_lock:
+            self._local_tts_player = None
+        self._router_history.clear()
+        self.request_reconnect(keep_context=False, reason="AI backend change")
+
+    def _on_protocol_changed(self, mode: int) -> None:
+        """Called when Protocol Mode switches (1/2/3)."""
+        if self.session is not None:
+            self.request_reconnect(keep_context=True, reason=f"Protocol {mode}")
+
+    def _on_voice_output_toggled(self, enabled: bool) -> None:
+        with self._local_tts_lock:
+            if not enabled and self._local_tts_player is not None:
+                try:
+                    self._local_tts_player.stop()
+                except Exception:
+                    pass
+        cfg = load_api_keys()
+        cfg["tts_engine"] = get_tts_engine()
+        cfg["piper_model_path"] = get_piper_model_path()
+        cfg["voice_output_enabled"] = enabled
+        try:
+            from core.tts import probe_tts_status
+            _, st, msg = probe_tts_status(cfg)
+            self._health.set_status("tts", st, msg)
+        except Exception:
+            pass
 
     def request_reconnect(self, keep_context: bool = True, reason: str = ""):
         """Thread-safe: ask the run loop to tear down and rebuild the Live
@@ -1001,94 +1072,144 @@ class BTLive:
         return url, key, f"{url}/auto-login?key={key}", manual
 
     def _on_text_command(self, text: str):
-        if not self._loop or not self.session:
+        self._on_rich_command({"text": text})
+
+    def _on_rich_command(self, payload: dict):
+        """Handle text + optional attached window/selection context + screen image."""
+        text = str((payload or {}).get("text") or "").strip()
+        context_info = (payload or {}).get("context")
+        img_bytes = (payload or {}).get("image_bytes")
+        img_mime = str((payload or {}).get("image_mime") or "image/jpeg")
+
+        if not text and not img_bytes and not context_info:
             return
 
-        # Check Zero-Token Local Quick Commands (Volume, Media, Desktop, Gestures, Stats, Screen Glance, Clear Log)
-        try:
-            from actions.local_commands import handle_local_command
-            res = handle_local_command(text, ui=self.ui, bt=self)
-            if res:
-                spoken, log_msg = res
-                if log_msg:
-                    self.ui.write_log(log_msg)
-                if spoken:
-                    self.speak(spoken)
-                return
-        except Exception:
-            pass
+        if not text and img_bytes:
+            text = "Analyze what is shown in this capture."
+        elif not text and context_info:
+            text = "Summarize or assist with the attached active context."
+
+        # Zero-token local quick commands (skip if image/context attached for AI reasoning)
+        if not img_bytes and not context_info:
+            try:
+                from actions.local_commands import handle_local_command
+                res = handle_local_command(text, ui=self.ui, bt=self)
+                if res:
+                    spoken, log_msg = res
+                    if log_msg:
+                        self.ui.write_log(log_msg)
+                    if spoken:
+                        if self.session:
+                            self.speak(spoken)
+                        else:
+                            self._speak_router_tts(spoken)
+                    return
+            except Exception:
+                pass
 
         low = (text or "").lower().strip()
-        if low in ("wake up", "wake", "activate", "standby off", "wake bt", "wake up bt", "unpause", "resume"):
-            self.exit_sleep_mode(reason="typed command")
-            return
-        if low in ("go to sleep", "sleep", "enter standby", "standby", "standby mode", "go on standby", "turn on standby mode", "put bt on standby", "stand by", "power save", "sleep mode", "take a nap", "pause", "pause app", "pause the app"):
-            self.enter_sleep_mode(reason="typed command", from_voice_tool=False)
-            return
-        if low in (
-            "enable gestures", "turn on gestures", "turn gestures on", "start gestures",
-            "activate gestures", "gestures on", "turn on gesture tracking",
-            "turn gesture tracking on", "enable gesture tracking", "start gesture tracking",
-            "turn on gesture control", "turn gesture control on", "enable gesture control"
-        ):
-            if hasattr(self.ui, "toggle_gestures"):
-                self.ui.toggle_gestures(True)
-                self.ui.write_log("SYS: Webcam hand gestures enabled.")
-            return
-        if low in (
-            "disable gestures", "turn off gestures", "turn gestures off", "stop gestures",
-            "deactivate gestures", "gestures off", "turn off gesture tracking",
-            "turn gesture tracking off", "disable gesture tracking", "stop gesture tracking",
-            "turn off gesture control", "turn gesture control off", "disable gesture control"
-        ):
-            if hasattr(self.ui, "toggle_gestures"):
-                self.ui.toggle_gestures(False)
-                self.ui.write_log("SYS: Webcam hand gestures disabled.")
-            return
-        if low in ("toggle gestures", "gesture toggle", "gestures"):
-            if hasattr(self.ui, "toggle_gestures"):
-                state = self.ui.toggle_gestures()
-                self.ui.write_log(f"SYS: Webcam hand gestures {'enabled' if state else 'disabled'}.")
-            return
-        if low in ("show webcam", "show my video", "show camera feed", "webcam feed on", "turn on webcam feed", "pip on", "enable pip", "pilot feed on", "optic feed on"):
-            if hasattr(self.ui, "toggle_webcam_pip"):
-                self.ui.toggle_webcam_pip(True)
-                self.speak("Pilot optic feed online, Pilot.")
-            return
-        if low in ("hide webcam", "hide my video", "hide camera feed", "webcam feed off", "turn off webcam feed", "pip off", "disable pip", "pilot feed off", "optic feed off"):
-            if hasattr(self.ui, "toggle_webcam_pip"):
-                self.ui.toggle_webcam_pip(False)
-                self.speak("Pilot optic feed offline, Pilot.")
-            return
-        if low in ("toggle webcam", "toggle webcam feed", "toggle pip", "toggle video feed", "webcam pip"):
-            if hasattr(self.ui, "toggle_webcam_pip"):
-                st = self.ui.toggle_webcam_pip()
-                self.speak(f"Pilot optic feed {'online' if st else 'offline'}, Pilot.")
-            return
+        if not img_bytes and not context_info:
+            if low in ("wake up", "wake", "activate", "standby off", "wake bt", "wake up bt", "unpause", "resume"):
+                self.exit_sleep_mode(reason="typed command")
+                return
+            if low in ("go to sleep", "sleep", "enter standby", "standby", "standby mode", "go on standby", "turn on standby mode", "put bt on standby", "stand by", "power save", "sleep mode", "take a nap", "pause", "pause app", "pause the app"):
+                self.enter_sleep_mode(reason="typed command", from_voice_tool=False)
+                return
+            if low in (
+                "enable gestures", "turn on gestures", "turn gestures on", "start gestures",
+                "activate gestures", "gestures on", "turn on gesture tracking",
+                "turn gesture tracking on", "enable gesture tracking", "start gesture tracking",
+                "turn on gesture control", "turn gesture control on", "enable gesture control",
+            ):
+                if hasattr(self.ui, "toggle_gestures"):
+                    self.ui.toggle_gestures(True)
+                    self.ui.write_log("SYS: Webcam hand gestures enabled.")
+                return
+            if low in (
+                "disable gestures", "turn off gestures", "turn gestures off", "stop gestures",
+                "deactivate gestures", "gestures off", "turn off gesture tracking",
+                "turn gesture tracking off", "disable gesture tracking", "stop gesture tracking",
+                "turn off gesture control", "turn gesture control off", "disable gesture control",
+            ):
+                if hasattr(self.ui, "toggle_gestures"):
+                    self.ui.toggle_gestures(False)
+                    self.ui.write_log("SYS: Webcam hand gestures disabled.")
+                return
+            if low in ("toggle gestures", "gesture toggle", "gestures"):
+                if hasattr(self.ui, "toggle_gestures"):
+                    state = self.ui.toggle_gestures()
+                    self.ui.write_log(f"SYS: Webcam hand gestures {'enabled' if state else 'disabled'}.")
+                return
+            if low in ("show webcam", "show my video", "show camera feed", "webcam feed on", "turn on webcam feed", "pip on", "enable pip", "pilot feed on", "optic feed on"):
+                if hasattr(self.ui, "toggle_webcam_pip"):
+                    self.ui.toggle_webcam_pip(True)
+                    self.speak("Pilot optic feed online, Pilot.")
+                return
+            if low in ("hide webcam", "hide my video", "hide camera feed", "webcam feed off", "turn off webcam feed", "pip off", "disable pip", "pilot feed off", "optic feed off"):
+                if hasattr(self.ui, "toggle_webcam_pip"):
+                    self.ui.toggle_webcam_pip(False)
+                    self.speak("Pilot optic feed offline, Pilot.")
+                return
+            if low in ("toggle webcam", "toggle webcam feed", "toggle pip", "toggle video feed", "webcam pip"):
+                if hasattr(self.ui, "toggle_webcam_pip"):
+                    st = self.ui.toggle_webcam_pip()
+                    self.speak(f"Pilot optic feed {'online' if st else 'offline'}, Pilot.")
+                return
+
         if self._sleep_mode:
             self.ui.write_log("SYS: BT-7274 is in low-power standby. Type 'wake up' or click the core to wake.")
             return
 
-        # Respect wake-word sleep: a typed command must not be answered while
-        # asleep either (the sleep gate is not just for the mic). Wake first with
-        # "Hey BT" or the WAKE NOW button.
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey BT' or tap the core first.")
             return
 
-        low = (text or "").lower().strip()
         if any(p in low for p in ("close all news", "close news", "clear all news", "clear news", "dismiss news", "band karo news")):
             self.ui.close_all_news()
         elif any(p in low for p in ("open any news", "open news in full screen", "open news", "expand news", "fullscreen news")):
             self.ui.open_news_fullscreen(0)
 
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
-            ),
-            self._loop
-        )
+        # Format attached window/selection context cleanly into prompt
+        enriched_text = text
+        if isinstance(context_info, dict):
+            win_label = context_info.get("display_label") or context_info.get("title") or "Active Window"
+            sel_txt = str(context_info.get("text") or "").strip()
+            ctx_parts = [f"[ACTIVE CONTEXT: {win_label}]"]
+            if sel_txt:
+                ctx_parts.append(f"[SELECTED / CLIPBOARD TEXT]\n{sel_txt[:3500]}")
+            enriched_text = "\n".join(ctx_parts) + f"\n\n[PILOT REQUEST]\n{text}"
+
+        # Route to Gemini Live if active, else AIRouter streaming worker
+        if self._loop and self.session:
+            parts: list[dict] = []
+            if img_bytes:
+                import base64 as _b64
+                parts.append({
+                    "inline_data": {
+                        "mime_type": img_mime,
+                        "data": _b64.b64encode(img_bytes).decode("ascii"),
+                    }
+                })
+                parts.append({"text": f"[IMAGE SOURCE: SCREEN CAPTURE]\n\n{enriched_text}"})
+            else:
+                parts.append({"text": enriched_text})
+            asyncio.run_coroutine_threadsafe(
+                self.session.send_client_content(
+                    turns={"role": "user", "parts": parts},
+                    turn_complete=True,
+                ),
+                self._loop,
+            )
+            return
+
+        # Unified AIRouter text/multimodal path (Ollama, LM Studio, Groq, OpenRouter, OpenAI, Gemini REST)
+        images = [(img_bytes, img_mime)] if img_bytes else None
+        threading.Thread(
+            target=self._handle_router_request,
+            args=(enriched_text, images),
+            daemon=True,
+            name="bt-ai-router-turn",
+        ).start()
 
     def _tail_active(self) -> bool:
         """True while the speakers may still be finishing our last sentence."""
@@ -1156,9 +1277,151 @@ class BTLive:
         except Exception:
             pass
 
+    def _handle_router_request(self, text: str, images: list | None = None) -> None:
+        """Execute a chat turn (text + optional screenshots) via unified AIRouter."""
+        with self._router_req_lock:
+            self.ui.set_state("THINKING")
+            sys_prompt, all_decls = self._build_system_instruction(for_live=False)
+
+            user_msg = {"role": "user", "content": text}
+            turn_messages = list(self._router_history[-16:]) + [user_msg]
+            pending_images = list(images) if images else None
+            final_text = ""
+
+            for _round in range(4):
+                full_parts: list[str] = []
+                tool_calls: list[dict] = []
+                err_msg = ""
+                stream_started = False
+
+                try:
+                    for ev in self._router.stream_chat(
+                        messages=turn_messages,
+                        tools=all_decls,
+                        images=pending_images,
+                        system_prompt=sys_prompt,
+                    ):
+                        if ev.type == "delta" and ev.text:
+                            if not stream_started and hasattr(self.ui, "stream_log_start"):
+                                self.ui.stream_log_start(f"{self._asst_name}: ")
+                                stream_started = True
+                            if stream_started and hasattr(self.ui, "stream_log_chunk"):
+                                self.ui.stream_log_chunk(ev.text)
+                            full_parts.append(ev.text)
+                        elif ev.type == "done":
+                            if ev.content and not full_parts:
+                                full_parts.append(ev.content)
+                            tool_calls = list(ev.tool_calls or [])
+                        elif ev.type == "error":
+                            err_msg = ev.error
+                            break
+                finally:
+                    if stream_started and hasattr(self.ui, "stream_log_end"):
+                        self.ui.stream_log_end()
+
+                pending_images = None
+
+                if err_msg:
+                    self._health.set_status("ai_backend", "degraded", err_msg[:80], err_msg)
+                    self.ui.write_log(f"ERR: {err_msg}")
+                    if not self.ui.muted and not self._sleep_mode:
+                        self.ui.set_state("LISTENING")
+                    return
+
+                reply_chunk = "".join(full_parts).strip()
+
+                if not tool_calls:
+                    final_text = reply_chunk
+                    break
+
+                if reply_chunk:
+                    if not stream_started:
+                        self.ui.write_log(f"{self._asst_name}: {reply_chunk}")
+
+                # Execute requested tools synchronously and feed results back
+                tool_lines: list[str] = []
+                captured_images: list[tuple[bytes, str]] = []
+                for tc in tool_calls:
+                    fn = tc.get("function") or {}
+                    t_name = str(fn.get("name") or "").strip()
+                    t_args = fn.get("arguments") or {}
+                    if isinstance(t_args, str):
+                        try:
+                            t_args = json.loads(t_args)
+                        except Exception:
+                            t_args = {}
+                    if not t_name:
+                        continue
+                    print(f"[AIRouter] 🔧 {t_name}  {t_args}")
+                    if t_name == "screen_process":
+                        angle = str(t_args.get("angle", "screen")).lower()
+                        try:
+                            if angle == "camera":
+                                img_b, mime_t = _capture_camera()
+                                self.ui.start_camera_stream()
+                            else:
+                                img_b, mime_t = _capture_screen()
+                            if img_b:
+                                captured_images.append((img_b, mime_t))
+                                t_res = f"Captured {angle} image ({len(img_b)} bytes); analyze the attached screenshot."
+                            else:
+                                t_res = f"Failed to capture {angle} image."
+                        except Exception as cap_exc:
+                            t_res = f"Capture failed: {cap_exc}"
+                    else:
+                        t_res = self._execute_tool_sync(t_name, dict(t_args))
+                    tool_lines.append(f"- {t_name}: {t_res}")
+
+                if reply_chunk:
+                    turn_messages.append({"role": "assistant", "content": reply_chunk})
+                turn_messages.append({
+                    "role": "user",
+                    "content": (
+                        "[TOOL EXECUTION RESULTS]\n"
+                        + "\n".join(tool_lines)
+                        + "\nAnswer the Pilot concisely based on these results."
+                    ),
+                })
+                if captured_images:
+                    pending_images = captured_images
+            else:
+                final_text = final_text or "Completed requested actions, Pilot."
+
+            if final_text:
+                if not locals().get("stream_started"):
+                    self.ui.write_log(f"{self._asst_name}: {final_text}")
+                self._session_log.append(f"User: {text}")
+                self._session_log.append(f"{self._asst_name}: {final_text}")
+                self._router_history.append(user_msg)
+                self._router_history.append({"role": "assistant", "content": final_text})
+                if len(self._router_history) > 20:
+                    self._router_history = self._router_history[-20:]
+                if self._dashboard and self._loop:
+                    asyncio.run_coroutine_threadsafe(
+                        self._dashboard.broadcast({
+                            "type": "log",
+                            "speaker": "bt",
+                            "text": final_text,
+                            "ts": datetime.now().isoformat(),
+                        }),
+                        self._loop,
+                    )
+                ai_cfg = get_ai_config()
+                self._health.set_status("ai_backend", "online", f"{ai_cfg['provider']} ({ai_cfg['model']})")
+                self._speak_router_tts(final_text)
+
+            if not self.ui.muted and not self._sleep_mode:
+                self.ui.set_state("LISTENING")
+
     def interrupt(self) -> None:
         """Stop BT-7274 mid-speech: drain queued audio and open mic immediately."""
         self._interrupted = True
+        with self._local_tts_lock:
+            if self._local_tts_player is not None:
+                try:
+                    self._local_tts_player.stop()
+                except Exception:
+                    pass
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -1179,22 +1442,31 @@ class BTLive:
         self.ui.write_log("SYS: Interrupted — listening...")
 
     def speak(self, text: str):
-        if not self._loop or not self.session:
+        if self._loop and self.session:
+            asyncio.run_coroutine_threadsafe(
+                self.session.send_client_content(
+                    turns={"role": "user", "parts": [{"text": text}]},
+                    turn_complete=True
+                ),
+                self._loop
+            )
             return
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
-            ),
-            self._loop
-        )
+        self.ui.write_log(f"{self._asst_name}: {text}")
+        self._speak_router_tts(text)
 
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
         self.ui.write_log(f"ERR: {tool_name} — {short}")
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
-    def _build_config(self) -> types.LiveConnectConfig:
+    def _all_tool_declarations(self) -> list:
+        return (
+            TOOL_DECLARATIONS
+            + self._action_registry.get_tool_declarations()
+            + self._plugin_registry.get_tool_declarations()
+        )
+
+    def _build_system_instruction(self, for_live: bool = True) -> tuple[str, list]:
         from datetime import datetime
 
         # Load customization from config
@@ -1218,10 +1490,6 @@ class BTLive:
             f"Use this to calculate exact times for reminders.\n\n"
         )
 
-        # Identity injection — overrides any hardcoded name in prompt.txt
-        # Address form is a property of the language being spoken, so it is
-        # stated as a principle rather than a two-language lookup — the model
-        # already knows the respectful register of whatever language it is in.
         _addr = (f"ADDRESS: Always call the user '{_user_name}'."
                  if _user_name
                  else 'ADDRESS: Address the user with the ordinary respectful form '
@@ -1237,14 +1505,7 @@ class BTLive:
             f"{_addr}\n\n"
         )
 
-        # Everything the model is told about *itself* is derived here, not
-        # written into prompt.txt: the name comes from config, the platform from
-        # the host, the capability list from the registries that were just
-        # discovered. Rename the assistant, add a plugin or move to another OS
-        # and this follows without anyone editing a prompt.
-        _all_decls = (TOOL_DECLARATIONS
-                      + self._action_registry.get_tool_declarations()
-                      + self._plugin_registry.get_tool_declarations())
+        _all_decls = self._all_tool_declarations()
         _names = {(d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
                   for d in _all_decls}
         sys_prompt = _render_prompt(sys_prompt, {
@@ -1253,7 +1514,7 @@ class BTLive:
             "capabilities": _describe_tools(_all_decls),
             "limits": _describe_limits(
                 has_vision="screen_process" in _names,
-                has_mic=True,
+                has_mic=bool(for_live and sd is not None),
             ),
         })
 
@@ -1262,11 +1523,27 @@ class BTLive:
             parts.append(mem_str)
         parts.append(sys_prompt)
 
+        proto_mod = self._protocols.get_prompt_modifier()
+        if proto_mod:
+            parts.append(proto_mod)
+
+        if not for_live:
+            parts.append(
+                "[TEXT / ROUTER MODE]\n"
+                "You are responding via the text HUD / local router pipeline. "
+                "Keep replies crisp, scannable, and direct. Use tools whenever actions are requested."
+            )
+
+        return "\n".join(parts), _all_decls
+
+    def _build_config(self) -> types.LiveConnectConfig:
+        sys_instruction, _all_decls = self._build_system_instruction(for_live=True)
+
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
             input_audio_transcription={},
-            system_instruction="\n".join(parts),
+            system_instruction=sys_instruction,
             tools=[{"function_declarations": _all_decls}],
             # Hand back the handle captured from the last session_resumption
             # update. `handle=None` is exactly the old behaviour (ask for
@@ -1355,6 +1632,94 @@ class BTLive:
 
         return out
 
+    def _execute_tool_sync(self, name: str, args: dict) -> str:
+        """Execute a tool synchronously across both Live and AIRouter sessions."""
+        try:
+            if name == "save_memory":
+                category = args.get("category", "notes")
+                key      = args.get("key", "")
+                value    = args.get("value", "")
+                if key and value:
+                    update_memory({category: {key: {"value": value}}})
+                    print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
+                return "Saved to memory."
+
+            if name == "recall_memory":
+                return search_memory(args.get("query", ""), limit=8)
+
+            if name == "undo":
+                if str(args.get("action", "")).lower().strip() == "list":
+                    items = undo_stack.history()
+                    return (
+                        "Things I can undo, most recent first:\n"
+                        + "\n".join(f"{i+1}. {t}" for i, t in enumerate(items))
+                    ) if items else "I have not changed anything I can undo yet."
+                return undo_stack.undo_last()
+
+            if name == "close_camera":
+                self.ui.stop_camera_stream()
+                return "Camera closed."
+
+            if name == "system_status":
+                return str(get_system_status())
+
+            if name == "manage_monitor":
+                action = str(args.get("action", "")).lower().strip()
+                topic  = str(args.get("topic", "")).strip()
+                if action == "add" and topic:
+                    return add_monitor(topic)
+                if action == "remove" and topic:
+                    return remove_monitor(topic)
+                if action == "list":
+                    topics = list_monitors()
+                    return ("Monitoring: " + ", ".join(topics)) if topics else "No topics are being monitored."
+                return "Specify action (add/remove/list) and a topic."
+
+            if name == "manage_news":
+                action = str(args.get("action", "close_all")).lower().strip()
+                if "close" in action or "dismiss" in action or "clear" in action:
+                    self.ui.close_all_news()
+                    return "All news widgets have been closed and dismissed from the screen, Sir."
+                if "open" in action or "fullscreen" in action or "expand" in action:
+                    idx = int(args.get("index", 1)) - 1
+                    ok = self.ui.open_news_fullscreen(idx)
+                    return "Opening the news story in full screen, Sir." if ok else "No news stories currently available on screen."
+                self.ui.close_all_news()
+                return "News command executed."
+
+            if name == "shutdown_bt":
+                self.ui.write_log("SYS: Shutdown initiated.")
+                def _bg_exit():
+                    time.sleep(2.0)
+                    import os as _os
+                    _os._exit(0)
+                threading.Thread(target=_bg_exit, daemon=True).start()
+                return "Shutdown initiated. Goodbye, Pilot."
+
+            if self._action_registry.has(name):
+                if name == "file_processor" and not args.get("file_path") and self.ui.current_file:
+                    args["file_path"] = self.ui.current_file
+                _ctx = {"player": self.ui, "speak": self.speak,
+                        "response": None, "session_memory": None}
+                r = self._action_registry.run(name, args, _ctx)
+                if (name == "web_search" and r
+                        and not r.startswith("No results")
+                        and not r.startswith("Search failed")):
+                    _mode  = args.get("mode", "search")
+                    _query = args.get("query") or ", ".join(args.get("items", []))
+                    _label = f"{_mode.upper()} — {_query[:38]}" if _query else _mode.upper()
+                    self.ui.show_content(_label, r)
+                return r or "Done."
+
+            if self._plugin_registry.has(name):
+                r = self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
+                return r or "Done."
+
+            return f"Unknown tool: {name}"
+        except Exception as e:
+            traceback.print_exc()
+            return f"Tool '{name}' failed: {e}"
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
@@ -1382,20 +1747,7 @@ class BTLive:
 
         try:
             if name == "recall_memory":
-                # Local file search: no network, no second model. Kept out of
-                # the executor deliberately — it is a dictionary scan over a few
-                # hundred short strings, and a thread hop would cost more than
-                # the work itself.
                 result = search_memory(args.get("query", ""), limit=8)
-
-            elif name == "undo":
-                if str(args.get("action", "")).lower().strip() == "list":
-                    items = undo_stack.history()
-                    result = ("Things I can undo, most recent first:\n"
-                              + "\n".join(f"{i+1}. {t}" for i, t in enumerate(items))
-                              ) if items else "I have not changed anything I can undo yet."
-                else:
-                    result = await loop.run_in_executor(None, undo_stack.undo_last)
 
             elif name == "screen_process":
                 import time as _t_mod
@@ -1421,51 +1773,12 @@ class BTLive:
                         print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
                         _stall = "screen"
                     self._pending_vision = (img_b, mime_t, user_text, angle)
-                    # The image is attached to this same exchange, so there is
-                    # nothing to stall for and nothing to announce. Asking for an
-                    # acknowledgement here is what produced two spoken answers —
-                    # the model filled that turn by answering the question from
-                    # imagination, then answered it again once it could see.
                     result = (
                         f"[VISION_ACTIVE] {_stall.capitalize()} captured and attached to this "
                         f"same exchange. Do not acknowledge and do not answer yet — the image "
                         f"is arriving with this result. Reply once, from what you actually see "
                         f"in it."
                     )
-
-            elif name == "close_camera":
-                self.ui.stop_camera_stream()
-                result = "Camera closed."
-
-            elif name == "system_status":
-                r = await loop.run_in_executor(None, get_system_status)
-                result = str(r)
-
-            elif name == "manage_monitor":
-                action = args.get("action", "").lower().strip()
-                topic  = args.get("topic", "").strip()
-                if action == "add" and topic:
-                    result = await asyncio.to_thread(add_monitor, topic)
-                elif action == "remove" and topic:
-                    result = await asyncio.to_thread(remove_monitor, topic)
-                elif action == "list":
-                    topics = await asyncio.to_thread(list_monitors)
-                    result = ("Monitoring: " + ", ".join(topics)) if topics else "No topics are being monitored."
-                else:
-                    result = "Specify action (add/remove/list) and a topic."
-
-            elif name == "manage_news":
-                action = str(args.get("action", "close_all")).lower().strip()
-                if "close" in action or "dismiss" in action or "clear" in action:
-                    self.ui.close_all_news()
-                    result = "All news widgets have been closed and dismissed from the screen, Sir."
-                elif "open" in action or "fullscreen" in action or "expand" in action:
-                    idx = int(args.get("index", 1)) - 1
-                    ok = self.ui.open_news_fullscreen(idx)
-                    result = "Opening the news story in full screen, Sir." if ok else "No news stories currently available on screen."
-                else:
-                    self.ui.close_all_news()
-                    result = "News command executed."
 
             elif name in ("shutdown_bt",):
                 self.ui.write_log("SYS: Shutdown initiated.")
@@ -1475,47 +1788,22 @@ class BTLive:
                             await self._save_session_summary()
                         except Exception:
                             pass
-                        # Wait for goodbye audio to generate and start playing
                         await asyncio.sleep(1.0)
                         for _ in range(50):
                             q_empty = self.audio_in_queue.empty() if self.audio_in_queue else True
                             if not self._is_speaking and q_empty:
                                 break
                             await asyncio.sleep(0.1)
-                        # Buffer to allow speakers to complete playing the remaining audio buffer
                         await asyncio.sleep(1.5)
                     finally:
+                        _bt_clean_exit()
                         import os as _os
                         _os._exit(0)
                 asyncio.create_task(_do_shutdown())
                 result = "Shutdown initiated. Goodbye, Pilot."
 
-            elif self._action_registry.has(name):
-                # file_processor: fall back to the currently-uploaded file when none is given
-                if name == "file_processor" and not args.get("file_path") and self.ui.current_file:
-                    args["file_path"] = self.ui.current_file
-                _ctx = {"player": self.ui, "speak": self.speak,
-                        "response": None, "session_memory": None}
-                r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
-                result = r or "Done."
-                # web_search: mirror results to the on-screen content panel
-                if (name == "web_search" and r
-                        and not r.startswith("No results")
-                        and not r.startswith("Search failed")):
-                    _mode  = args.get("mode", "search")
-                    _query = args.get("query") or ", ".join(args.get("items", []))
-                    _label = f"{_mode.upper()} — {_query[:38]}" if _query else _mode.upper()
-                    self.ui.show_content(_label, r)
-
             else:
-                if self._plugin_registry.has(name):
-                    r = await loop.run_in_executor(
-                        None,
-                        lambda: self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
-                    )
-                    result = r or "Done."
-                else:
-                    result = f"Unknown tool: {name}"
+                result = await loop.run_in_executor(None, lambda: self._execute_tool_sync(name, args))
 
         except Exception as e:
             result = f"Tool '{name}' failed: {e}"
@@ -1652,6 +1940,11 @@ class BTLive:
                 except Exception:
                     pass
 
+        if sd is None:
+            print("[INFO] sounddevice/PortAudio not available — microphone disabled (text mode)")
+            while True:
+                await asyncio.sleep(5)
+
         try:
             def _open_mic(dev):
                 return sd.InputStream(
@@ -1690,9 +1983,13 @@ class BTLive:
                 print("[BT-7274] 🎤 Mic stream open")
                 while True:
                     await asyncio.sleep(0.1)
-        except Exception as e:
-            print(f"[BT-7274] ❌ Mic: {e}")
+        except asyncio.CancelledError:
             raise
+        except Exception as e:
+            print(f"[INFO] Microphone unavailable — running in text-only input mode ({e})")
+            self.ui.write_log("SYS: No microphone available — text input active.")
+            while True:
+                await asyncio.sleep(5)
 
     async def _flush_pending_vision(self) -> bool:
         """Send a captured frame immediately after its tool response.
@@ -1874,6 +2171,11 @@ class BTLive:
             raise
 
     async def _play_audio(self):
+        if sd is None:
+            print("[INFO] sounddevice/PortAudio not available — speaker output disabled")
+            while True:
+                await self.audio_in_queue.get()
+
         print("[BT-7274] 🔊 Play started")
 
         _spk_name = get_output_device()
@@ -2177,11 +2479,15 @@ class BTLive:
     # ── System monitor ──────────────────────────────────────────────────────────
 
     async def _run_system_monitor(self) -> None:
-        """Background task: voice alerts when metrics exceed thresholds."""
+        """Background task: voice/log alerts when metrics exceed thresholds."""
         while True:
             await asyncio.sleep(10)
             alert = await asyncio.to_thread(self._sys_monitor.check)
-            if self._sleep_mode or not alert or not self.session or not self._awake:
+            if self._sleep_mode or not alert or not self._awake or self._protocols.is_dnd_active():
+                continue
+            if not self.session:
+                if self._router_active:
+                    self.ui.write_log(f"SYS ALERT: {alert}")
                 continue
             # Don't interrupt an active conversation
             with self._speaking_lock:
@@ -2202,7 +2508,7 @@ class BTLive:
         """Check user-configured topics once per day; speak alerts when new headlines appear."""
         await asyncio.sleep(300)          # wait 5 min after startup before first check
         while True:
-            if not self._sleep_mode and self.session and self._awake:
+            if not self._sleep_mode and self.session and self._awake and not self._protocols.is_dnd_active():
                 # Don't interrupt if user spoke recently or BT-7274 is mid-sentence
                 with self._speaking_lock:
                     speaking = self._is_speaking
@@ -2240,7 +2546,7 @@ class BTLive:
         while True:
             await asyncio.sleep(60)   # evaluate once per minute
 
-            if self._sleep_mode or not self.session or not self._awake:
+            if self._sleep_mode or not self.session or not self._awake or self._protocols.is_dnd_active():
                 continue
 
             with self._speaking_lock:
@@ -2305,12 +2611,12 @@ class BTLive:
                 )
                 if not text:
                     continue
-                # Wait up to 8s for session to become ready after a wake
+                # Wait up to 8s for Live session or AIRouter to become ready
                 for _ in range(80):
-                    if self.session:
+                    if self.session or self._router_active:
                         break
                     await asyncio.sleep(0.1)
-                if self.session:
+                if self.session or self._router_active:
                     # A remote command is deliberate control and the phone user
                     # has no desktop WAKE button — so it wakes BT-7274 if asleep.
                     if self._wake_enabled and not self._awake:
@@ -2331,10 +2637,13 @@ class BTLive:
                     except Exception:
                         pass
 
-                    await self.session.send_client_content(
-                        turns={"role": "user", "parts": [{"text": text}]},
-                        turn_complete=True,
-                    )
+                    if self.session:
+                        await self.session.send_client_content(
+                            turns={"role": "user", "parts": [{"text": text}]},
+                            turn_complete=True,
+                        )
+                    else:
+                        await asyncio.to_thread(self._handle_router_request, text, None)
                     self.ui.write_log(f"[Web]: {text}")
                 else:
                     print(f"[Dashboard] Dropped command (no session): {text}")
@@ -2378,14 +2687,62 @@ class BTLive:
             asyncio.create_task(self._dashboard.serve())
             # Runs for the whole lifetime, not just inside an active session
             asyncio.create_task(self._process_dashboard_commands())
+            self._health.set_status("dashboard", "online", "Dashboard listening")
         except Exception as e:
             print(f"[Dashboard] Disabled: {e}")
             self._dashboard = None
+            self._health.set_status("dashboard", "disabled", str(e)[:60])
+
+        # Register platform adapter + TTS + audio + protocol manager health
+        try:
+            _plat = get_platform_adapter()
+            self._health.set_status(
+                "os_bridge",
+                "online",
+                f"{_plat.os_name} ({getattr(_plat, 'display_server', lambda: 'native')()})"
+                if hasattr(_plat, "display_server") else _plat.os_name,
+            )
+        except Exception as exc:
+            self._health.set_status("os_bridge", "degraded", str(exc)[:60])
+
+        if sd is None:
+            self._health.set_status("audio_io", "disabled", "PortAudio/sounddevice unavailable")
+        else:
+            self._health.set_status("audio_io", "online", "PortAudio ready")
+
+        try:
+            from core.tts import probe_tts_status
+            _tcfg = load_api_keys()
+            _, _tstate, _tsum = probe_tts_status(_tcfg)
+            self._health.set_status("tts", _tstate, _tsum)
+        except Exception as exc:
+            self._health.set_status("tts", "disabled", str(exc)[:60])
+
+        try:
+            self._protocols.start()
+            self._health.set_status("protocols", "online", f"Protocol {self._protocols.mode}")
+        except Exception as exc:
+            self._health.set_status("protocols", "degraded", str(exc)[:60])
 
         while True:
+            ai_cfg = get_ai_config()
+            provider = ai_cfg.get("provider", "gemini")
+            use_live = (
+                provider == "gemini"
+                and bool(ai_cfg.get("gemini_api_key"))
+                and genai is not None
+                and sd is not None
+                and ai_cfg.get("live_voice_enabled", True)
+            )
+
+            if not use_live:
+                await self._run_router_session(ai_cfg)
+                continue
+
             try:
                 print("[BT-7274] Connecting...")
                 self.ui.set_state("THINKING")
+                self._router_active = False
                 _resumed_with = self._resume_handle is not None
                 config = self._build_config()
 
@@ -2415,6 +2772,7 @@ class BTLive:
                     self._interrupted          = False
 
                     print("[BT-7274] Connected.")
+                    self._health.set_status("ai_backend", "online", "Gemini Live Voice")
                     if _resumed_with:
                         # Say it plainly: the difference between "it reconnected"
                         # and "it reconnected and still knows what we were doing"
@@ -2578,10 +2936,54 @@ class BTLive:
             print(f"[BT-7274] Reconnecting in {delay}s...")
             await asyncio.sleep(delay)
 
+    async def _run_router_session(self, ai_cfg: dict) -> None:
+        """Session loop for non-Live AI backends (Ollama, LM Studio, Groq, OpenRouter, OpenAI, Gemini REST)."""
+        provider = ai_cfg.get("provider", "ollama")
+        model = ai_cfg.get("model", "")
+        self.session = None
+        self._router_active = True
+        self._awake = not self._wake_enabled
+
+        if not is_configured():
+            self._health.set_status("ai_backend", "disabled", "Setup incomplete")
+            self.ui.set_state("SLEEPING")
+            self.ui.write_log("SYS: No AI provider configured yet. Open Settings or complete onboarding.")
+        else:
+            label = f"{provider.upper()} ({model})" if model else provider.upper()
+            self._health.set_status("ai_backend", "online", label)
+            if self._sleep_mode or not self._awake:
+                self.ui.set_state("SLEEPING")
+            else:
+                self.ui.set_state("LISTENING")
+            self.ui.write_log(f"SYS: AI ROUTER ACTIVE — {label}. Type or press hotkey to interact.")
+
+        if self._dashboard:
+            try:
+                await self._dashboard.broadcast({"type": "status", "state": "active"})
+            except Exception:
+                pass
+
+        self._reconnect_event.clear()
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(self._watch_reconnect())
+                tg.create_task(self._run_system_monitor())
+                tg.create_task(self._run_sleep_watch())
+                await self._reconnect_event.wait()
+                raise _ReconnectSignal(keep_context=self._reconnect_keep)
+        except BaseException as exc:
+            if not _is_reconnect_signal(exc) and not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                print(f"[AIRouter] Session interrupted: {exc}")
+                await asyncio.sleep(2.0)
+        finally:
+            self._router_active = False
+
 # Backward-compatible alias
 BTApp = BTLive  # Live controller alias
 
 def main():
+    ensure_user_config_initialized()
+    check_optional_integrations()
     ui = BTUI("face.png")
 
     def runner():
@@ -2593,7 +2995,12 @@ def main():
             print("\n🔴 Shutting down...")
 
     threading.Thread(target=runner, daemon=True).start()
-    ui.root.mainloop()
+    try:
+        ui.root.mainloop()
+    finally:
+        _bt_clean_exit()
+        import os as _os
+        _os._exit(0)
 
 if __name__ == "__main__":
     main()
