@@ -389,7 +389,7 @@ TOOLS = [
     },
     {
         "name": "open_in_default_app",
-        "description": "Open a file in the OS default application (xdg-open/startfile/open) or reveal it in Dolphin/Explorer/Finder.",
+        "description": "Open a file in the Windows default application or reveal it in File Explorer.",
         "parameters": {
             "type": "OBJECT",
             "properties": {

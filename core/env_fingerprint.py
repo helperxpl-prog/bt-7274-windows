@@ -1,10 +1,10 @@
 """
-core/env_fingerprint.py — Cross-platform Live System & Environment Fingerprinting.
+core/env_fingerprint.py — Windows Live System & Environment Fingerprinting.
 
-Collects structured OS, distro, display server, desktop environment, shell,
-package-manager, terminal, typing-backend, and working-directory metadata so the
-Terminal & Error-Fixing Agent never guesses commands blindly across Linux,
-Windows, and macOS. Also pulls active window/clipboard/terminal error context.
+Collects structured Windows OS version, display server (Win32), shell (`pwsh`,
+`powershell`, `cmd`), package managers (`winget`, `choco`, `scoop`, `pip`),
+terminals, typing backend (`sendinput_unicode`), and working-directory metadata
+so the Terminal & Error-Fixing Agent never guesses commands blindly.
 """
 from __future__ import annotations
 
@@ -50,84 +50,27 @@ class EnvironmentFingerprint:
         return asdict(self)
 
 
-def _read_linux_os_release() -> tuple[str, str]:
-    """Parse /etc/os-release into (pretty_name, id)."""
-    os_rel = Path("/etc/os-release")
-    if not os_rel.exists():
-        return "", ""
-    pretty = ""
-    did = ""
-    try:
-        for line in os_rel.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line or "=" not in line or line.startswith("#"):
-                continue
-            k, v = line.split("=", 1)
-            v = v.strip().strip('"').strip("'")
-            if k == "PRETTY_NAME":
-                pretty = v
-            elif k == "ID":
-                did = v.lower()
-    except Exception:
-        pass
-    return pretty, did
+def _detect_display_and_de(os_name: str = "windows") -> tuple[str, str]:
+    return "Win32", "Windows Explorer"
 
 
-def _detect_display_and_de(os_name: str) -> tuple[str, str]:
-    if os_name == "windows":
-        return "Win32", "Windows Explorer"
-    if os_name == "darwin":
-        return "Quartz", "macOS Aqua"
-
-    sess = (os.environ.get("XDG_SESSION_TYPE") or "").strip().lower()
-    if sess == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
-        display = "Wayland"
-    elif sess == "x11" or os.environ.get("DISPLAY"):
-        display = "X11"
+def _detect_shells(os_name: str = "windows") -> tuple[str, list[str]]:
+    candidates = ["pwsh", "powershell", "cmd"]
+    available = [c for c in candidates if shutil.which(c) or shutil.which(f"{c}.exe")]
+    if shutil.which("pwsh") or shutil.which("pwsh.exe"):
+        default_sh = "pwsh"
+    elif shutil.which("powershell") or shutil.which("powershell.exe"):
+        default_sh = "powershell"
     else:
-        display = "Headless/TTY"
-
-    de_raw = (
-        os.environ.get("XDG_CURRENT_DESKTOP")
-        or os.environ.get("DESKTOP_SESSION")
-        or ""
-    ).strip()
-    if not de_raw and os.environ.get("KDE_FULL_SESSION"):
-        de_raw = "KDE"
-    return display, de_raw or "Unknown"
-
-
-def _detect_shells(os_name: str) -> tuple[str, list[str]]:
-    if os_name == "windows":
-        candidates = ["pwsh", "powershell", "cmd"]
-        available = [c for c in candidates if shutil.which(c) or shutil.which(f"{c}.exe")]
-        if shutil.which("pwsh") or shutil.which("pwsh.exe"):
-            default_sh = "pwsh"
-        elif shutil.which("powershell") or shutil.which("powershell.exe"):
-            default_sh = "powershell"
-        else:
-            default_sh = Path(os.environ.get("COMSPEC", "cmd.exe")).stem or "cmd"
-        return default_sh, available
-
-    candidates = ["zsh", "bash", "fish", "pwsh", "sh"]
-    available = [c for c in candidates if shutil.which(c)]
-    env_shell = Path(os.environ.get("SHELL", "")).name if os.environ.get("SHELL") else ""
-    if env_shell and env_shell not in available and shutil.which(env_shell):
-        available.insert(0, env_shell)
-    default_sh = env_shell or ("zsh" if os_name == "darwin" and "zsh" in available else (available[0] if available else "sh"))
+        default_sh = Path(os.environ.get("COMSPEC", "cmd.exe")).stem or "cmd"
     return default_sh, available
 
 
-def _detect_package_managers(os_name: str) -> list[str]:
-    if os_name == "windows":
-        cands = ("winget", "choco", "scoop", "pip", "npm", "uv")
-    elif os_name == "darwin":
-        cands = ("brew", "port", "mas", "pip", "pip3", "npm", "uv")
-    else:
-        cands = ("pacman", "yay", "paru", "apt", "apt-get", "dnf", "zypper", "apk", "flatpak", "snap", "pip", "npm", "uv")
+def _detect_package_managers(os_name: str = "windows") -> list[str]:
+    cands = ("winget", "choco", "scoop", "pip", "npm", "uv")
     found: list[str] = []
     for c in cands:
-        if shutil.which(c):
+        if shutil.which(c) or shutil.which(f"{c}.exe"):
             found.append(c)
     return found
 
@@ -166,16 +109,11 @@ def collect_env_fingerprint(
             if _CACHED_FP is not None and (now - _CACHED_AT) < _CACHE_TTL_SECONDS:
                 return _CACHED_FP
 
-    sys_name = std_platform.system().lower()
-    if sys_name == "windows" or sys.platform == "win32":
-        os_name = "windows"
-    elif sys_name == "darwin" or sys.platform == "darwin":
-        os_name = "darwin"
-    else:
-        os_name = "linux"
-
-    os_ver = f"{std_platform.system()} {std_platform.release()}".strip()
-    distro, distro_id = _read_linux_os_release() if os_name == "linux" else (os_ver, os_name)
+    os_name = "windows"
+    sys_ver = std_platform.system() or "Windows"
+    rel = std_platform.release() or ""
+    os_ver = f"{sys_ver} {rel}".strip()
+    distro, distro_id = os_ver, "windows"
     display_server, desktop_env = _detect_display_and_de(os_name)
     default_shell, available_shells = _detect_shells(os_name)
     pkg_mgrs = _detect_package_managers(os_name)

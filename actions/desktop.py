@@ -23,10 +23,6 @@ def _get_api_key() -> str:
     return get_gemini_key() or ""
     
 def _get_desktop() -> Path:
-    if _OS == "Linux":
-        xdg = os.environ.get("XDG_DESKTOP_DIR", "")
-        if xdg and Path(xdg).exists():
-            return Path(xdg)
     return Path.home() / "Desktop"
 
 def _build_sandbox() -> dict:
@@ -101,13 +97,7 @@ def _ask_gemini_for_desktop_action(task: str) -> str:
 
     desktop = str(_get_desktop())
 
-    os_specific = ""
-    if _OS == "Windows":
-        os_specific = "- ctypes (Windows API calls, read-only)\n- winreg (registry READ only)"
-    elif _OS == "Darwin":
-        os_specific = "- subprocess is NOT available; use pyautogui or Path only"
-    else:
-        os_specific = "- subprocess is NOT available; use pyautogui or Path only"
+    os_specific = "- ctypes (Windows API calls, read-only)\n- winreg (registry READ only)"
 
     prompt = f"""You are a desktop automation assistant.
 Current OS: {_OS}
@@ -155,77 +145,17 @@ def set_wallpaper(image_path: str) -> str:
         return f"Unsupported format: {path.suffix}. Use jpg, png, bmp or webp."
 
     try:
-        if _OS == "Windows":
-            import ctypes
-            if path.suffix.lower() in {".webp", ".png"}:
-                try:
-                    from PIL import Image
-                    bmp_path = Path(tempfile.mktemp(suffix=".bmp"))
-                    Image.open(path).convert("RGB").save(bmp_path, "BMP")
-                    path = bmp_path
-                except ImportError:
-                    pass 
-            ctypes.windll.user32.SystemParametersInfoW(20, 0, str(path), 3)
-            return f"Wallpaper set: {path.name}"
-
-        elif _OS == "Darwin":
-            script = (
-                f'tell application "System Events" to tell every desktop to '
-                f'set picture to POSIX file "{path}"'
-            )
-            subprocess.run(["osascript", "-e", script], capture_output=True)
-            return f"Wallpaper set: {path.name}"
-
-        else:
-            desktop_env = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
-            uri = f"file://{path}"
-
-            if "gnome" in desktop_env or "unity" in desktop_env:
-                subprocess.run([
-                    "gsettings", "set", "org.gnome.desktop.background",
-                    "picture-uri", uri
-                ], capture_output=True)
-                subprocess.run([
-                    "gsettings", "set", "org.gnome.desktop.background",
-                    "picture-uri-dark", uri
-                ], capture_output=True)
-
-            elif "kde" in desktop_env:
-                # KDE Plasma
-                script = f"""
-var allDesktops = desktops();
-for (var i = 0; i < allDesktops.length; i++) {{
-    d = allDesktops[i];
-    d.wallpaperPlugin = "org.kde.image";
-    d.currentConfigGroup = ["Wallpaper", "org.kde.image", "General"];
-    d.writeConfig("Image", "file://{path}");
-}}
-"""
-                subprocess.run(
-                    ["qdbus", "org.kde.plasmashell", "/PlasmaShell",
-                     "org.kde.PlasmaShell.evaluateScript", script],
-                    capture_output=True
-                )
-
-            elif "xfce" in desktop_env:
-                subprocess.run([
-                    "xfconf-query", "-c", "xfce4-desktop",
-                    "-p", "/backdrop/screen0/monitor0/workspace0/last-image",
-                    "-s", str(path)
-                ], capture_output=True)
-
-            else:
-                result = subprocess.run(
-                    ["feh", "--bg-scale", str(path)],
-                    capture_output=True
-                )
-                if result.returncode != 0:
-                    return (
-                        f"Could not set wallpaper automatically on {desktop_env}. "
-                        f"Try manually or install 'feh'."
-                    )
-
-            return f"Wallpaper set: {path.name}"
+        import ctypes
+        if path.suffix.lower() in {".webp", ".png"}:
+            try:
+                from PIL import Image
+                bmp_path = Path(tempfile.mktemp(suffix=".bmp"))
+                Image.open(path).convert("RGB").save(bmp_path, "BMP")
+                path = bmp_path
+            except ImportError:
+                pass
+        ctypes.windll.user32.SystemParametersInfoW(20, 0, str(path), 3)
+        return f"Wallpaper set: {path.name}"
 
     except Exception as e:
         return f"Could not set wallpaper: {e}"
@@ -249,34 +179,13 @@ def set_wallpaper_from_url(url: str) -> str:
 
 def get_current_wallpaper() -> str:
     try:
-        if _OS == "Windows":
-            import winreg
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop"
-            )
-            val, _ = winreg.QueryValueEx(key, "Wallpaper")
-            winreg.CloseKey(key)
-            return f"Current wallpaper: {val}"
-
-        elif _OS == "Darwin":
-            script = (
-                'tell application "System Events" to get picture of desktop 1'
-            )
-            result = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True
-            )
-            return f"Current wallpaper: {result.stdout.strip()}"
-
-        else:
-            desktop_env = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
-            if "gnome" in desktop_env or "unity" in desktop_env:
-                result = subprocess.run(
-                    ["gsettings", "get", "org.gnome.desktop.background", "picture-uri"],
-                    capture_output=True, text=True
-                )
-                return f"Current wallpaper: {result.stdout.strip()}"
-            return "Wallpaper path retrieval not supported for this desktop environment."
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop"
+        )
+        val, _ = winreg.QueryValueEx(key, "Wallpaper")
+        winreg.CloseKey(key)
+        return f"Current wallpaper: {val}"
 
     except Exception as e:
         return f"Could not get wallpaper: {e}"

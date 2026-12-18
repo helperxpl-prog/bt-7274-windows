@@ -22,11 +22,7 @@ except ImportError:
 from core.paths import get_api_keys_path
 
 def _get_os() -> str:
-    try:
-        cfg = json.loads(get_api_keys_path().read_text(encoding="utf-8"))
-        return cfg.get("os_system", platform.system()).lower()
-    except Exception:
-        return platform.system().lower() or "linux"
+    return "windows"
 
 
 def _require_pyautogui():
@@ -35,23 +31,17 @@ def _require_pyautogui():
 
 
 def _type_text(text: str) -> None:
-    """Fast direct typing using keystrokes with ZERO clipboard usage."""
+    """Direct Windows typing with ZERO clipboard usage."""
     if not text:
         return
+    try:
+        from core.platform import get_platform_adapter
+        res = get_platform_adapter().type_text(text)
+        if res.ok:
+            return
+    except Exception:
+        pass
 
-    # On Linux: use ydotool for direct kernel uinput typing (Wayland & X11)
-    if _get_os() == "linux" and shutil.which("ydotool"):
-        try:
-            res = subprocess.run(
-                ["ydotool", "type", "-d", "1", "-H", "1", "--", text],
-                capture_output=True, timeout=5
-            )
-            if res.returncode == 0:
-                return
-        except Exception:
-            pass
-
-    # Fast keystroke fallback on Windows/Mac
     _require_pyautogui()
     old_pause = pyautogui.PAUSE
     try:

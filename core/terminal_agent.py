@@ -95,8 +95,8 @@ _READONLY_SUBCOMMANDS: dict[str, set[str]] = {
     "winget": {"list", "show", "search", "--info", "--version"},
     "ydotool": {"--help"},
     "launchctl": {"list", "print"},
-    "python": {"--version", "-V"},
-    "python3": {"--version", "-V"},
+    "python": {"--version", "-v"},
+    "python3": {"--version", "-v"},
     "node": {"--version", "-v"},
     "cargo": {"--version"},
     "rustc": {"--version"},
@@ -186,17 +186,38 @@ def _split_pipeline_segments(command: str) -> Optional[list[str]]:
     return segments
 
 
+def _split_command_tokens(seg: str, posix: Optional[bool] = None) -> list[str]:
+    """Split a command segment into argv tokens without leaving literal outer quotes on Windows."""
+    is_posix = (os.name != "nt") if posix is None else bool(posix)
+    raw = shlex.split(seg, posix=is_posix)
+    if is_posix:
+        return raw
+    cleaned: list[str] = []
+    for tok in raw:
+        if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+            tok = tok[1:-1]
+        cleaned.append(tok)
+    return cleaned
+
+
+def _norm_prog_name(raw_tok: str) -> str:
+    """Normalize an executable path or command token to lowercase base name (stripping .exe/.cmd/.bat)."""
+    name = os.path.basename((raw_tok or "").replace("\\", "/")).lower()
+    if name not in _READONLY_CMDS and name.endswith((".exe", ".cmd", ".bat")):
+        return name[:-4]
+    return name
+
+
 def _is_segment_readonly(seg: str) -> bool:
     """Strictly verify a single non-piped command segment is read-only safe."""
     try:
-        tokens = shlex.split(seg, posix=(os.name != "nt"))
+        tokens = _split_command_tokens(seg)
     except ValueError:
         return False
     if not tokens:
         return False
 
-    # Strip leading `--user` etc. stays in args
-    prog = Path(tokens[0]).name.lower()
+    prog = _norm_prog_name(tokens[0])
     args = [a.lower() for a in tokens[1:]]
 
     # Reject write/delete flags in tools like find / sed / awk / powershell / git config
@@ -370,15 +391,21 @@ def run_readonly_diagnostic(
         kw["creationflags"] = _CREATE_NO_WINDOW
 
     try:
-        # Execute PowerShell read-only cmdlets cleanly on Windows
-        first_prog = Path(shlex.split(segs[0], posix=(os.name != "nt"))[0]).name.lower()
+        # Execute PowerShell / cmd builtins cleanly on Windows
+        first_tokens = _split_command_tokens(segs[0])
+        first_prog = _norm_prog_name(first_tokens[0]) if first_tokens else ""
         if sys.platform == "win32" and (first_prog.startswith("get-") or first_prog in ("test-path", "select-string") or len(segs) > 1):
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
                 **kw,
             )
+        elif sys.platform == "win32" and first_prog in ("dir", "ver", "type"):
+            proc = subprocess.run(
+                ["cmd", "/d", "/c", command],
+                **kw,
+            )
         elif len(segs) == 1:
-            argv = shlex.split(segs[0], posix=(os.name != "nt"))
+            argv = first_tokens
             proc = subprocess.run(argv, **kw)
         else:
             # Safe POSIX read-only pipeline (each segment already validated Tier 1)
@@ -619,21 +646,10 @@ class TerminalAgent:
         """Deterministic safe fallback diagnostics if AI planning fails/offline."""
         low = (goal or "").lower()
         cmds: list[str] = []
-        if fp.os_name == "windows":
-            if any(k in low for k in ("service", "daemon")):
-                cmds.append("Get-Service | Select-Object -First 15")
-            cmds.append("Get-Location")
-            cmds.append("python --version")
-        elif fp.os_name == "darwin":
-            cmds.append("sw_vers")
-            cmds.append("pwd")
-            if "brew" in low:
-                cmds.append("brew --version")
-        else:
-            if any(k in low for k in ("service", "systemd", "ydotool", "audio", "pipewire")):
-                cmds.append("systemctl --user status")
-            cmds.append("uname -a")
-            cmds.append("pwd")
+        if any(k in low for k in ("service", "daemon")):
+            cmds.append("Get-Service | Select-Object -First 15")
+        cmds.append("Get-Location")
+        cmds.append("python --version")
         return cmds[:3]
 
     def _plan_diagnostics(
@@ -643,12 +659,12 @@ class TerminalAgent:
         error_ctx: dict[str, str],
     ) -> list[str]:
         prompt = (
-            "You are BT-7274's Terminal Diagnostic Planner.\n"
+            "You are BT-7274's Windows Terminal Diagnostic Planner.\n"
             f"{format_env_prompt(fp, error_ctx)}\n\n"
             f"TASK / ERROR TO INVESTIGATE:\n{goal}\n\n"
-            "Return STRICT JSON with key `diagnostics`: a list of 1 to 3 SAFE READ-ONLY shell inspection commands "
-            "tailored to THIS EXACT OS/shell/package-manager to verify root cause (NO writes, NO sudo, NO restarts).\n"
-            'Example: {"diagnostics": ["systemctl --user status foo", "which python"]}'
+            "Return STRICT JSON with key `diagnostics`: a list of 1 to 3 SAFE READ-ONLY Windows/PowerShell inspection commands "
+            "tailored to THIS EXACT environment to verify root cause (NO writes, NO elevation, NO restarts).\n"
+            'Example: {"diagnostics": ["Get-Service", "where.exe python"]}'
         )
         raw = self._ai_generate(prompt)
         parsed = _parse_json_obj(raw)

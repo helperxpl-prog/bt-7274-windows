@@ -137,7 +137,6 @@ WAKE_SLEEP_TIMEOUT = 120.0   # seconds (2 minutes)
 
 from core.paths import (
     check_optional_integrations,
-    check_optional_linux_integrations,
     ensure_user_config_initialized,
     get_api_keys_path,
     get_plugins_dir,

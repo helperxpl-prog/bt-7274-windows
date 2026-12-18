@@ -171,36 +171,18 @@ class KillSwitch:
     # ── Independent Listener Thread ───────────────────────────────────────────
 
     def start_listener(self) -> str:
-        """Start daemon thread listening for double-Esc and global kill chord."""
+        """Start daemon thread listening for double-Esc and global kill chord on Windows."""
         self.stop_listener()
         self._listener_stop.clear()
-        sys_name = std_platform.system().lower()
+        try:
+            import ctypes
+            windll = getattr(ctypes, "windll", None)
+        except Exception:
+            windll = None
 
-        if sys_name == "windows":
+        if windll is not None and (std_platform.system().lower() == "windows" or windll is not None):
             self._scope = "global_win32"
             t = threading.Thread(target=self._win32_loop, name="bt-killswitch-win", daemon=True)
-            self._listener_thread = t
-            t.start()
-            return self._scope
-
-        if sys_name == "linux" and os.environ.get("DISPLAY"):
-            try:
-                import Xlib  # noqa: F401
-                is_wl = (
-                    os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
-                    or bool(os.environ.get("WAYLAND_DISPLAY"))
-                )
-                self._scope = "xwayland_plus_hud" if is_wl else "global_x11"
-                t = threading.Thread(target=self._x11_loop, name="bt-killswitch-x11", daemon=True)
-                self._listener_thread = t
-                t.start()
-                return self._scope
-            except Exception:
-                pass
-
-        if sys_name == "darwin":
-            self._scope = "hud_plus_quartz"
-            t = threading.Thread(target=self._darwin_loop, name="bt-killswitch-mac", daemon=True)
             self._listener_thread = t
             t.start()
             return self._scope
@@ -252,83 +234,6 @@ class KillSwitch:
             except Exception:
                 pass
             self._listener_stop.wait(0.025)
-
-    def _x11_loop(self) -> None:
-        try:
-            from Xlib import XK, display as xdisplay  # type: ignore
-            from core.hotkey import parse_hotkey_chord
-        except Exception:
-            return
-
-        dpy = None
-        try:
-            dpy = xdisplay.Display()
-            esc_kc = dpy.keysym_to_keycode(XK.string_to_keysym("Escape"))
-
-            mods, key = parse_hotkey_chord(self._kill_hotkey)
-            mod_kc_pairs: list[tuple[int, int]] = []
-            for m in mods:
-                if m == "ctrl":
-                    mod_kc_pairs.append((dpy.keysym_to_keycode(XK.string_to_keysym("Control_L")), dpy.keysym_to_keycode(XK.string_to_keysym("Control_R"))))
-                elif m == "shift":
-                    mod_kc_pairs.append((dpy.keysym_to_keycode(XK.string_to_keysym("Shift_L")), dpy.keysym_to_keycode(XK.string_to_keysym("Shift_R"))))
-                elif m == "alt":
-                    mod_kc_pairs.append((dpy.keysym_to_keycode(XK.string_to_keysym("Alt_L")), dpy.keysym_to_keycode(XK.string_to_keysym("Alt_R"))))
-                elif m == "meta":
-                    mod_kc_pairs.append((dpy.keysym_to_keycode(XK.string_to_keysym("Super_L")), dpy.keysym_to_keycode(XK.string_to_keysym("Super_R"))))
-            ks_name = key.upper() if key.startswith("f") else key
-            main_kc = dpy.keysym_to_keycode(XK.string_to_keysym(ks_name)) if ks_name else 0
-
-            def _pressed(km, kc: int) -> bool:
-                if not kc or kc // 8 >= len(km):
-                    return False
-                return bool(km[kc // 8] & (1 << (kc % 8)))
-
-            prev_esc = False
-            prev_chord = False
-            while not self._listener_stop.is_set():
-                km = dpy.query_keymap()
-                esc_down = _pressed(km, esc_kc)
-                if esc_down and not prev_esc:
-                    self.notify_escape_press()
-                prev_esc = esc_down
-
-                if main_kc and mod_kc_pairs:
-                    chord_down = _pressed(km, main_kc) and all(_pressed(km, a) or _pressed(km, b) for a, b in mod_kc_pairs)
-                    if chord_down and not prev_chord:
-                        self.trigger(f"Kill hotkey {self._kill_hotkey}")
-                    prev_chord = chord_down
-
-                self._listener_stop.wait(0.03)
-        except Exception as exc:
-            log.debug("X11 kill-switch listener exited: %s", exc)
-        finally:
-            if dpy is not None:
-                try:
-                    dpy.close()
-                except Exception:
-                    pass
-
-    def _darwin_loop(self) -> None:
-        try:
-            import ctypes
-            cg = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-            cg.CGEventSourceKeyState.restype = ctypes.c_bool
-            cg.CGEventSourceKeyState.argtypes = [ctypes.c_int32, ctypes.c_uint16]
-        except Exception:
-            return
-
-        # kCGEventSourceStateCombinedSessionState = 0, Escape = 53
-        prev_esc = False
-        while not self._listener_stop.is_set():
-            try:
-                esc_down = bool(cg.CGEventSourceKeyState(0, 53))
-                if esc_down and not prev_esc:
-                    self.notify_escape_press()
-                prev_esc = esc_down
-            except Exception:
-                pass
-            self._listener_stop.wait(0.03)
 
 
 _KILL_SWITCH_SINGLETON: Optional[KillSwitch] = None

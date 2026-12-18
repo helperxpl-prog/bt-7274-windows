@@ -1,5 +1,5 @@
 """
-plugins/vesktop_messenger.py — Cross-platform Discord/Vesktop messenger plugin.
+plugins/vesktop_messenger.py — Windows Discord messenger plugin.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from core.platform import get_platform_adapter
 PLUGIN = {
     "name": "vesktop_messenger",
     "description": (
-        "Focuses or launches Discord/Vesktop across Linux and Windows, navigates to a friend's "
+        "Focuses or launches Discord on Windows, navigates to a friend's "
         "DM or channel via Quick Switcher (or types into the active chat), and sends or drafts a message."
     ),
     "parameters": {

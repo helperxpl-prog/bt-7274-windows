@@ -114,12 +114,12 @@ def terminal_agent(
 TOOL = {
     "name": "terminal_agent",
     "description": (
-        "Cross-platform Smart Terminal, Environment Diagnostic & Live-Typing Agent. "
-        "Collects real OS/distro/display/shell/package-manager context, runs SAFE Tier-1 "
+        "Windows Smart Terminal, Environment Diagnostic & Live-Typing Agent. "
+        "Collects real Windows OS/shell/package-manager context, runs SAFE Tier-1 "
         "read-only diagnostic commands in background to capture stdout/stderr/exit_code, "
-        "and types fixes character-by-character into the native OS terminal (konsole/Linux, "
-        "wt.exe/PowerShell/Windows, Terminal.app/iTerm2/macOS) with ZERO clipboard pollution "
-        "and instant double-Esc/HUD abort support. Tier 3 privileged commands never auto-press Enter."
+        "and types fixes character-by-character into Windows Terminal / PowerShell / CMD "
+        "with ZERO clipboard pollution and instant double-Esc/HUD abort support. "
+        "Tier 3 privileged commands never auto-press Enter."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -171,7 +171,7 @@ TOOL = {
             },
             "preferred_terminal": {
                 "type": "STRING",
-                "description": "Optional terminal binary override (konsole, kitty, wt, powershell, Terminal, etc.).",
+                "description": "Optional terminal binary override (wt, powershell, pwsh, cmd, etc.).",
             },
         },
         "required": [],

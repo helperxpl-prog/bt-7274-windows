@@ -416,30 +416,12 @@ class FishAudioTTSEngine:
         _play_audio_bytes(resp.content)
 
 
-class MacSayTTSEngine:
-    """macOS native say command – zero latency, completely offline, built into macOS."""
-
-    def __init__(self, voice: str = "Daniel"):
-        self.voice = voice
-
-    def speak(self, text: str) -> None:
-        try:
-            cmd = ["say"]
-            if self.voice:
-                cmd.extend(["-v", self.voice])
-            cmd.append(text)
-            subprocess.run(cmd, check=True)
-        except Exception as e:
-            print(f"[MacSayTTS] Error running say: {e}")
-
-
 def _find_piper_binary() -> Optional[str]:
-    found = shutil.which("piper") or shutil.which("piper.exe")
+    found = shutil.which("piper.exe") or shutil.which("piper")
     if found:
         return found
-    exe_name = "piper.exe" if sys.platform == "win32" else "piper"
     for base in (get_user_data_dir() / "piper", get_user_config_dir() / "piper", resource_path("config/piper")):
-        cand = base / exe_name
+        cand = base / "piper.exe"
         if cand.is_file():
             return str(cand)
     return None
@@ -524,11 +506,6 @@ class PiperTTSEngine:
             if sys.platform == "win32":
                 import winsound
                 winsound.PlaySound(tmp, winsound.SND_FILENAME)  # type: ignore[attr-defined]
-            else:
-                for player in ("pw-play", "paplay", "aplay"):
-                    if shutil.which(player):
-                        subprocess.run([player, tmp], capture_output=True, check=False)
-                        break
         finally:
             if tmp and os.path.exists(tmp):
                 try:
@@ -546,73 +523,46 @@ class PiperTTSEngine:
 
 
 class NativeOSTTSEngine:
-    """Zero-dependency offline OS speech synthesis fallback (Windows SAPI5, Linux espeak-ng/spd-say, macOS say)."""
+    """Zero-dependency offline Windows SAPI5 / System.Speech synthesis fallback."""
 
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
-        self._linux_bin = (
-            shutil.which("spd-say")
-            or shutil.which("espeak-ng")
-            or shutil.which("espeak")
-        )
 
     @property
     def available(self) -> bool:
-        if sys.platform == "win32":
-            return True
-        if sys.platform == "darwin":
-            return bool(shutil.which("say"))
-        return bool(self._linux_bin)
+        return sys.platform == "win32"
 
     def speak(self, text: str) -> None:
         clean = (text or "").strip()
-        if not clean:
+        if not clean or sys.platform != "win32":
             return
-        if sys.platform == "win32":
-            try:
-                import win32com.client  # type: ignore
-                sp = win32com.client.Dispatch("SAPI.SpVoice")
-                sp.Speak(clean)
-                return
-            except Exception:
-                pass
-            try:
-                import comtypes.client  # type: ignore
-                sp = comtypes.client.CreateObject("SAPI.SpVoice")
-                sp.Speak(clean)
-                return
-            except Exception:
-                pass
-            safe = clean.replace("'", "''")
-            ps = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                f"$s.Speak('{safe}')"
-            )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=30,
-                check=False,
-            )
+        try:
+            import win32com.client  # type: ignore
+            sp = win32com.client.Dispatch("SAPI.SpVoice")
+            sp.Speak(clean)
             return
-
-        if sys.platform == "darwin":
-            self._proc = subprocess.Popen(["say", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self._proc.wait(timeout=30)
-            self._proc = None
+        except Exception:
+            pass
+        try:
+            import comtypes.client  # type: ignore
+            sp = comtypes.client.CreateObject("SAPI.SpVoice")
+            sp.Speak(clean)
             return
-
-        if self._linux_bin:
-            cmd = [self._linux_bin]
-            if os.path.basename(self._linux_bin) == "spd-say":
-                cmd += ["-w", clean]
-            else:
-                cmd += ["-s", "165", clean]
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self._proc.wait(timeout=30)
-            self._proc = None
+        except Exception:
+            pass
+        safe = clean.replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.Speak('{safe}')"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=30,
+            check=False,
+        )
 
     def stop(self) -> None:
         if self._proc is not None:
@@ -735,11 +685,6 @@ class TTSPlayer:
                 self._engine.stop()
             except Exception:
                 pass
-        if sys.platform == "darwin":
-            try:
-                subprocess.run(["killall", "say"], capture_output=True)
-            except Exception:
-                pass
         with self._lock:
             self._playing = False
 
@@ -758,9 +703,6 @@ def create_tts_player(config: dict) -> TTSPlayer:
     elif engine_name == "os_tts":
         o = NativeOSTTSEngine()
         engine = o if o.available else SilentTextOnlyTTSEngine()
-    elif engine_name in ("mac_say", "say"):
-        voice = config.get("tts_voice", "Daniel")
-        engine = MacSayTTSEngine(voice=voice)
     elif engine_name == "kokoro":
         voice = config.get("tts_voice", "af_heart")
         speed = float(config.get("tts_speed", 1.0))

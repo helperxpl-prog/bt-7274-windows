@@ -151,16 +151,13 @@ def _user_profile() -> dict:
 def _fast_type_direct(text: str) -> None:
     if not text:
         return
-    if platform.system() == "Linux" and shutil.which("ydotool"):
-        try:
-            res = subprocess.run(
-                ["ydotool", "type", "-d", "1", "-H", "1", "--", text],
-                capture_output=True, timeout=5
-            )
-            if res.returncode == 0:
-                return
-        except Exception:
-            pass
+    try:
+        from core.platform import get_platform_adapter
+        res = get_platform_adapter().type_text(text)
+        if res.ok:
+            return
+    except Exception:
+        pass
 
     _require_pyautogui()
     old_pause = pyautogui.PAUSE

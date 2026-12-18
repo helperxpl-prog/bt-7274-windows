@@ -198,7 +198,6 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.platform",
         "--hidden-import=core.platform.base",
         "--hidden-import=core.platform.windows",
-        "--hidden-import=core.platform.darwin",
         "--hidden-import=core.ai_router",
         "--hidden-import=core.secrets_store",
         "--hidden-import=core.protocols",

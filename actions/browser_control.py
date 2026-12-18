@@ -420,17 +420,9 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
     if not url:
         return "Could not find a browser to open."
 
-    # Default browser via the OS — exactly like the user clicking a link.
+    # Default browser via Windows ShellExecute.
     try:
-        if _OS == "Windows":
-            os.startfile(url)                       # ShellExecute → default browser
-        elif _OS == "Darwin":
-            subprocess.run(["open", url], check=True, timeout=10)
-        else:
-            subprocess.Popen(
-                ["xdg-open", url],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+        os.startfile(url)
         return f"Opened in your default browser: {url}"
     except Exception:
         try:

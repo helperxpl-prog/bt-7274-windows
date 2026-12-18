@@ -107,70 +107,11 @@ class WhatsAppWindowController:
     # ── Tier 1: Check Active Windows & Processes ────────────────────────────
 
     def find_active_whatsapp_window(self) -> Tuple[bool, str, str]:
-        """Find an already-open window displaying WhatsApp via kdotool, wmctrl, xdotool, or Win32.
+        """Find an already-open Windows window displaying WhatsApp via Win32 ctypes.
         Returns:
             (found, window_id, window_title)
         """
-        # 1. KDE Plasma 6 Wayland (kdotool)
-        if shutil.which("kdotool"):
-            try:
-                # Query all active windows directly
-                res_all = subprocess.run(
-                    ["kdotool", "search", ".*"],
-                    capture_output=True, text=True, timeout=0.30
-                )
-                for line in res_all.stdout.strip().splitlines():
-                    wid = line.strip()
-                    if not wid:
-                        continue
-                    name_res = subprocess.run(["kdotool", "getwindowname", wid], capture_output=True, text=True, timeout=0.15)
-                    cls_res = subprocess.run(["kdotool", "getwindowclassname", wid], capture_output=True, text=True, timeout=0.15)
-                    name = name_res.stdout.strip()
-                    cls = cls_res.stdout.strip().lower()
-
-                    # Match dedicated native wrapper class OR verified genuine title
-                    if any(c in cls for c in ("whatsapp", "zapzap", "whatsie", "chrome-web.whatsapp.com__-default")):
-                        if not any(bad in name.lower() for bad in ("search", "wa web plus")):
-                            return True, wid, name
-                    elif self._is_valid_whatsapp_title(name):
-                        return True, wid, name
-            except Exception as e:
-                log.debug("kdotool find_active_whatsapp_window error: %s", e)
-
-        # 2. X11 / Wayland xdotool
-        if shutil.which("xdotool"):
-            try:
-                res = subprocess.run(
-                    ["xdotool", "search", "--name", "(?i)whatsapp"],
-                    capture_output=True, text=True, timeout=0.25
-                )
-                for line in res.stdout.strip().splitlines():
-                    wid = line.strip()
-                    if wid:
-                        name_res = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True, timeout=0.2)
-                        name = name_res.stdout.strip()
-                        if self._is_valid_whatsapp_title(name):
-                            return True, wid, name
-            except Exception:
-                pass
-
-        # 3. X11 wmctrl
-        if shutil.which("wmctrl"):
-            try:
-                res = subprocess.run(
-                    ["wmctrl", "-l", "-x"],
-                    capture_output=True, text=True, timeout=0.25
-                )
-                for line in res.stdout.splitlines():
-                    parts = line.split(None, 4)
-                    if parts and len(parts) > 4:
-                        title = parts[4]
-                        if self._is_valid_whatsapp_title(title):
-                            return True, parts[0], title
-            except Exception:
-                pass
-
-        # 4. Windows (ctypes Win32)
+        # Windows (ctypes Win32)
         if sys.platform == "win32":
             try:
                 import ctypes
@@ -292,33 +233,6 @@ class WhatsAppWindowController:
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
                 time.sleep(settle)
                 return True
-            except Exception:
-                pass
-
-        if shutil.which("kdotool"):
-            try:
-                res = subprocess.run(["kdotool", "windowactivate", wid], capture_output=True, timeout=0.35)
-                if res.returncode == 0:
-                    time.sleep(settle)
-                    return True
-            except Exception:
-                pass
-
-        if shutil.which("wmctrl"):
-            try:
-                res = subprocess.run(["wmctrl", "-i", "-a", wid], capture_output=True, timeout=0.35)
-                if res.returncode == 0:
-                    time.sleep(settle)
-                    return True
-            except Exception:
-                pass
-
-        if shutil.which("xdotool"):
-            try:
-                res = subprocess.run(["xdotool", "windowactivate", wid], capture_output=True, timeout=0.35)
-                if res.returncode == 0:
-                    time.sleep(settle)
-                    return True
             except Exception:
                 pass
 

@@ -67,14 +67,12 @@ def _open_url(url: str) -> None:
     except Exception:
         pass
     try:
-        if is_mac():
-            subprocess.Popen(["open", url])
-        elif is_linux():
-            subprocess.Popen(["xdg-open", url])
-        else:
+        os.startfile(url)
+    except Exception:
+        try:
             subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
-    except Exception as e:
-        print(f"[YouTube] ⚠️ open_url failed: {e}")
+        except Exception as e:
+            print(f"[YouTube] ⚠️ open_url failed: {e}")
 
 def _scrape_first_playlist_url(query: str) -> tuple[str | None, str | None]:
     if not _REQUESTS_OK:
@@ -247,12 +245,7 @@ def _save_summary(content: str, video_url: str) -> str:
     filepath.write_text(header + content, encoding="utf-8")
 
     try:
-        if is_windows():
-            subprocess.Popen(["notepad.exe", str(filepath)])
-        elif is_mac():
-            subprocess.Popen(["open", "-t", str(filepath)])
-        else:
-            subprocess.Popen(["xdg-open", str(filepath)])
+        subprocess.Popen(["notepad.exe", str(filepath)])
     except Exception as e:
         print(f"[YouTube] ⚠️ Could not open text editor: {e}")
 

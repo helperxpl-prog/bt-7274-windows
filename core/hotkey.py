@@ -34,7 +34,7 @@ import threading
 import time
 from typing import Callable
 
-_OS = platform.system()
+# Windows host runtime check via platform.system() when needed.
 
 # The default chord. Ctrl+Space is free in most desktop environments and is the
 # same finger shape on every keyboard layout, which matters for a worldwide app.
@@ -114,12 +114,7 @@ def normalize_qt_hotkey(chord_str: str = DEFAULT_GLOBAL_HOTKEY) -> str:
 
 class GlobalHotkeyManager:
     """
-    Cross-platform global hotkey manager to summon/toggle the BT-7274 HUD.
-
-    - Windows: native Win32 `RegisterHotKey` message loop on a daemon thread.
-    - Linux X11: native `python3-xlib` `XGrabKey` on the root window.
-    - Linux Wayland: best-effort XWayland grab + honest `'wayland_fallback'` scope
-      so the Qt window shortcut & system tray carry invocation cleanly.
+    Windows global hotkey manager to summon/toggle the BT-7274 HUD via Win32 `RegisterHotKey`.
     """
 
     def __init__(self, on_trigger: Callable[[], None], chord: str = DEFAULT_GLOBAL_HOTKEY):
@@ -157,58 +152,19 @@ class GlobalHotkeyManager:
     def start(self) -> tuple[str, str]:
         self.stop()
         self._stop.clear()
-
-        if _OS == "Windows":
-            ok, msg = self._start_windows()
-            self._scope = "global" if ok else "window"
-            self._status_msg = msg
-            return self._scope, msg
-
-        if _OS == "Linux":
-            import os
-            is_wayland = (
-                os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
-                or bool(os.environ.get("WAYLAND_DISPLAY"))
-            )
-            has_display = bool(os.environ.get("DISPLAY"))
-            if has_display:
-                ok, msg = self._start_x11()
-                if ok:
-                    if is_wayland:
-                        self._scope = "wayland_fallback"
-                        self._status_msg = (
-                            f"{self._chord}: Wayland restricts global grabs "
-                            "(in-app + tray active; XWayland grab best-effort)"
-                        )
-                    else:
-                        self._scope = "global"
-                        self._status_msg = f"{self._chord}: Global X11 hotkey active"
-                    return self._scope, self._status_msg
-                self._scope = "wayland_fallback" if is_wayland else "window"
-                self._status_msg = msg
-                return self._scope, msg
-
-            self._scope = "wayland_fallback" if is_wayland else "window"
-            self._status_msg = (
-                f"{self._chord}: Wayland safe fallback (in-app shortcut + system tray active)"
-            )
-            return self._scope, self._status_msg
-
-        if _OS == "Darwin":
-            self._scope = "window"
-            self._status_msg = f"{self._chord}: macOS in-app + menu bar shortcut active"
-            return self._scope, self._status_msg
-
-        self._scope = "window"
-        self._status_msg = f"{self._chord}: In-app shortcut active"
-        return self._scope, self._status_msg
+        ok, msg = self._start_windows()
+        self._scope = "global" if ok else "window"
+        self._status_msg = msg
+        return self._scope, msg
 
     def stop(self) -> None:
         self._stop.set()
-        if _OS == "Windows" and self._win_tid:
+        if self._win_tid:
             try:
                 import ctypes
-                ctypes.windll.user32.PostThreadMessageW(self._win_tid, 0x0012, 0, 0)  # WM_QUIT
+                windll = getattr(ctypes, "windll", None)
+                if windll is not None:
+                    windll.user32.PostThreadMessageW(self._win_tid, 0x0012, 0, 0)  # WM_QUIT
             except Exception:
                 pass
         t, self._thread = self._thread, None
@@ -233,126 +189,54 @@ class GlobalHotkeyManager:
         status_box: dict = {"ok": False, "msg": ""}
 
         def _win_loop():
-            import ctypes
-            from ctypes import wintypes
-
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            self._win_tid = int(kernel32.GetCurrentThreadId())
-            hotkey_id = 0xB774
-            if not user32.RegisterHotKey(None, hotkey_id, mod_mask, vk):
-                err = kernel32.GetLastError()
-                status_box["ok"] = False
-                status_box["msg"] = f"{self._chord} already claimed by another app (err={err}); in-app shortcut active"
-                ready_ev.set()
-                return
-
-            status_box["ok"] = True
-            status_box["msg"] = f"{self._chord}: Global Windows hotkey active"
-            ready_ev.set()
-
-            msg = wintypes.MSG()
             try:
-                while not self._stop.is_set():
-                    ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                    if ret <= 0:
-                        break
-                    if msg.message == 0x0312 and msg.wParam == hotkey_id:  # WM_HOTKEY
-                        self._fire()
-            finally:
+                import ctypes
+                from ctypes import wintypes
+
+                windll = getattr(ctypes, "windll", None)
+                if windll is None:
+                    status_box["ok"] = False
+                    status_box["msg"] = f"{self._chord}: Win32 RegisterHotKey unavailable; using in-app shortcut"
+                    ready_ev.set()
+                    return
+
+                user32 = windll.user32
+                kernel32 = windll.kernel32
+                self._win_tid = int(kernel32.GetCurrentThreadId())
+                hotkey_id = 0xB774
+                if not user32.RegisterHotKey(None, hotkey_id, mod_mask, vk):
+                    err = kernel32.GetLastError()
+                    status_box["ok"] = False
+                    status_box["msg"] = f"{self._chord} already claimed by another app (err={err}); in-app shortcut active"
+                    ready_ev.set()
+                    return
+
+                status_box["ok"] = True
+                status_box["msg"] = f"{self._chord}: Global Windows hotkey active"
+                ready_ev.set()
+
+                msg = wintypes.MSG()
                 try:
-                    user32.UnregisterHotKey(None, hotkey_id)
-                except Exception:
-                    pass
+                    while not self._stop.is_set():
+                        ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                        if ret <= 0:
+                            break
+                        if msg.message == 0x0312 and msg.wParam == hotkey_id:  # WM_HOTKEY
+                            self._fire()
+                finally:
+                    try:
+                        user32.UnregisterHotKey(None, hotkey_id)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                status_box["ok"] = False
+                status_box["msg"] = f"{self._chord}: Windows hotkey fallback ({exc}); in-app shortcut active"
+                ready_ev.set()
 
         self._thread = threading.Thread(target=_win_loop, name="bt-global-hotkey-win", daemon=True)
         self._thread.start()
         ready_ev.wait(timeout=1.5)
         return bool(status_box["ok"]), str(status_box["msg"] or "Windows hotkey init timeout")
-
-    def _start_x11(self) -> tuple[bool, str]:
-        try:
-            from Xlib import X, XK, display as xdisplay, error as xerror  # type: ignore
-        except Exception as exc:
-            return False, f"python3-xlib unavailable ({exc}); using in-app shortcut"
-
-        mods, key = parse_hotkey_chord(self._chord)
-        mod_map = {"shift": X.ShiftMask, "ctrl": X.ControlMask, "alt": X.Mod1Mask, "meta": X.Mod4Mask}
-        base_mask = 0
-        for m in mods:
-            base_mask |= mod_map.get(m, 0)
-
-        keysym_name = {
-            "space": "space", "enter": "Return", "return": "Return", "tab": "Tab",
-            "esc": "Escape", "escape": "Escape",
-        }.get(key, key.upper() if key.startswith("f") else key)
-
-        ready_ev = threading.Event()
-        status_box: dict = {"ok": False, "msg": ""}
-
-        def _x11_loop():
-            dpy = None
-            root = None
-            keycode = 0
-            masks = [base_mask, base_mask | X.LockMask, base_mask | X.Mod2Mask, base_mask | X.LockMask | X.Mod2Mask]
-            try:
-                dpy = xdisplay.Display()
-                root = dpy.screen().root
-                keysym = XK.string_to_keysym(keysym_name)
-                if not keysym:
-                    status_box["ok"] = False
-                    status_box["msg"] = f"Unknown X11 keysym '{keysym_name}'"
-                    ready_ev.set()
-                    return
-                keycode = dpy.keysym_to_keycode(keysym)
-                if not keycode:
-                    status_box["ok"] = False
-                    status_box["msg"] = f"No X11 keycode for '{keysym_name}'"
-                    ready_ev.set()
-                    return
-
-                root.change_attributes(event_mask=X.KeyPressMask)
-                grab_err = xerror.CatchError()
-                for m in masks:
-                    root.grab_key(keycode, m, True, X.GrabModeAsync, X.GrabModeAsync, onerror=grab_err)
-                dpy.sync()
-                if grab_err.get_error() is not None:
-                    status_box["ok"] = False
-                    status_box["msg"] = f"{self._chord}: X11 key grab blocked/claimed; using in-app shortcut"
-                    ready_ev.set()
-                    return
-                status_box["ok"] = True
-                status_box["msg"] = f"{self._chord}: X11 hotkey registered"
-                ready_ev.set()
-
-                import select
-                fd = dpy.fileno()
-                while not self._stop.is_set():
-                    r, _, _ = select.select([fd], [], [], 0.25)
-                    if not r:
-                        continue
-                    while dpy.pending_events():
-                        ev = dpy.next_event()
-                        if ev.type == X.KeyPress and ev.detail == keycode:
-                            self._fire()
-            except Exception as exc:
-                status_box["ok"] = False
-                status_box["msg"] = f"X11 hotkey unavailable ({exc}); using in-app shortcut"
-                ready_ev.set()
-            finally:
-                if dpy is not None and root is not None and keycode:
-                    try:
-                        for m in masks:
-                            root.ungrab_key(keycode, m)
-                        dpy.flush()
-                        dpy.close()
-                    except Exception:
-                        pass
-
-        self._thread = threading.Thread(target=_x11_loop, name="bt-global-hotkey-x11", daemon=True)
-        self._thread.start()
-        ready_ev.wait(timeout=1.5)
-        return bool(status_box["ok"]), str(status_box["msg"] or "X11 hotkey init timeout")
 
 
 def chord_label(chord=DEFAULT_CHORD) -> str:
@@ -401,7 +285,7 @@ class PushToTalk:
         """Begin watching. Returns the scope actually achieved."""
         self.stop()
         self._stop.clear()
-        if _OS == "Windows" and self._can_poll():
+        if platform.system() == "Windows" and self._can_poll():
             self._scope = "global"
             self._thread = threading.Thread(
                 target=self._poll_loop, name="push-to-talk", daemon=True)

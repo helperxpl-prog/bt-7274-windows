@@ -1,10 +1,8 @@
 """
-core/terminal_controller.py — Cross-platform native terminal detection, launch, and focus controller.
+core/terminal_controller.py — Windows native terminal detection, launch, and focus controller.
 
-Prioritizes:
-- Linux: Konsole on KDE Plasma, with fallbacks (kitty, alacritty, wezterm, gnome-terminal, xfce4-terminal, xterm).
-- Windows: Windows Terminal (`wt.exe`) + PowerShell (`pwsh` / `powershell.exe`), fallback `cmd.exe`.
-- macOS: `Terminal.app` / `iTerm2` cleanly via native OS bridge.
+Prioritizes Windows Terminal (`wt.exe`) + PowerShell (`pwsh` / `powershell.exe`),
+with fallback to `cmd.exe`.
 """
 from __future__ import annotations
 
@@ -21,22 +19,16 @@ log = logging.getLogger("bt7274.terminal_controller")
 DEDICATED_TERMINAL_TITLE = "BT-7274 // Ops Terminal"
 
 TERMINAL_HINTS = (
-    "konsole",
-    "kitty",
-    "alacritty",
-    "wezterm",
-    "gnome-terminal",
-    "xfce4-terminal",
-    "tilix",
-    "xterm",
     "windowsterminal",
     "windows terminal",
     "cascadia",
     "consolewindowclass",
+    "wt.exe",
     "powershell",
     "pwsh",
     "cmd.exe",
-    "iterm",
+    "wezterm",
+    "alacritty",
     "terminal",
 )
 

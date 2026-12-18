@@ -1,6 +1,5 @@
-# ── MARK LV — BT-7274 Python dependencies ────────────────────────────────────────────
-# pip skips any line whose sys_platform marker does not match your OS, so this
-# one file serves Windows, macOS and Linux. `python setup.py` runs it for you.
+# ── MARK LV — BT-7274 Windows Python dependencies ────────────────────────────────────
+# `python setup.py` installs these Windows dependencies automatically.
 
 # Version bounds: the lower bound is what the app is developed against, the
 # upper bound stops the next MAJOR release of a dependency from breaking every
@@ -53,16 +52,13 @@ google-auth-oauthlib
 # ── Plugin extras: Tuya / Smart Life smart light (home_assistant) ─────────────
 tinytuya
 
-# ── Windows-only (pip skips these automatically on macOS / Linux) ─────────────
+# ── Windows native COM / Audio / Notifications ───────────────────────────────
 comtypes;   sys_platform == "win32"
 pycaw;      sys_platform == "win32"
 win10toast; sys_platform == "win32"
 pywinauto;  sys_platform == "win32"
 pywin32;    sys_platform == "win32"
 wmi;        sys_platform == "win32"
-
-# ── Linux optional X11 hotkey grab (pip skips on Windows / macOS) ─────────────
-python-xlib; sys_platform == "linux"
 
 # ── Documents, media & hardware readouts ──────────────────────────────────────
 # Every one of these is imported inside a try/except at the point of use, so a
@@ -95,6 +91,4 @@ pynvml                       # system_monitor + the HUD's GPU meter (NVIDIA)
 # the tiny model) with one click from ⚙ → WAKE WORD in the app, or install it
 # yourself with:  pip install openwakeword
 #
-# macOS / Linux OS actions (volume, brightness, reminders) shell out to native
-# tools (pactl / brightnessctl / osascript / systemd), so no extra Python
-# packages are needed there — nothing Windows-specific is ever pulled in.
+# Wait-free native Win32/WMI/COM integrations are included above.

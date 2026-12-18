@@ -19,62 +19,26 @@ if str(ROOT) not in sys.path:
 
 
 class TestEnvironmentFingerprinting(unittest.TestCase):
-    def test_collect_and_format_linux_kde_wayland(self):
+    def test_collect_and_format_windows_environment(self):
         from core.env_fingerprint import collect_env_fingerprint, format_env_prompt
 
-        with mock.patch("core.env_fingerprint.std_platform.system", return_value="Linux"), \
-             mock.patch("core.env_fingerprint.std_platform.release", return_value="6.12.0"), \
-             mock.patch("core.env_fingerprint._read_linux_os_release", return_value=("EndeavourOS Linux", "endeavouros")), \
-             mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-1", "XDG_CURRENT_DESKTOP": "KDE", "SHELL": "/bin/bash"}, clear=False), \
-             mock.patch("core.env_fingerprint.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("bash", "pacman", "yay") else None), \
-             mock.patch("core.env_fingerprint._probe_platform_terminals_and_typing", return_value=(["konsole", "kitty"], "ydotool", True, "ydotoold ready")):
-            fp = collect_env_fingerprint(refresh=True, cwd="/tmp")
-            self.assertEqual(fp.os_name, "linux")
-            self.assertEqual(fp.distro_id, "endeavouros")
-            self.assertEqual(fp.display_server, "Wayland")
-            self.assertEqual(fp.desktop_env, "KDE")
-            self.assertIn("pacman", fp.package_managers)
-            self.assertIn("konsole", fp.installed_terminals)
+        with mock.patch("core.env_fingerprint.std_platform.system", return_value="Windows"), \
+             mock.patch("core.env_fingerprint.std_platform.release", return_value="11"), \
+             mock.patch("core.env_fingerprint.shutil.which", side_effect=lambda c: f"C:\\bin\\{c}" if c in ("pwsh", "powershell", "cmd", "winget", "pip") else None), \
+             mock.patch("core.env_fingerprint._probe_platform_terminals_and_typing", return_value=(["wt", "powershell"], "sendinput_unicode", True, "Win32 SendInput ready")):
+            fp = collect_env_fingerprint(refresh=True, cwd=".")
+            self.assertEqual(fp.os_name, "windows")
+            self.assertEqual(fp.display_server, "Win32")
+            self.assertEqual(fp.desktop_env, "Windows Explorer")
+            self.assertIn("winget", fp.package_managers)
+            self.assertIn("wt", fp.installed_terminals)
             prompt = format_env_prompt(fp, {"explicit_error": "ModuleNotFoundError: foo"})
-            self.assertIn("EndeavourOS", prompt)
-            self.assertIn("Wayland", prompt)
-            self.assertIn("pacman", prompt)
+            self.assertIn("Win32", prompt)
+            self.assertIn("winget", prompt)
             self.assertIn("ModuleNotFoundError: foo", prompt)
 
 
 class TestPlatformTerminalAndTypingAdapters(unittest.TestCase):
-    def test_linux_konsole_ydotool_char_typing_no_escape_bug(self):
-        from core.platform.linux import LinuxPlatformAdapter
-
-        adapter = LinuxPlatformAdapter()
-        calls = []
-
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            return True, ""
-
-        with mock.patch("core.platform.linux.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("konsole", "kitty", "ydotool", "kdotool") else None), \
-             mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE", "XDG_SESSION_TYPE": "wayland"}, clear=False), \
-             mock.patch.object(adapter, "_ydotool_daemon_alive", return_value=(True, "ydotoold active")), \
-             mock.patch.object(adapter, "_run", side_effect=fake_run), \
-             mock.patch("core.platform.linux.subprocess.Popen", return_value=mock.Mock(pid=999)) as popen_m:
-            terms = adapter.detect_terminals()
-            self.assertEqual(terms[0]["id"], "konsole")
-            res_launch = adapter.launch_terminal(working_dir="/tmp")
-            self.assertTrue(res_launch.ok)
-            self.assertIn("konsole", popen_m.call_args[0][0][0])
-
-            # Ensure backslash is typed literally with `-e 0`
-            res_char = adapter.type_char("\\")
-            self.assertTrue(res_char.ok)
-            self.assertTrue(any(c[:4] == ["ydotool", "type", "-e", "0"] and c[-1] == "\\" for c in calls))
-
-            adapter.type_char("\n")
-            self.assertTrue(any(c == ["ydotool", "key", "28:1", "28:0"] for c in calls))
-
-            adapter.release_modifiers()
-            self.assertTrue(any("42:0" in c for c in calls))
-
     def test_windows_wt_and_sendinput_unicode(self):
         from core.platform.windows import WindowsPlatformAdapter
 
@@ -98,29 +62,6 @@ class TestPlatformTerminalAndTypingAdapters(unittest.TestCase):
 
             adapter.release_modifiers()
             self.assertTrue(any((ev[2] & 0x0002) for ev in sent_batches[-1]))
-
-    def test_darwin_terminal_and_quartz_type_char(self):
-        from core.platform.darwin import DarwinPlatformAdapter
-
-        adapter = DarwinPlatformAdapter()
-        typed_chars = []
-
-        with mock.patch("core.platform.darwin.sys.platform", "darwin"), \
-             mock.patch("core.mac_input.is_accessibility_trusted", return_value=True), \
-             mock.patch("core.mac_input.type_unicode_char", side_effect=lambda ch: (typed_chars.append(ch), True)[1]), \
-             mock.patch("core.platform.darwin.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c == "open" else None), \
-             mock.patch.object(adapter, "_run", return_value=(True, "")) as run_m:
-            diag = adapter.get_typing_diagnostics()
-            self.assertTrue(diag["ready"])
-            self.assertEqual(diag["backend"], "quartz_cgevent")
-
-            lres = adapter.launch_terminal(working_dir="/tmp")
-            self.assertTrue(lres.ok)
-            self.assertEqual(run_m.call_args[0][0][0], "open")
-
-            cres = adapter.type_char("/")
-            self.assertTrue(cres.ok)
-            self.assertEqual(typed_chars, ["/"])
 
 
 class TestRiskClassifierAndDiagnostics(unittest.TestCase):
@@ -176,6 +117,18 @@ class TestRiskClassifierAndDiagnostics(unittest.TestCase):
         self.assertTrue(ok_diag.ok)
         self.assertEqual(ok_diag.exit_code, 0)
         self.assertIn("Python", (ok_diag.stdout + ok_diag.stderr))
+
+        # Windows quoted .exe path parsing (simulates os.name == 'nt' / posix=False)
+        from core.terminal_agent import _split_command_tokens
+        with mock.patch("core.terminal_agent.os.name", "nt"):
+            toks = _split_command_tokens(r'"C:\Program Files\Python311\python.exe" --version')
+            self.assertEqual(toks, [r"C:\Program Files\Python311\python.exe", "--version"])
+            r_win_py = classify_command(r'"C:\Program Files\Python311\python.exe" --version')
+            self.assertEqual(r_win_py.tier, 1)
+            self.assertTrue(r_win_py.readonly_safe)
+            r_win_exec = classify_command(r'"C:\Program Files\Python311\python.exe" -c "import os"')
+            self.assertGreater(r_win_exec.tier, 1)
+            self.assertFalse(r_win_exec.readonly_safe)
 
 
 class TestLiveTyperAndKillSwitch(unittest.TestCase):
@@ -266,7 +219,7 @@ class TestLiveTyperAndKillSwitch(unittest.TestCase):
         self.assertTrue(res.enter_sent)
         self.assertEqual(typed[-1], "\n")
 
-    def test_wayland_blocked_falls_back_to_hud_without_clipboard_pollution(self):
+    def test_blocked_input_falls_back_to_hud_without_clipboard_pollution(self):
         from core.kill_switch import KillSwitch
         from core.live_typer import LiveTyper
         from core.platform import set_platform_adapter
@@ -275,16 +228,16 @@ class TestLiveTyperAndKillSwitch(unittest.TestCase):
         fake_adapter.get_typing_diagnostics.return_value = {
             "ready": False,
             "backend": "hud_fallback",
-            "message": "ydotoold socket not found",
-            "setup_hint": "sudo systemctl enable --now ydotool",
+            "message": "Win32 SendInput unavailable or blocked by UIPI",
+            "setup_hint": "Run elevated or copy command from HUD.",
         }
         set_platform_adapter(fake_adapter)
 
         typer = LiveTyper(kill_switch=KillSwitch())
-        res = typer.type_command("ls -la", risk_tier=2)
+        res = typer.type_command("Get-Location", risk_tier=2)
         self.assertFalse(res.ok)
         self.assertEqual(res.status, "fallback_hud")
-        self.assertIn("ydotool", res.setup_hint)
+        self.assertIn("HUD", res.setup_hint)
         fake_adapter.set_clipboard_text.assert_not_called()
 
 

@@ -98,32 +98,16 @@ def main() -> None:
 
     _check_assets()
 
-    # ── OS-specific post-install notes ────────────────────────────────────────
-    if OS == "Windows":
-        try:
-            import win32com.client  # noqa: F401
-        except ImportError:
-            postinstall = Path(sys.executable).parent / "Scripts" / "pywin32_postinstall.py"
-            print(
-                "\n⚠️  pywin32 did not register correctly — desktop-shortcut "
-                "creation will use a slower fallback. To fix it, run:\n"
-                f'    "{sys.executable}" -m pip install --force-reinstall pywin32\n'
-                f'    "{sys.executable}" "{postinstall}" -install'
-            )
-    elif OS == "Linux":
+    # ── Windows post-install note ─────────────────────────────────────────────
+    try:
+        import win32com.client  # noqa: F401
+    except ImportError:
+        postinstall = Path(sys.executable).parent / "Scripts" / "pywin32_postinstall.py"
         print(
-            "\nℹ️  Linux note — a few voice-controlled OS actions shell out to "
-            "native tools. Install the ones you'll use via your package manager:\n"
-            "    • volume      → pulseaudio-utils   (pactl)\n"
-            "    • brightness  → brightnessctl\n"
-            "    • reminders   → systemd (systemd-run) or 'at'\n"
-            "    • open URLs   → xdg-utils          (xdg-open)"
-        )
-    elif OS == "Darwin":
-        print(
-            "\nℹ️  macOS note — volume, brightness and reminders use the built-in "
-            "'osascript' / LaunchAgents, so no extra tools are required.\n"
-            "    For Safari automation only: python -m playwright install webkit"
+            "\n⚠️  pywin32 did not register correctly — desktop-shortcut "
+            "creation will use a slower fallback. To fix it, run:\n"
+            f'    "{sys.executable}" -m pip install --force-reinstall pywin32\n'
+            f'    "{sys.executable}" "{postinstall}" -install'
         )
 
     print("\n✅ Setup complete!")

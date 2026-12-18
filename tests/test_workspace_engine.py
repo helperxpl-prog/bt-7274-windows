@@ -16,28 +16,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
-class TestBackupsLocksAndCrossPlatformPaths(unittest.TestCase):
-    def test_cross_platform_backups_dir_paths(self):
+class TestBackupsLocksAndWindowsPaths(unittest.TestCase):
+    def test_windows_backups_dir_paths(self):
         from core import paths
 
         with tempfile.TemporaryDirectory() as tmp:
             # Windows -> %APPDATA%\BT-7274\backups
-            with mock.patch.object(paths.sys, "platform", "win32"), \
-                 mock.patch.dict(os.environ, {"APPDATA": tmp}, clear=False):
+            with mock.patch.dict(os.environ, {"APPDATA": tmp}, clear=False):
                 bdir = paths.get_backups_dir()
                 self.assertEqual(bdir, Path(tmp) / "BT-7274" / "backups")
-
-            # Linux -> ~/.local/share/bt-7274/backups (via XDG_DATA_HOME)
-            with mock.patch.object(paths.sys, "platform", "linux"), \
-                 mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}, clear=False):
-                bdir = paths.get_backups_dir()
-                self.assertEqual(bdir, Path(tmp) / "bt-7274" / "backups")
-
-            # macOS -> ~/Library/Application Support/BT-7274/backups
-            with mock.patch.object(paths.sys, "platform", "darwin"), \
-                 mock.patch("core.paths.Path.home", return_value=Path(tmp)):
-                bdir = paths.get_backups_dir()
-                self.assertEqual(bdir, Path(tmp) / "Library" / "Application Support" / "BT-7274" / "backups")
 
     def test_backup_create_restore_and_file_lock_guard(self):
         from core.workspace_safety import check_file_lock, create_backup, resolve_safe_write_path, restore_backup
@@ -240,25 +227,16 @@ class TestCrossAppBridgeToolsAndHUD(unittest.TestCase):
         from core.platform import set_platform_adapter
         set_platform_adapter(None)
 
-    def test_cross_app_detection_open_reveal_and_live_typing_webapp(self):
+    def test_windows_app_detection_open_reveal_and_live_typing_webapp(self):
         from core.cross_app_bridge import inspect_active_app, open_in_default_app, show_in_folder, type_into_active_app
         from core.platform import set_platform_adapter
         from core.platform.base import ActionResult, ActiveWindowInfo
-        from core.platform.linux import LinuxPlatformAdapter
         from core.platform.windows import WindowsPlatformAdapter
-        from core.platform.darwin import DarwinPlatformAdapter
 
-        # Reveal/Open across Linux, Windows, Darwin adapters (mocked)
+        # Reveal/Open via WindowsPlatformAdapter (mocked)
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / "demo.docx"
             f.write_text("x", encoding="utf-8")
-
-            la = LinuxPlatformAdapter()
-            with mock.patch("core.platform.linux.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("xdg-open", "dolphin") else None), \
-                 mock.patch("core.platform.linux.subprocess.Popen") as pop_m:
-                self.assertTrue(la.open_file_default(f).ok)
-                self.assertTrue(la.reveal_in_folder(f).ok)
-                self.assertIn("dolphin", pop_m.call_args[0][0][0])
 
             wa = WindowsPlatformAdapter()
             with mock.patch("core.platform.windows.subprocess.Popen") as wpop, \
@@ -268,13 +246,6 @@ class TestCrossAppBridgeToolsAndHUD(unittest.TestCase):
                 self.assertTrue(wa.open_file_default(f).ok)
                 self.assertTrue(wa.reveal_in_folder(f).ok)
                 self.assertIn("/select,", wpop.call_args[0][0][1])
-
-            da = DarwinPlatformAdapter()
-            with mock.patch("core.platform.darwin.shutil.which", return_value="/usr/bin/open"), \
-                 mock.patch.object(da, "_run", return_value=(True, "")) as drun:
-                self.assertTrue(da.open_file_default(f).ok)
-                self.assertTrue(da.reveal_in_folder(f).ok)
-                self.assertEqual(drun.call_args[0][0][:2], ["open", "-R"])
 
         # Web app fallback routes through LiveTyper char-by-char without clipboard
         typed = []

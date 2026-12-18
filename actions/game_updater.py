@@ -118,18 +118,11 @@ def _find_steam_linux() -> Path | None:
 
 
 def _steam_exe(steam_path: Path) -> Path:
-    if is_windows(): return steam_path / "steam.exe"
-    if is_mac():     return Path("/Applications/Steam.app/Contents/MacOS/steam_osx")
-    return steam_path / "steam.sh"
+    return steam_path / "steam.exe"
 
 
 def _launch_steam_url(exe: Path, url: str) -> None:
-    if is_mac():
-        subprocess.Popen(["open", url])
-    elif is_linux():
-        subprocess.Popen(["xdg-open", url])
-    else:
-        subprocess.Popen([str(exe), url])
+    subprocess.Popen([str(exe), url])
 
 def _get_steam_libraries(steam_path: Path) -> list[Path]:
     libraries = [steam_path / "steamapps"]
@@ -631,12 +624,7 @@ def _get_download_status(steam_path: Path) -> str:
 
 
 def _system_shutdown() -> None:
-    if is_windows():
-        subprocess.run(["shutdown", "/s", "/t", "10"], **_CNW)
-    elif is_mac():
-        subprocess.run(["osascript", "-e", 'tell app "System Events" to shut down'])
-    else:
-        subprocess.run(["systemctl", "poweroff"])
+    subprocess.run(["shutdown", "/s", "/t", "10"], **_CNW)
 
 
 def _watch_and_shutdown(steam_path: Path, speak=None,
@@ -768,12 +756,7 @@ def _update_epic_games(epic_exe: Path, game_name: str = None) -> str:
             return f"'{game_name}' not found in Epic."
         try:
             url = f"com.epicgames.launcher://apps/{matched[0]['id']}?action=launch&silent=true"
-            if is_mac():
-                subprocess.Popen(["open", url])
-            elif is_linux():
-                subprocess.Popen([str(epic_exe), url] if epic_exe else ["xdg-open", url])
-            else:
-                subprocess.Popen([str(epic_exe), url])
+            subprocess.Popen([str(epic_exe), url])
             return f"Opened Epic for '{matched[0]['name']}'."
         except Exception as e:
             return f"Epic update failed: {e}"

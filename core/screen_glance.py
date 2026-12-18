@@ -121,13 +121,6 @@ def diagnose_errors_locally(text: str) -> Optional[Tuple[str, str]]:
             "Git Merge Conflict: Unresolved markers detected.",
         )
 
-    # 6. Pacman / Package Manager Lock
-    if "db.lck" in text.lower() or "unable to lock database" in text.lower():
-        return (
-            "Pilot, package database is locked. Another package manager instance may be active.",
-            "Database Lock: Wait for active package operation or inspect /var/lib/pacman/db.lck.",
-        )
-
     return None
 
 

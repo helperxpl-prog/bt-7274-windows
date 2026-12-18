@@ -1,5 +1,5 @@
-"""Cross-platform test suite covering Linux & Windows OS adapters, secrets vault,
-AI router & local server discovery, hotkeys, protocol modes (1/2/3), TTS/sound cues,
+"""Windows test suite covering Windows OS adapter, secrets vault,
+AI router & local server discovery, hotkeys, protocol modes, TTS/sound cues,
 subsystem health isolation, context router, and packaging hygiene.
 """
 from __future__ import annotations
@@ -26,23 +26,26 @@ class TestPackageAndPathHygiene(unittest.TestCase):
         self.assertIn(std_platform.system(), ("Linux", "Windows", "Darwin"))
         self.assertFalse((ROOT / "platform").exists(), "Root 'platform/' dir would shadow stdlib platform")
 
-    def test_cross_platform_user_paths_respect_env(self):
+    def test_windows_user_paths_respect_appdata(self):
         from core import paths
 
         with tempfile.TemporaryDirectory() as tmp:
-            if sys.platform == "win32":
-                env_key = "APPDATA"
-                expected_cfg = Path(tmp) / "BT-7274"
-            else:
-                env_key = "XDG_CONFIG_HOME"
-                expected_cfg = Path(tmp) / "bt-7274"
-
-            with mock.patch.dict(os.environ, {env_key: tmp}, clear=False):
+            expected_cfg = Path(tmp) / "BT-7274"
+            with mock.patch.dict(os.environ, {"APPDATA": tmp}, clear=False):
                 cfg_dir = paths.get_user_config_dir()
                 self.assertEqual(cfg_dir, expected_cfg)
                 self.assertEqual(paths.get_api_keys_path(), expected_cfg / "api_keys.json")
                 self.assertEqual(paths.get_secrets_path(), expected_cfg / "secrets.enc")
                 self.assertEqual(paths.get_keystore_path(), expected_cfg / ".keystore")
+
+    def test_windows_edition_excludes_non_windows_adapters(self):
+        from core.platform import create_platform_adapter
+        from core.platform.windows import WindowsPlatformAdapter
+
+        self.assertFalse((ROOT / "core" / "platform" / "linux.py").exists())
+        self.assertFalse((ROOT / "core" / "platform" / "darwin.py").exists())
+        self.assertFalse((ROOT / "core" / "mac_input.py").exists())
+        self.assertIsInstance(create_platform_adapter(), WindowsPlatformAdapter)
 
     def test_config_get_os_always_live(self):
         import config
@@ -55,51 +58,6 @@ class TestPlatformAdapters(unittest.TestCase):
     def tearDown(self):
         from core.platform import set_platform_adapter
         set_platform_adapter(None)
-
-    def test_linux_adapter_window_clipboard_media_and_dnd(self):
-        from core.platform.linux import LinuxPlatformAdapter
-
-        adapter = LinuxPlatformAdapter()
-        self.assertEqual(adapter.os_name, "linux")
-
-        fake_proc = mock.Mock()
-        fake_proc.name.return_value = "code"
-
-        def fake_which(cmd):
-            return f"/usr/bin/{cmd}" if cmd in ("kdotool", "wl-paste", "playerctl") else None
-
-        def fake_run(cmd, **kwargs):
-            if cmd[:2] == ["kdotool", "getactivewindow"]:
-                return mock.Mock(returncode=0, stdout="{1234}\n", stderr="")
-            if cmd[:2] == ["kdotool", "getwindowname"]:
-                return mock.Mock(returncode=0, stdout="main.py — VS Code\n", stderr="")
-            if cmd[:2] == ["kdotool", "getwindowpid"]:
-                return mock.Mock(returncode=0, stdout="4242\n", stderr="")
-            if cmd[0] == "wl-paste":
-                return mock.Mock(returncode=0, stdout="copied text\n", stderr="")
-            if cmd[:2] == ["playerctl", "play-pause"]:
-                return mock.Mock(returncode=0, stdout="", stderr="")
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch("core.platform.linux.shutil.which", side_effect=fake_which), \
-             mock.patch("core.platform.linux.subprocess.run", side_effect=fake_run), \
-             mock.patch("core.platform.linux.psutil.Process", return_value=fake_proc):
-            win = adapter.get_active_window()
-            self.assertEqual(win.pid, 4242)
-            self.assertEqual(win.app_name, "code")
-            self.assertIn("VS Code", win.title)
-
-            clip = adapter.get_clipboard_text()
-            self.assertEqual(clip.strip(), "copied text")
-
-            media_res = adapter.media_control("play-pause")
-            self.assertTrue(media_res.ok)
-            media_res_u = adapter.media_control("play_pause")
-            self.assertTrue(media_res_u.ok)
-
-        stats = adapter.get_system_stats(include_processes=False)
-        self.assertGreaterEqual(stats.cpu_percent, 0.0)
-        self.assertGreater(stats.ram_total_gb, 0.0)
 
     def test_windows_adapter_importable_and_mocked_operations(self):
         from core.platform.windows import WindowsPlatformAdapter
@@ -159,39 +117,6 @@ class TestPlatformAdapters(unittest.TestCase):
             self.assertTrue(res.ok)
             popen_mock.assert_called_once()
 
-    def test_darwin_adapter_importable_and_mocked_operations(self):
-        from core.platform.darwin import DarwinPlatformAdapter
-
-        adapter = DarwinPlatformAdapter()
-        self.assertEqual(adapter.os_name, "darwin")
-        self.assertEqual(adapter.normalize_app_name("files"), "Finder")
-        self.assertEqual(adapter.normalize_app_name("terminal"), "Terminal")
-
-        def fake_which(cmd):
-            return f"/usr/bin/{cmd}" if cmd in ("osascript", "open", "pbpaste", "pbcopy", "screencapture") else None
-
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == "osascript":
-                script = cmd[-1]
-                if "frontmost" in script:
-                    return mock.Mock(returncode=0, stdout="Terminal||1234||zsh\n", stderr="")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-            if cmd[0] == "pbpaste":
-                return mock.Mock(returncode=0, stdout="mac clipboard", stderr="")
-            if cmd[0] == "open":
-                return mock.Mock(returncode=0, stdout="", stderr="")
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch("core.platform.darwin.shutil.which", side_effect=fake_which), \
-             mock.patch("core.platform.darwin.subprocess.run", side_effect=fake_run):
-            win = adapter.get_active_window()
-            self.assertEqual(win.app_name, "Terminal")
-            self.assertEqual(win.title, "zsh")
-            self.assertEqual(adapter.get_clipboard_text(), "mac clipboard")
-            self.assertTrue(adapter.launch_app("Terminal").ok)
-            self.assertTrue(adapter.set_dnd(True).ok)
-            self.assertTrue(adapter.get_dnd())
-
 
 class TestSecretsAndConfig(unittest.TestCase):
     def setUp(self):
@@ -212,7 +137,7 @@ class TestSecretsAndConfig(unittest.TestCase):
             clear=False,
         )
         self._env_patch.start()
-        cfg_dir = self._tmp_path / ("BT-7274" if sys.platform == "win32" else "bt-7274")
+        cfg_dir = self._tmp_path / "BT-7274"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         config_manager.CONFIG_DIR = cfg_dir
         config_manager.CONFIG_FILE = cfg_dir / "api_keys.json"
@@ -225,18 +150,16 @@ class TestSecretsAndConfig(unittest.TestCase):
         self._env_patch.stop()
         self._tmp.cleanup()
 
-    def test_secrets_roundtrip_and_permissions(self):
+    def test_secrets_roundtrip_and_encryption(self):
         from core.secrets_store import get_secret, set_secret
-        from core.paths import get_secrets_path
+        from core.paths import get_keystore_path, get_secrets_path
 
         set_secret("gemini_api_key", "AIza_TEST_SECRET_VALUE")
         self.assertEqual(get_secret("gemini_api_key"), "AIza_TEST_SECRET_VALUE")
         sec_path = get_secrets_path()
         self.assertTrue(sec_path.exists())
+        self.assertTrue(get_keystore_path().exists())
         self.assertNotIn("AIza_TEST_SECRET_VALUE", sec_path.read_text(encoding="utf-8"))
-        if os.name == "posix":
-            mode = stat.S_IMODE(sec_path.stat().st_mode)
-            self.assertEqual(mode & 0o077, 0)
 
     def test_multi_provider_config_and_is_configured(self):
         from memory import config_manager
@@ -384,7 +307,7 @@ class TestHotkeyProtocolsHealthAudio(unittest.TestCase):
         self._env_patch.stop()
         self._tmp.cleanup()
 
-    def test_hotkey_parser_and_wayland_fallback(self):
+    def test_hotkey_parser_and_windows_lifecycle(self):
         from core.hotkey import DEFAULT_GLOBAL_HOTKEY, GlobalHotkeyManager, normalize_qt_hotkey, parse_hotkey_chord
 
         self.assertEqual(DEFAULT_GLOBAL_HOTKEY, "Alt+Shift+B")
@@ -397,12 +320,16 @@ class TestHotkeyProtocolsHealthAudio(unittest.TestCase):
         self.assertEqual(set(mods), {"ctrl", "shift"})
         self.assertEqual(key, "space")
 
-        with mock.patch("core.hotkey.platform.system", return_value="Linux"), \
-             mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ""}, clear=False):
-            mgr = GlobalHotkeyManager(on_trigger=lambda: None, chord=DEFAULT_GLOBAL_HOTKEY)
+        mgr = GlobalHotkeyManager(on_trigger=lambda: None, chord=DEFAULT_GLOBAL_HOTKEY)
+        with mock.patch.object(mgr, "_start_windows", return_value=(True, "Alt+Shift+B: Global Windows hotkey active")):
             scope, detail = mgr.start()
-            self.assertEqual(scope, "wayland_fallback")
-            self.assertIn("Wayland", detail)
+            self.assertEqual(scope, "global")
+            self.assertIn("Windows", detail)
+            mgr.stop()
+        with mock.patch.object(mgr, "_start_windows", return_value=(False, "Alt+Shift+B already claimed; in-app shortcut active")):
+            scope, detail = mgr.start()
+            self.assertEqual(scope, "window")
+            self.assertIn("in-app shortcut", detail)
             mgr.stop()
 
     def test_protocol_modes_and_guard_warnings(self):

@@ -1,5 +1,5 @@
 """
-core/paths.py — Centralized asset and user-data path resolution for BT-7274.
+core/paths.py — Centralized Windows asset and user-data path resolution for BT-7274.
 
 Read-only bundled assets (UI icons, prompts, 3D meshes, MediaPipe models,
 static web dashboard files, default templates) are resolved via:
@@ -8,10 +8,9 @@ which checks `sys._MEIPASS` first (PyInstaller frozen builds) and falls back
 to the project root (development mode).
 
 All user-writable files (API keys, `.env`, settings, memory, logs, caches,
-runtime certs/plugins) live under `~/.config/bt-7274/` on Linux (created
+runtime certs/plugins) live under `%APPDATA%\\BT-7274\\` on Windows (created
 automatically on first launch) so the application never fails with
-`PermissionError` or `FileNotFoundError` when run from `/usr/local/bin`,
-`/opt`, or a read-only AppImage/bundle.
+`PermissionError` or `FileNotFoundError` when installed under Program Files.
 """
 from __future__ import annotations
 
@@ -61,41 +60,21 @@ def resource_path(relative_path: str | Path) -> Path:
 
 
 def get_user_config_dir() -> Path:
-    """
-    Return the user-writable configuration directory (`~/.config/bt-7274/` on Linux,
-    `%APPDATA%\\BT-7274` on Windows), creating it automatically if it does not exist.
-    """
-    if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
-        cfg_dir = base / "BT-7274"
-    elif sys.platform == "darwin":
-        cfg_dir = Path.home() / "Library" / "Application Support" / "BT-7274"
-    else:
-        xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
-        cfg_dir = base / "bt-7274"
+    """Return the user-writable Windows config directory (`%APPDATA%\\BT-7274\\`)."""
+    base = Path(os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming"))
+    cfg_dir = base / "BT-7274"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     return cfg_dir
 
 
 def get_user_data_dir() -> Path:
-    """
-    Return the user-writable application data directory (`~/.local/share/bt-7274/` on Linux,
-    `%LOCALAPPDATA%\\BT-7274` or `%APPDATA%\\BT-7274` on Windows).
-    """
-    if sys.platform == "win32":
-        base = Path(
-            os.environ.get("LOCALAPPDATA")
-            or os.environ.get("APPDATA")
-            or str(Path.home() / "AppData" / "Local")
-        )
-        data_dir = base / "BT-7274"
-    elif sys.platform == "darwin":
-        data_dir = Path.home() / "Library" / "Application Support" / "BT-7274" / "data"
-    else:
-        xdg_data = os.environ.get("XDG_DATA_HOME")
-        base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
-        data_dir = base / "bt-7274"
+    """Return the user-writable Windows data directory (`%LOCALAPPDATA%\\BT-7274\\`)."""
+    base = Path(
+        os.environ.get("LOCALAPPDATA")
+        or os.environ.get("APPDATA")
+        or str(Path.home() / "AppData" / "Local")
+    )
+    data_dir = base / "BT-7274"
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
 
@@ -167,17 +146,8 @@ def get_reminders_dir() -> Path:
 
 
 def get_backups_dir() -> Path:
-    """Return cross-platform backup directory:
-    - Linux: ~/.local/share/bt-7274/backups/
-    - Windows: %APPDATA%\\BT-7274\\backups\\
-    - macOS: ~/Library/Application Support/BT-7274/backups/
-    """
-    if sys.platform == "win32":
-        d = get_user_config_dir() / "backups"
-    elif sys.platform == "darwin":
-        d = Path.home() / "Library" / "Application Support" / "BT-7274" / "backups"
-    else:
-        d = get_user_data_dir() / "backups"
+    """Return the Windows backups directory (`%APPDATA%\\BT-7274\\backups\\`)."""
+    d = get_user_config_dir() / "backups"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -193,12 +163,8 @@ def get_default_workspace_dir() -> Path:
 
 
 def enforce_private_file_permissions(path: Path) -> None:
-    """Restrict sensitive config/key files to owner read/write on POSIX."""
-    if sys.platform != "win32" and path.exists():
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    """No-op permission helper on Windows (ACL-managed %APPDATA%)."""
+    return None
 
 
 def _load_dotenv_file(env_path: Path) -> None:
@@ -224,7 +190,7 @@ _INITIALIZED = False
 
 def ensure_user_config_initialized() -> None:
     """
-    Ensure `~/.config/bt-7274/` and default config templates exist on first launch.
+    Ensure `%APPDATA%\\BT-7274\\` and default config templates exist on first launch.
     Safe and idempotent; never raises.
     """
     global _INITIALIZED
@@ -270,7 +236,7 @@ def ensure_user_config_initialized() -> None:
                     except Exception:
                         data = {}
                 data.setdefault("gemini_api_key", "")
-                data["os_system"] = platform.system() or "Linux"
+                data["os_system"] = platform.system() or "Windows"
                 data.setdefault("assistant_name", "BT-7274")
                 data.setdefault("user_name", "Pilot")
                 data.setdefault("voice_name", "Charon")
@@ -298,91 +264,16 @@ def ensure_user_config_initialized() -> None:
         print(f"[INFO] User config initialization notice: {e}")
 
 
-def check_optional_linux_integrations() -> dict[str, bool]:
-    """
-    Probe optional Linux system tools and hardware devices without raising.
-    Logs a clear non-fatal [INFO] notice for anything missing so the rest of
-    BT-7274 continues running smoothly.
-    """
-    status: dict[str, bool] = {}
-    if sys.platform != "linux":
-        return status
-
-
 def check_optional_integrations() -> dict[str, bool]:
-    """Cross-platform probe for optional hardware and system utilities."""
-    if sys.platform == "linux":
-        return check_optional_linux_integrations()
+    """Probe optional Windows COM/WMI/audio hardware and system utilities."""
     status: dict[str, bool] = {}
-    if sys.platform == "win32":
-        for mod in ("pycaw", "comtypes", "win32api", "wmi"):
-            try:
-                __import__(mod)
-                status[mod] = True
-            except Exception:
-                status[mod] = False
-        status["piper"] = bool(shutil.which("piper"))
-    try:
-        import sounddevice as sd
-        devs = sd.query_devices()
-        status["microphone"] = any(d.get("max_input_channels", 0) > 0 for d in devs)
-    except Exception:
-        status["microphone"] = False
-    return status
-
-    optional_bins = {
-        "ydotool": "typing/input plugin disabled",
-        "playerctl": "media control plugin disabled",
-        "xdotool": "X11 window fallback disabled",
-    }
-    for bin_name, note in optional_bins.items():
+    for mod in ("pycaw", "comtypes", "win32api", "wmi"):
         try:
-            found = bool(shutil.which(bin_name))
-            status[bin_name] = found
-            if not found:
-                print(f"[INFO] {bin_name} not found — {note}")
-        except Exception as e:
-            status[bin_name] = False
-            print(f"[INFO] {bin_name} check skipped — {note} ({e})")
-
-    # Webcam check (/dev/video*)
-    try:
-        has_cam = any(Path("/dev").glob("video*"))
-        status["webcam"] = has_cam
-        if not has_cam:
-            print("[INFO] No webcam device (/dev/video*) detected — vision/gesture tracking disabled")
-    except Exception as e:
-        status["webcam"] = False
-        print(f"[INFO] Webcam probe skipped — vision/gesture tracking disabled ({e})")
-
-    # Microphone / PortAudio check
-    try:
-        import sounddevice as sd
-        devs = sd.query_devices()
-        has_mic = any(d.get("max_input_channels", 0) > 0 for d in devs)
-        status["microphone"] = has_mic
-        if not has_mic:
-            print("[INFO] No microphone input device detected — voice input disabled")
-    except Exception as e:
-        status["microphone"] = False
-        print(f"[INFO] Audio/PortAudio unavailable — microphone input disabled ({e})")
-
-    return status
-
-
-def check_optional_integrations() -> dict[str, bool]:
-    """Cross-platform probe for optional hardware and system utilities."""
-    if sys.platform == "linux":
-        return check_optional_linux_integrations()
-    status: dict[str, bool] = {}
-    if sys.platform == "win32":
-        for mod in ("pycaw", "comtypes", "win32api", "wmi"):
-            try:
-                __import__(mod)
-                status[mod] = True
-            except Exception:
-                status[mod] = False
-        status["piper"] = bool(shutil.which("piper"))
+            __import__(mod)
+            status[mod] = True
+        except Exception:
+            status[mod] = False
+    status["piper"] = bool(shutil.which("piper") or shutil.which("piper.exe"))
     try:
         import sounddevice as sd
         devs = sd.query_devices()

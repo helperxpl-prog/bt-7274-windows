@@ -1891,21 +1891,8 @@ class SysMonitorCard(QWidget):
         op_lay = QHBoxLayout(os_pill)
         op_lay.setContentsMargins(6, 0, 6, 0)
         op_lay.setSpacing(6)
-        os_icon_lbl = QLabel()
-        if _OS == "Windows":
-            os_icon_lbl.setText("🪟")
-            os_name = "WINDOWS"
-        elif _OS == "Darwin":
-            os_icon_lbl.setText("🍎")
-            os_name = "MACOS"
-        else:
-            tux_path = resource_path("config/tux_icon.png")
-            if tux_path.exists():
-                pix = QPixmap(str(tux_path)).scaled(16, 16, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                os_icon_lbl.setPixmap(pix)
-            else:
-                os_icon_lbl.setText("🐧")
-            os_name = "LINUX"
+        os_icon_lbl = QLabel("🪟")
+        os_name = "WINDOWS"
         os_icon_lbl.setStyleSheet("background: transparent;")
         op_lay.addWidget(os_icon_lbl)
 
@@ -4040,7 +4027,7 @@ class CustomizeOverlay(QWidget):
         t1_row = QHBoxLayout(); t1_row.setSpacing(6)
         t1_row.addWidget(self._lbl("Preferred Terminal:", 7))
         self._term_pref_input = QLineEdit(tcfg.get("preferred_terminal", ""))
-        self._term_pref_input.setPlaceholderText("Auto (konsole / wt / Terminal)")
+        self._term_pref_input.setPlaceholderText("Auto (wt / powershell / cmd)")
         self._term_pref_input.setFixedHeight(26)
         self._term_pref_input.setStyleSheet(self._input_style())
         t1_row.addWidget(self._term_pref_input, 1)
