@@ -161,9 +161,43 @@ class TestSecretsAndConfig(unittest.TestCase):
         set_secret("gemini_api_key", "AIza_TEST_SECRET_VALUE")
         self.assertEqual(get_secret("gemini_api_key"), "AIza_TEST_SECRET_VALUE")
         sec_path = get_secrets_path()
+        ks_path = get_keystore_path()
         self.assertTrue(sec_path.exists())
-        self.assertTrue(get_keystore_path().exists())
-        self.assertNotIn("AIza_TEST_SECRET_VALUE", sec_path.read_text(encoding="utf-8"))
+        raw_text = sec_path.read_text(encoding="utf-8")
+        self.assertNotIn("AIza_TEST_SECRET_VALUE", raw_text)
+        wrapper = json.loads(raw_text)
+        self.assertIn("scheme", wrapper)
+        self.assertTrue(wrapper.get("blob"))
+
+        if wrapper["scheme"] == "dpapi":
+            # Native Windows DPAPI protects secrets via user credentials with no .keystore needed.
+            self.assertFalse(ks_path.exists())
+        elif wrapper["scheme"] == "fernet":
+            self.assertTrue(ks_path.exists())
+
+        # Explicitly verify Fernet + .keystore fallback when DPAPI is unavailable.
+        sec_path.unlink(missing_ok=True)
+        ks_path.unlink(missing_ok=True)
+        with mock.patch("core.secrets_store._dpapi_protect", side_effect=OSError("DPAPI mocked unavailable")):
+            set_secret("gemini_api_key", "AIza_FALLBACK_VALUE")
+            self.assertEqual(get_secret("gemini_api_key"), "AIza_FALLBACK_VALUE")
+        fb_wrapper = json.loads(sec_path.read_text(encoding="utf-8"))
+        self.assertEqual(fb_wrapper["scheme"], "fernet")
+        self.assertTrue(ks_path.exists())
+        self.assertNotIn("AIza_FALLBACK_VALUE", sec_path.read_text(encoding="utf-8"))
+
+        # Explicitly verify DPAPI scheme routing when sys.platform == "win32".
+        sec_path.unlink(missing_ok=True)
+        ks_path.unlink(missing_ok=True)
+        with mock.patch("core.secrets_store.sys.platform", "win32"), \
+             mock.patch("core.secrets_store._dpapi_protect", side_effect=lambda b: b[::-1]), \
+             mock.patch("core.secrets_store._dpapi_unprotect", side_effect=lambda b: b[::-1]):
+            set_secret("gemini_api_key", "AIza_DPAPI_VALUE")
+            self.assertEqual(get_secret("gemini_api_key"), "AIza_DPAPI_VALUE")
+        dp_wrapper = json.loads(sec_path.read_text(encoding="utf-8"))
+        self.assertEqual(dp_wrapper["scheme"], "dpapi")
+        self.assertFalse(ks_path.exists())
+        self.assertNotIn("AIza_DPAPI_VALUE", sec_path.read_text(encoding="utf-8"))
 
     def test_multi_provider_config_and_is_configured(self):
         from memory import config_manager
@@ -408,6 +442,18 @@ class TestHotkeyProtocolsHealthAudio(unittest.TestCase):
 
             warnings_tick2 = pm.check_guard_once()
             self.assertTrue(any(w.kind == "runaway" for w in warnings_tick2))
+            self.assertFalse(any(w.kind == "ram" for w in warnings_tick2))
+
+            # Fresh Windows VM boot (<300s uptime) must still emit first-seen guard warnings.
+            with mock.patch("core.protocols.time.monotonic", return_value=45.0):
+                pm_fresh_boot = ProtocolManager()
+                low_uptime_w1 = pm_fresh_boot.check_guard_once()
+                self.assertTrue(any(w.kind == "ram" for w in low_uptime_w1))
+                self.assertTrue(any(w.kind == "thermal" for w in low_uptime_w1))
+                self.assertTrue(any(w.kind == "battery" for w in low_uptime_w1))
+                low_uptime_w2 = pm_fresh_boot.check_guard_once()
+                self.assertTrue(any(w.kind == "runaway" for w in low_uptime_w2))
+                self.assertFalse(any(w.kind == "ram" for w in low_uptime_w2))
 
             fake_player = mock.Mock()
             out = protocol_control({"action": "status"}, player=fake_player)

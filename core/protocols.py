@@ -351,8 +351,8 @@ class ProtocolManager:
 
     def _can_warn(self, key: str, cooldown_sec: float = 300.0) -> bool:
         now = time.monotonic()
-        last = self._guard_cooldowns.get(key, 0.0)
-        if now - last >= cooldown_sec:
+        last = self._guard_cooldowns.get(key)
+        if last is None or (now - last) >= cooldown_sec:
             self._guard_cooldowns[key] = now
             return True
         return False

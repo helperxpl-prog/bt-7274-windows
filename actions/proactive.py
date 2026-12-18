@@ -29,7 +29,7 @@ class ProactiveEngine:
     ):
         self.min_silence_secs = min_silence_secs
         self.check_cooldown   = check_cooldown
-        self._last_triggered  = 0.0
+        self._last_triggered: float | None = None
         self._rotation        = 0          # cycles through context focus areas
 
     # ── Trigger gate ───────────────────────────────────────────────────────────
@@ -38,7 +38,10 @@ class ProactiveEngine:
         now = time.monotonic()
         return (
             (now - last_user_speech) >= self.min_silence_secs
-            and (now - self._last_triggered) >= self.check_cooldown
+            and (
+                self._last_triggered is None
+                or (now - self._last_triggered) >= self.check_cooldown
+            )
         )
 
     def mark_triggered(self) -> None:
