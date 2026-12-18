@@ -21,6 +21,7 @@ import concurrent.futures
 import json
 import logging
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Generator, Optional
@@ -32,6 +33,38 @@ from memory.config_manager import PROVIDER_DEFAULTS, get_ai_config
 log = logging.getLogger("bt7274.ai_router")
 
 _SENT_END = re.compile(r"(?<=[.!?])\s+|(?<=\n)\s*\n")
+_AIOHTTP_REQUIRED_ATTRS = (
+    "ClientConnectorError",
+    "ClientOSError",
+    "ServerDisconnectedError",
+    "ClientSession",
+)
+
+
+def sanitize_broken_aiohttp() -> None:
+    """Hide partial/namespace ``aiohttp`` installs so ``google.genai`` falls back to ``httpx``."""
+    mod = sys.modules.get("aiohttp")
+    if mod is None:
+        if "aiohttp" in sys.modules:
+            return
+        try:
+            import aiohttp as _aio
+            mod = _aio
+        except ImportError:
+            return
+        except Exception:
+            sys.modules["aiohttp"] = None  # type: ignore[assignment]
+            return
+    if not all(hasattr(mod, attr) for attr in _AIOHTTP_REQUIRED_ATTRS):
+        sys.modules["aiohttp"] = None  # type: ignore[assignment]
+
+
+def import_google_genai():
+    """Import ``(google.genai, google.genai.types)`` safely even with incomplete ``aiohttp``."""
+    sanitize_broken_aiohttp()
+    from google import genai
+    from google.genai import types
+    return genai, types
 
 
 @dataclass
@@ -236,8 +269,7 @@ def test_provider_connection(
                 diagnostic="Enter a Google AI Studio key or switch to a local server.",
             )
         try:
-            from google import genai
-            from google.genai import types as gtypes
+            genai, gtypes = import_google_genai()
 
             cl = genai.Client(
                 api_key=api_key,
@@ -468,8 +500,7 @@ class AIRouter:
         model = cfg.get("model") or "gemini-2.5-flash"
 
         try:
-            from google import genai
-            from google.genai import types as gtypes
+            genai, gtypes = import_google_genai()
 
             cl = genai.Client(
                 api_key=api_key,

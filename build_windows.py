@@ -232,6 +232,23 @@ def build_with_pyinstaller() -> bool:
         "--collect-data=mediapipe",
     ]
 
+    # Collect httpx completely for google-genai fallback HTTP client; only collect
+    # aiohttp if cleanly installed with ClientConnectorError, otherwise exclude it
+    # so PyInstaller never emits a partial namespace folder that breaks google-genai.
+    try:
+        import httpx as _httpx_chk  # noqa: F401
+        cmd.append("--collect-all=httpx")
+    except Exception:
+        pass
+    try:
+        import aiohttp as _aio_chk
+        if hasattr(_aio_chk, "ClientConnectorError"):
+            cmd.append("--collect-all=aiohttp")
+        else:
+            cmd.append("--exclude-module=aiohttp")
+    except Exception:
+        cmd.append("--exclude-module=aiohttp")
+
     # Safely include package metadata ONLY if the package is installed in the current environment
     metadata_candidates = ["google-genai", "tqdm", "regex", "requests", "packaging"]
     for pkg_name in metadata_candidates:

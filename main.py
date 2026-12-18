@@ -53,8 +53,8 @@ except Exception as _sd_err:
     print(f"[INFO] sounddevice/PortAudio unavailable — audio I/O disabled ({_sd_err})")
 import numpy as np
 try:
-    from google import genai
-    from google.genai import types
+    from core.ai_router import import_google_genai
+    genai, types = import_google_genai()
 except Exception as _genai_err:
     genai = None  # type: ignore
     types = None  # type: ignore

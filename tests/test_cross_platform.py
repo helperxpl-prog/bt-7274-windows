@@ -319,6 +319,45 @@ class TestAIRouter(unittest.TestCase):
         sent_payload = post_mock.call_args.kwargs["json"]
         self.assertIn("images", sent_payload["messages"][-1])
 
+    def test_broken_aiohttp_fallback_for_google_genai(self):
+        from core.ai_router import import_google_genai
+
+        saved_modules = {
+            k: v
+            for k, v in list(sys.modules.items())
+            if k == "aiohttp"
+            or k.startswith("aiohttp.")
+            or k == "google.genai"
+            or k.startswith("google.genai.")
+        }
+        google_pkg = sys.modules.get("google")
+        had_google_genai_attr = bool(google_pkg is not None and hasattr(google_pkg, "genai"))
+        orig_google_genai_attr = getattr(google_pkg, "genai", None) if had_google_genai_attr else None
+        try:
+            for k in list(saved_modules):
+                sys.modules.pop(k, None)
+            if had_google_genai_attr:
+                delattr(google_pkg, "genai")
+            # Simulate a partial/namespace aiohttp package missing ClientConnectorError
+            sys.modules["aiohttp"] = types.ModuleType("aiohttp")
+
+            genai, gtypes = import_google_genai()
+            self.assertTrue(hasattr(genai, "Client"))
+            self.assertTrue(hasattr(gtypes, "GenerateContentConfig"))
+            self.assertFalse(genai._api_client.has_aiohttp)
+        finally:
+            for k in list(sys.modules):
+                if (
+                    k == "aiohttp"
+                    or k.startswith("aiohttp.")
+                    or k == "google.genai"
+                    or k.startswith("google.genai.")
+                ):
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved_modules)
+            if had_google_genai_attr and google_pkg is not None:
+                setattr(google_pkg, "genai", orig_google_genai_attr)
+
 
 class TestHotkeyProtocolsHealthAudio(unittest.TestCase):
     def setUp(self):

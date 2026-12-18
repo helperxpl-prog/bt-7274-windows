@@ -218,8 +218,8 @@ def api_key(refresh: bool = False) -> str:
 def client(timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = ""):
     """A configured genai.Client with a deadline on it. Raises if there is no
     key, because a caller that cannot work without one should say so."""
-    from google import genai
-    from google.genai import types as gtypes
+    from core.ai_router import import_google_genai
+    genai, gtypes = import_google_genai()
 
     key = key or api_key()
     if not key:
@@ -275,8 +275,8 @@ def _to_live_parts(contents) -> list:
 
 
 async def _live_turn(parts: list, system: str, key: str, timeout_s: float) -> str:
-    from google import genai
-    from google.genai import types as gtypes
+    from core.ai_router import import_google_genai
+    genai, gtypes = import_google_genai()
 
     cl = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
     # Silence the persona, or it answers instead of complying.
