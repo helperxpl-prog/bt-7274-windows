@@ -203,6 +203,10 @@ class GlobalHotkeyManager:
                 user32 = windll.user32
                 kernel32 = windll.kernel32
                 self._win_tid = int(kernel32.GetCurrentThreadId())
+                msg = wintypes.MSG()
+                # Force creation of the thread's Win32 message queue before signaling ready
+                # so PostThreadMessageW(WM_QUIT) from stop() never races or fails.
+                user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
                 hotkey_id = 0xB774
                 if not user32.RegisterHotKey(None, hotkey_id, mod_mask, vk):
                     err = kernel32.GetLastError()
@@ -215,14 +219,17 @@ class GlobalHotkeyManager:
                 status_box["msg"] = f"{self._chord}: Global Windows hotkey active"
                 ready_ev.set()
 
-                msg = wintypes.MSG()
+                QS_ALLINPUT = 0x04FF
+                PM_REMOVE = 0x0001
                 try:
                     while not self._stop.is_set():
-                        ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                        if ret <= 0:
-                            break
-                        if msg.message == 0x0312 and msg.wParam == hotkey_id:  # WM_HOTKEY
-                            self._fire()
+                        user32.MsgWaitForMultipleObjects(0, None, False, 150, QS_ALLINPUT)
+                        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+                            if msg.message == 0x0012:  # WM_QUIT
+                                self._stop.set()
+                                break
+                            if msg.message == 0x0312 and msg.wParam == hotkey_id:  # WM_HOTKEY
+                                self._fire()
                 finally:
                     try:
                         user32.UnregisterHotKey(None, hotkey_id)

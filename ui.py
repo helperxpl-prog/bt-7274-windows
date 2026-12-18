@@ -268,6 +268,7 @@ class _SysMetrics:
         self._last_net = psutil.net_io_counters()
         self._last_net_t = time.time()
         self._running = True
+        self._thread: threading.Thread | None = None
         # Probe caches — GPU (NVML) and temperature (WMI) are the expensive
         # queries; initialise their handles once and reuse them instead of
         # rebuilding a connection on every poll.
@@ -278,8 +279,20 @@ class _SysMetrics:
         self._nv_unix   = None         # cached (lib, dev) for Linux/macOS NVML
         self._wmi_conn  = None         # cached WMI connection (creating one is slow)
         self._wmi_ok    = None         # None=untested, False=unavailable here
-        t = threading.Thread(target=self._loop, daemon=True)
-        t.start()
+        if os.environ.get("BT_DISABLE_BG_METRICS") != "1" and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self.ensure_started()
+
+    def ensure_started(self) -> None:
+        if os.environ.get("BT_DISABLE_BG_METRICS") == "1":
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="bt-sysmetrics")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
 
     def _loop(self):
         while self._running:
@@ -6410,11 +6423,14 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(_MIN_W, _MIN_H)
         self.resize(_DEFAULT_W, _DEFAULT_H)
 
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.move(
-            (screen.width()  - _DEFAULT_W) // 2,
-            (screen.height() - _DEFAULT_H) // 2,
-        )
+        scr_obj = QApplication.primaryScreen()
+        if scr_obj is not None:
+            screen = scr_obj.availableGeometry()
+            self.move(
+                (screen.width()  - _DEFAULT_W) // 2,
+                (screen.height() - _DEFAULT_H) // 2,
+            )
+        _metrics.ensure_started()
 
         self.on_text_command   = None
         self.on_rich_command   = None   # callable: (payload: dict) -> None (text + context + image)
@@ -7028,6 +7044,25 @@ class MainWindow(QMainWindow):
                     tmr.stop()
                 except Exception:
                     pass
+        try:
+            _metrics.stop()
+        except Exception:
+            pass
+        if getattr(self, "hud", None) is not None and getattr(self.hud, "_tmr", None) is not None:
+            try:
+                self.hud._tmr.stop()
+            except Exception:
+                pass
+        for ov_attr in ("_overlay", "_confirm_overlay", "_remote_overlay", "_customize_overlay"):
+            ov = getattr(self, ov_attr, None)
+            if ov is not None:
+                try:
+                    ov.hide()
+                    ov.close()
+                    ov.deleteLater()
+                except Exception:
+                    pass
+                setattr(self, ov_attr, None)
         if getattr(self, "_hotkey_mgr", None):
             try:
                 self._hotkey_mgr.stop()

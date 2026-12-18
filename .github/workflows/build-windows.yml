@@ -21,6 +21,7 @@ jobs:
   build-windows:
     name: Build Standalone EXE & Setup.exe (Windows)
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout Repository
@@ -39,9 +40,14 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller zstandard tqdm
 
-      - name: Run Cross-Platform Unit Tests
+      - name: Run Platform Unit Tests
+        timeout-minutes: 5
+        env:
+          PYTHONUNBUFFERED: "1"
+          QT_QPA_PLATFORM: "offscreen"
+          BT_DISABLE_BG_METRICS: "1"
         run: |
-          python -m unittest discover -s tests -v
+          python -u -m unittest discover -s tests -v
 
       - name: Compile Standalone Windows Application
         run: |

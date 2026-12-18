@@ -3,9 +3,13 @@ Anti-Paste Live Typing, Emergency Kill Switch, Risk Classifier, and Agent Loop.
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("BT_DISABLE_BG_METRICS", "1")
+
+import json
 import tempfile
 import threading
 import time
@@ -265,23 +269,33 @@ class TestTerminalAgentLoopAndUI(unittest.TestCase):
             )
 
             agent = TerminalAgent(kill_switch=ks, controller=ctrl, typer=typer)
-            # Mock AI plans + failing verify to assert 3-retry cap
-            with mock.patch.object(agent, "_plan_diagnostics", return_value=[f'"{sys.executable}" --version']), \
-                 mock.patch.object(agent, "_plan_fix", return_value={
-                     "resolved": False,
-                     "diagnosis": "Test failure",
-                     "command": "echo attempt",
-                     "explanation": "Trying fix",
-                     "rollback_note": "",
-                     "target_files": [],
-                     "verify_command": f'"{sys.executable}" --version',
-                 }), \
-                 mock.patch.object(agent, "_verify_outcome", return_value=(False, DiagnosticResult(False, "check", 1, "", "still failing", 5))):
-                out = agent.diagnose_and_fix("Fix persistent failure", cwd=tmp, max_retries=3)
-                self.assertFalse(out["ok"])
-                self.assertEqual(out["status"], "max_retries_reached")
-                self.assertEqual(out["attempts"], 3)
-                self.assertEqual(typer.type_command.call_count, 3)
+            # Mock AI plans + failing verify + passive env/context to assert 3-retry cap without touching host clipboard
+            fake_adapter = mock.MagicMock()
+            fake_adapter.detect_terminals.return_value = [{"id": "pwsh", "name": "PowerShell", "bin": "pwsh.exe"}]
+            fake_adapter.get_typing_diagnostics.return_value = {"ready": True, "backend": "win32_sendinput", "message": "ok", "setup_hint": ""}
+            fake_adapter.get_active_window.return_value = mock.Mock(display_label="PowerShell", title="PowerShell")
+            fake_adapter.get_clipboard_text.return_value = ""
+            from core.platform import set_platform_adapter
+            set_platform_adapter(fake_adapter)
+            try:
+                with mock.patch.object(agent, "_plan_diagnostics", return_value=[f'"{sys.executable}" --version']), \
+                     mock.patch.object(agent, "_plan_fix", return_value={
+                         "resolved": False,
+                         "diagnosis": "Test failure",
+                         "command": "echo attempt",
+                         "explanation": "Trying fix",
+                         "rollback_note": "",
+                         "target_files": [],
+                         "verify_command": f'"{sys.executable}" --version',
+                     }), \
+                     mock.patch.object(agent, "_verify_outcome", return_value=(False, DiagnosticResult(False, "check", 1, "", "still failing", 5))):
+                    out = agent.diagnose_and_fix("Fix persistent failure", cwd=tmp, max_retries=3)
+                    self.assertFalse(out["ok"])
+                    self.assertEqual(out["status"], "max_retries_reached")
+                    self.assertEqual(out["attempts"], 3)
+                    self.assertEqual(typer.type_command.call_count, 3)
+            finally:
+                set_platform_adapter(None)
 
     def test_terminal_action_discovery_and_hud_card_offscreen(self):
         from core.action_loader import discover_actions
@@ -306,6 +320,7 @@ class TestTerminalAgentLoopAndUI(unittest.TestCase):
         ))
         self.assertEqual(card._risk_badge.text(), "PRIVILEGED")
         self.assertIn("sudo systemctl restart bluetooth", card._cmd_lbl.text())
+        card.close()
         card.deleteLater()
         app.processEvents()
 

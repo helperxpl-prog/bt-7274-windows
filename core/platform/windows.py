@@ -75,7 +75,6 @@ class WindowsPlatformAdapter(PlatformAdapter):
         self._dnd_local_state: Optional[bool] = None
         self._nvml_lib = None
         self._nvml_failed = False
-        self._wmi_conn = None
         self._wmi_failed = False
 
     def _run(self, cmd: list[str], timeout: float = 5.0) -> tuple[bool, str]:
@@ -805,17 +804,30 @@ class WindowsPlatformAdapter(PlatformAdapter):
                     return float(entries[0].current)
         except Exception:
             pass
-        if not self._wmi_failed:
+        if not self._wmi_failed and sys.platform == "win32":
+            com_init = False
+            pythoncom_mod = None
             try:
-                if self._wmi_conn is None:
-                    import wmi  # type: ignore
-                    self._wmi_conn = wmi.WMI(namespace="root/wmi")
-                tz = self._wmi_conn.MSAcpi_ThermalZoneTemperature()
+                try:
+                    import pythoncom  # type: ignore
+                    pythoncom.CoInitialize()
+                    pythoncom_mod = pythoncom
+                    com_init = True
+                except Exception:
+                    pass
+                import wmi  # type: ignore
+                conn = wmi.WMI(namespace="root/wmi")
+                tz = conn.MSAcpi_ThermalZoneTemperature()
                 if tz:
                     return float((tz[0].CurrentTemperature / 10.0) - 273.15)
             except Exception:
                 self._wmi_failed = True
-                self._wmi_conn = None
+            finally:
+                if com_init and pythoncom_mod is not None:
+                    try:
+                        pythoncom_mod.CoUninitialize()
+                    except Exception:
+                        pass
         return None
 
     def _read_nvidia_gpu(self) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:

@@ -3,9 +3,13 @@ Cross-App Bridge, Tool Discovery, and HUD File Action Card workflows.
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("BT_DISABLE_BG_METRICS", "1")
+
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -288,28 +292,28 @@ class TestCrossAppBridgeToolsAndHUD(unittest.TestCase):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication
         import ui
-        from core.workspace_engine import FileActionEvent, emit_file_event
+        from core.workspace_engine import FileActionEvent
 
         app = QApplication.instance() or QApplication([])
-        w = ui.MainWindow(str(ROOT / "face.png"))
-        w.show()
-        emit_file_event(FileActionEvent(
-            file_path="/tmp/fake.docx",
+        card = ui.FileActionCard()
+        card.apply_event(FileActionEvent(
+            file_path="C:\\temp\\fake.docx" if os.name == "nt" else "/tmp/fake.docx",
             filename="fake.docx",
             action_kind="created",
             summary="Created fake.docx",
             backup_id="bak123",
         ))
-        app.processEvents()
-        self.assertTrue(w._file_action_card.isVisible())
-        self.assertEqual(w._file_action_card._name_lbl.text(), "fake.docx")
+        self.assertFalse(card.isHidden())
+        self.assertEqual(card._name_lbl.text(), "fake.docx")
 
         # Verify multiline dry-run ConfirmBanner renders scrollable QTextEdit cleanly
-        w._show_confirm_banner("Organize 2 file(s)", "- a.txt -> Documents/a.txt\n- b.py -> Code/b.py")
+        banner = ui.ConfirmBanner("Organize 2 file(s)", "- a.txt -> Documents/a.txt\n- b.py -> Code/b.py")
         app.processEvents()
-        self.assertIsNotNone(w._confirm_overlay)
-        w._hide_confirm_banner()
-        w.close()
+        self.assertEqual(banner.width(), 510)
+        banner.close()
+        banner.deleteLater()
+        card.close()
+        card.deleteLater()
         app.processEvents()
 
 

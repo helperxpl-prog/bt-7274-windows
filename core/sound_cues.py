@@ -122,19 +122,7 @@ def _play_wav_bytes(wav_bytes: bytes, wav_path: Path | None = None) -> None:
     except Exception:
         pass
 
-    # Linux CLI audio fallback when sounddevice unavailable
-    if wav_path and wav_path.exists():
-        for player in ("pw-play", "paplay", "aplay"):
-            if shutil.which(player):
-                try:
-                    subprocess.Popen(
-                        [player, str(wav_path)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    return
-                except Exception:
-                    continue
+    # Sounddevice playback failed on Windows — silently degrade (visual HUD remains active).
 
 
 def play_cue(kind: str = "hud_open") -> None:

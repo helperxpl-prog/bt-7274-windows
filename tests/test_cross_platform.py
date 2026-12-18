@@ -6,9 +6,13 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("BT_DISABLE_BG_METRICS", "1")
+
 import platform as std_platform
 import stat
-import sys
 import tempfile
 import types
 import unittest
@@ -321,11 +325,31 @@ class TestHotkeyProtocolsHealthAudio(unittest.TestCase):
         self.assertEqual(key, "space")
 
         mgr = GlobalHotkeyManager(on_trigger=lambda: None, chord=DEFAULT_GLOBAL_HOTKEY)
-        with mock.patch.object(mgr, "_start_windows", return_value=(True, "Alt+Shift+B: Global Windows hotkey active")):
+        # Exercise full Win32 loop (PeekMessageW + RegisterHotKey + MsgWaitForMultipleObjects + fast stop)
+        fake_user32 = mock.Mock()
+        fake_user32.PeekMessageW.return_value = 0
+        fake_user32.RegisterHotKey.return_value = 1
+        fake_user32.MsgWaitForMultipleObjects.return_value = 0
+        fake_user32.UnregisterHotKey.return_value = 1
+        fake_user32.PostThreadMessageW.return_value = 1
+        fake_kernel32 = mock.Mock()
+        fake_kernel32.GetCurrentThreadId.return_value = 4242
+        fake_windll = types.SimpleNamespace(user32=fake_user32, kernel32=fake_kernel32)
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _FakeMSG(ctypes.Structure):
+            _fields_ = [("message", ctypes.c_uint), ("wParam", ctypes.c_size_t)]
+
+        with mock.patch.object(ctypes, "windll", fake_windll, create=True), \
+             mock.patch.object(wt, "MSG", _FakeMSG, create=True):
             scope, detail = mgr.start()
-            self.assertEqual(scope, "global")
+            self.assertEqual(scope, "global", detail)
             self.assertIn("Windows", detail)
             mgr.stop()
+            fake_user32.PeekMessageW.assert_called()
+            fake_user32.RegisterHotKey.assert_called()
+            fake_user32.UnregisterHotKey.assert_called()
         with mock.patch.object(mgr, "_start_windows", return_value=(False, "Alt+Shift+B already claimed; in-app shortcut active")):
             scope, detail = mgr.start()
             self.assertEqual(scope, "window")

@@ -172,8 +172,8 @@ def pull_error_context(
                 adapter = get_platform_adapter()
                 if not win_title:
                     win_title = adapter.get_active_window().display_label
-                # Avoid reading huge clipboard dumps unless concise
-                clip = adapter.get_selected_text(fallback_to_clipboard=True)
+                # Passive clipboard inspection only (never synthesize Ctrl+C in background diagnostics)
+                clip = adapter.get_clipboard_text()
                 if clip:
                     selected_or_clip = clip[:3500]
             except Exception:
