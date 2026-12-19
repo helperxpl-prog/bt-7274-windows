@@ -703,7 +703,7 @@ def save_global_hotkey(chord: str) -> None:
 
 
 def get_voice_output_enabled() -> bool:
-    return bool(load_api_keys().get("voice_output_enabled", True))
+    return bool(load_api_keys().get("voice_output_enabled", False))
 
 
 def save_voice_output_enabled(enabled: bool) -> None:
@@ -734,8 +734,8 @@ DEFAULT_KILL_HOTKEY = "Ctrl+Shift+X"
 def get_terminal_config() -> dict:
     cfg = load_api_keys().get("terminal_config")
     cfg = cfg if isinstance(cfg, dict) else {}
-    min_ms = max(5, min(200, int(cfg.get("char_delay_min_ms", 20))))
-    max_ms = max(min_ms, min(250, int(cfg.get("char_delay_max_ms", 35))))
+    min_ms = max(5, min(200, int(cfg.get("char_delay_min_ms", 15))))
+    max_ms = max(min_ms, min(250, int(cfg.get("char_delay_max_ms", 25))))
     enter_mode = str(cfg.get("tier2_enter_mode", "hold") or "hold").strip().lower()
     if enter_mode not in ("hold", "countdown"):
         enter_mode = "hold"
@@ -743,6 +743,10 @@ def get_terminal_config() -> dict:
         countdown = float(cfg.get("countdown_seconds", 2.0))
     except (TypeError, ValueError):
         countdown = 2.0
+    try:
+        settle_ms = max(80, min(1000, int(cfg.get("capture_settle_ms", 220))))
+    except (TypeError, ValueError):
+        settle_ms = 220
     return {
         "preferred_terminal": str(cfg.get("preferred_terminal", "") or "").strip(),
         "char_delay_min_ms": min_ms,
@@ -750,6 +754,8 @@ def get_terminal_config() -> dict:
         "tier2_enter_mode": enter_mode,
         "countdown_seconds": max(1.0, min(10.0, countdown)),
         "kill_hotkey": str(cfg.get("kill_hotkey", DEFAULT_KILL_HOTKEY) or DEFAULT_KILL_HOTKEY).strip(),
+        "capture_settle_ms": settle_ms,
+        "code_safe_indent": bool(cfg.get("code_safe_indent", False)),
         "max_retries": max(1, min(5, int(cfg.get("max_retries", 3)))),
     }
 

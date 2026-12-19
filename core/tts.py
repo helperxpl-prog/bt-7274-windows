@@ -610,7 +610,7 @@ def probe_tts_status(config: dict | None = None) -> tuple[str, str, str]:
     """Return (engine_id, health_state, summary) without synthesizing audio."""
     cfg = config or {}
     eng = str(cfg.get("tts_engine", "gemini_live") or "gemini_live").strip().lower()
-    if not cfg.get("voice_output_enabled", True):
+    if not cfg.get("voice_output_enabled", False):
         return eng, "disabled", "Voice muted (text-only mode)"
     if eng == "gemini_live":
         return eng, "online", "Gemini Live audio stream"

@@ -43,6 +43,23 @@ def _clean_code(text: str) -> str:
     return text.strip()
 
 
+def _default_output_dir() -> Path:
+    try:
+        from memory.config_manager import get_workspace_output_dir
+        d = Path(get_workspace_output_dir())
+    except Exception:
+        d = Path.home() / "Documents" / "BT-7274"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _sanitize_filename(name: str) -> str:
+    """Strip characters forbidden across Windows/macOS/Linux filenames and trailing dots/spaces."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (name or ""))
+    cleaned = cleaned.rstrip(". ")
+    return cleaned or "bt_code"
+
+
 def _resolve_save_path(output_path: str, language: str) -> Path:
     ext_map = {
         "python": ".py", "py": ".py",
@@ -53,11 +70,24 @@ def _resolve_save_path(output_path: str, language: str) -> Path:
         "bash": ".sh", "shell": ".sh", "powershell": ".ps1",
         "sql": ".sql", "json": ".json", "rust": ".rs", "go": ".go",
     }
-    if output_path:
-        p = Path(output_path)
-        return p if p.is_absolute() else DESKTOP / p
     ext = ext_map.get((language or "python").lower(), ".py")
-    return DESKTOP / f"bt_code{ext}"
+    base_dir = _default_output_dir()
+    raw = (output_path or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        # Preserve drive/root while sanitizing each path component name.
+        parts = list(p.parts)
+        if p.is_absolute():
+            root_parts = parts[:1]
+            tail_parts = [_sanitize_filename(part) for part in parts[1:]]
+            sanitized = Path(*root_parts, *tail_parts) if tail_parts else Path(*root_parts)
+        else:
+            tail_parts = [_sanitize_filename(part) for part in parts if part not in ("", ".")]
+            sanitized = base_dir.joinpath(*tail_parts) if tail_parts else (base_dir / f"bt_code{ext}")
+        if not sanitized.suffix:
+            sanitized = sanitized.with_suffix(ext)
+        return sanitized
+    return base_dir / f"bt_code{ext}"
 
 
 def _read_file(file_path: str) -> tuple[str, str]:
@@ -72,13 +102,29 @@ def _read_file(file_path: str) -> tuple[str, str]:
         return "", f"Could not read file: {e}"
 
 
-def _save_file(path: Path, content: str) -> str:
+def _save_file(path: Path, content: str, action_kind: str = "created") -> tuple[bool, str]:
+    normalized = (content or "").replace("\r\n", "\n").replace("\r", "\n")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        return f"Saved to: {path}"
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(normalized)
+        if not path.exists():
+            return False, f"Write failed: file does not exist after saving: {path}"
+        if normalized and path.stat().st_size == 0:
+            return False, f"Write failed: saved file is empty: {path}"
+        try:
+            from core.workspace_engine import FileActionEvent, emit_file_event
+            emit_file_event(FileActionEvent(
+                file_path=str(path),
+                filename=path.name,
+                action_kind=action_kind,
+                summary=f"Saved {len(normalized.splitlines())} lines ({path.stat().st_size} bytes).",
+            ))
+        except Exception:
+            pass
+        return True, f"Saved to: {path}"
     except Exception as e:
-        return f"Could not save: {e}"
+        return False, f"Could not save to {path}: {e}"
 
 
 def _preview(code: str, lines: int = 10) -> str:
@@ -161,11 +207,14 @@ def _detect_intent(description: str, file_path: str, code: str) -> str:
         return "explain"
     return "write"
 
-def _write(description: str, language: str, output_path: str, player=None) -> tuple[str, Path]:
-    lang  = language or "python"
-    model = _get_gemini()
+def _write(description: str, language: str, output_path: str, player=None, raw_code: str = "") -> tuple[str, Path]:
+    lang = language or "python"
+    if raw_code and raw_code.strip():
+        code = _clean_code(raw_code)
+    else:
+        model = _get_gemini()
 
-    prompt = f"""You are an expert {lang} developer.
+        prompt = f"""You are an expert {lang} developer.
 Write clean, working, well-commented {lang} code for the description below.
 
 Rules:
@@ -178,10 +227,24 @@ Description: {description}
 
 Code:"""
 
-    response = model.generate_content(prompt)
-    code     = _clean_code(response.text)
-    path     = _resolve_save_path(output_path, lang)
-    _save_file(path, code)
+        response = model.generate_content(prompt)
+        code = _clean_code(response.text)
+    path = _resolve_save_path(output_path, lang)
+    ok, status = _save_file(path, code, action_kind="created")
+    if not ok:
+        raise OSError(status)
+    if not (raw_code and raw_code.strip()):
+        try:
+            from core.intent_router import verify_code_syntax
+            syn_ok, syn_err = verify_code_syntax(path)
+            if not syn_ok:
+                fixed = _fix_code(code, syn_err, description)
+                if fixed:
+                    ok2, status2 = _save_file(path, fixed, action_kind="edited")
+                    if ok2:
+                        code = fixed
+        except Exception:
+            pass
     return code, path
 
 
@@ -281,7 +344,9 @@ def _build(description, language, output_path, args, timeout, speak=None, player
 
         try:
             code = _fix_code(code, last_output, description)
-            _save_file(path, code)
+            ok_fix, status_fix = _save_file(path, code, action_kind="edited")
+            if not ok_fix:
+                raise OSError(status_fix)
         except Exception as e:
             msg = f"Could not fix code on attempt {attempt}: {e}"
             if speak: speak(msg)
@@ -294,17 +359,17 @@ def _build(description, language, output_path, args, timeout, speak=None, player
     if speak: speak(msg)
     return f"{msg}\n\nLast code saved to: {path}"
 
-def _write_action(description, language, output_path, player) -> str:
-    if not description:
+def _write_action(description, language, output_path, player, raw_code: str = "") -> str:
+    if not description and not (raw_code and raw_code.strip()):
         return "Please describe what you want me to write, sir."
     if player:
         player.write_log("[Code] Writing code...")
     try:
-        code, path = _write(description, language, output_path, player)
+        code, path = _write(description, language, output_path, player, raw_code=raw_code)
         print(f"[Code] ✅ Written: {path}")
         return f"Code written. Saved to: {path}\n\nPreview:\n{_preview(code)}"
     except Exception as e:
-        return f"Could not generate code: {e}"
+        return f"Could not save code: {e}"
 
 
 def _edit_action(file_path, instruction, player) -> str:
@@ -338,7 +403,9 @@ Updated code:"""
     except Exception as e:
         return f"Could not edit code: {e}"
 
-    status = _save_file(Path(file_path), edited)
+    ok_ed, status = _save_file(Path(file_path), edited, action_kind="edited")
+    if not ok_ed:
+        return status
     print(f"[Code] ✅ Edited: {file_path}")
     return f"File edited. {status}\n\nPreview:\n{_preview(edited)}"
 
@@ -554,7 +621,7 @@ def code_helper(
         print(f"[Code] 🤖 Auto-detected: {action}")
 
     if action == "write":
-        return _write_action(description, language, output_path, player)
+        return _write_action(description, language, output_path, player, raw_code=code)
 
     elif action == "edit":
         return _edit_action(
@@ -611,7 +678,7 @@ TOOL = {
             },
             "code": {
                 "type": "STRING",
-                "description": "Raw code string for explain"
+                "description": "Raw code string to save directly (write) or analyze (explain/optimize)"
             },
             "args": {
                 "type": "STRING",

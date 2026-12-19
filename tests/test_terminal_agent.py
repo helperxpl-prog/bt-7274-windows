@@ -202,7 +202,7 @@ class TestLiveTyperAndKillSwitch(unittest.TestCase):
         self.assertEqual(res.status, "aborted")
         self.assertEqual(res.chars_typed, 5)
         fake_adapter.release_modifiers.assert_called()
-        self.assertTrue(any("Execution aborted by Pilot" in m for m in logs))
+        self.assertTrue(any("Typing stopped (Esc x2)" in m for m in logs))
 
     def test_tier2_countdown_completes_when_uninterrupted(self):
         from core.kill_switch import KillSwitch

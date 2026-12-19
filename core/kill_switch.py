@@ -25,7 +25,7 @@ from typing import Callable, Optional
 log = logging.getLogger("bt7274.kill_switch")
 
 DEFAULT_KILL_HOTKEY = "Ctrl+Shift+X"
-DOUBLE_ESC_WINDOW_S = 0.45
+DOUBLE_ESC_WINDOW_S = 0.50
 
 
 class KillSwitch:
@@ -159,7 +159,10 @@ class KillSwitch:
                 log.debug("Abort callback error: %s", exc)
 
         if not already:
-            self._emit_log(f"Execution aborted by Pilot ({clean_reason}).")
+            if "esc" in clean_reason.lower():
+                self._emit_log("Typing stopped (Esc x2)")
+            else:
+                self._emit_log(f"Execution aborted by Pilot ({clean_reason}).")
 
     def update_hotkey(self, new_chord: str) -> str:
         self._kill_hotkey = (new_chord or DEFAULT_KILL_HOTKEY).strip()
@@ -233,7 +236,7 @@ class KillSwitch:
                     prev_chord = chord_down
             except Exception:
                 pass
-            self._listener_stop.wait(0.025)
+            self._listener_stop.wait(0.010)
 
 
 _KILL_SWITCH_SINGLETON: Optional[KillSwitch] = None

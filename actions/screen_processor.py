@@ -21,7 +21,7 @@ from core.platform import get_platform_adapter
 
 try:
     import cv2
-    _CV2 = True
+    _CV2 = hasattr(cv2, "VideoCapture")
 except ImportError:
     _CV2 = False
 
@@ -138,11 +138,18 @@ def _get_camera_index() -> int:
 
 def _capture_camera() -> tuple[bytes, str]:
     if not _CV2:
-        raise RuntimeError("OpenCV (cv2) is not installed. Run: pip install opencv-python")
+        raise RuntimeError("OpenCV (cv2) is missing or broken. Install: pip install opencv-contrib-python")
 
     index   = _get_camera_index()
-    backend = _cv2_backend()
-    cap     = cv2.VideoCapture(index, backend)
+    cap     = None
+    try:
+        from core.camera_devices import open_camera
+        cap, _ = open_camera(index, width=640, height=480, fps=30)
+    except Exception:
+        cap = None
+    if cap is None:
+        backend = _cv2_backend()
+        cap     = cv2.VideoCapture(index, backend)
 
     if not cap.isOpened():
         raise RuntimeError(f"Camera index {index} could not be opened.")

@@ -103,18 +103,77 @@ def get_context_tag() -> str:
 
 _LAST_EXTERNAL_CTX: Optional[Dict] = None
 
+_TERMINAL_IDENTIFIERS = (
+    "konsole", "wt.exe", "windowsterminal", "windows terminal", "powershell",
+    "pwsh", "cmd.exe", "kitty", "alacritty", "gnome-terminal", "xfce4-terminal",
+    "xterm", "wezterm", "terminal.app", "iterm", "warp", "terminator",
+)
+
+
+def is_self_window(win, ignore_titles: tuple[str, ...] = ("bt-7274", "srs //")) -> bool:
+    """Return True if `win` belongs to BT-7274 itself (checked by PID and title/class)."""
+    import os
+    if win is None:
+        return False
+    try:
+        if int(getattr(win, "pid", 0) or 0) == os.getpid():
+            return True
+    except Exception:
+        pass
+    title_l = (getattr(win, "title", "") or "").lower()
+    cls_l = (getattr(win, "class_name", "") or "").lower()
+    return any(tok in title_l or tok in cls_l for tok in ignore_titles)
+
+
+def is_terminal_window(win) -> bool:
+    """Detect whether `win` (or dict context) is a terminal emulator / shell window."""
+    if win is None:
+        return False
+    if isinstance(win, dict):
+        hay = " ".join(str(win.get(k) or "") for k in ("title", "app_name", "class_name")).lower()
+    else:
+        hay = " ".join(str(getattr(win, k, "") or "") for k in ("title", "app_name", "class_name")).lower()
+    return any(tok in hay for tok in _TERMINAL_IDENTIFIERS)
+
+
+def _read_selected_text_safely(adapter) -> str:
+    """Read selected text without permanently clobbering the user's clipboard."""
+    saved_clip = None
+    try:
+        saved_clip = adapter.get_clipboard_text()
+    except Exception:
+        saved_clip = None
+    selected = ""
+    try:
+        selected = adapter.get_selected_text(fallback_to_clipboard=False)
+    except Exception:
+        selected = ""
+    if not selected:
+        try:
+            selected = saved_clip if saved_clip is not None else adapter.get_clipboard_text()
+        except Exception:
+            selected = ""
+    else:
+        # Restore prior clipboard only if a probe altered it
+        if saved_clip is not None:
+            try:
+                cur_clip = adapter.get_clipboard_text()
+                if cur_clip != saved_clip:
+                    adapter.set_clipboard_text(saved_clip)
+            except Exception:
+                pass
+    return (selected or "").strip()
+
 
 def snapshot_external_context(ignore_titles: tuple[str, ...] = ("bt-7274", "srs //")) -> Dict:
     """
-    Capture the current active window + highlighted/clipboard text.
-    If the currently focused window is BT-7274 itself, returns the last
-    recorded external window context combined with current clipboard/selection.
+    Capture the current active external window + highlighted/clipboard text.
+    Never returns BT-7274's own window (checked by PID and title/class).
     """
     global _LAST_EXTERNAL_CTX
     adapter = get_platform_adapter()
     win = adapter.get_active_window()
-    title_l = (win.title or "").lower()
-    is_self = any(tok in title_l for tok in ignore_titles)
+    is_self = is_self_window(win, ignore_titles=ignore_titles)
 
     if not is_self and (win.title or win.app_name):
         _LAST_EXTERNAL_CTX = {
@@ -132,12 +191,7 @@ def snapshot_external_context(ignore_titles: tuple[str, ...] = ("bt-7274", "srs 
         "display_label": "Desktop" if is_self else win.display_label,
     })
 
-    selected = ""
-    try:
-        selected = adapter.get_selected_text(fallback_to_clipboard=True)
-    except Exception:
-        pass
-    base["text"] = (selected or "").strip()
+    base["text"] = _read_selected_text_safely(adapter)
     base["captured_at"] = time.time()
     return base
 
@@ -152,8 +206,7 @@ def update_external_context_cache(ignore_titles: tuple[str, ...] = ("bt-7274", "
     global _LAST_EXTERNAL_CTX
     try:
         win = get_platform_adapter().get_active_window()
-        title_l = (win.title or "").lower()
-        if (win.title or win.app_name) and not any(tok in title_l for tok in ignore_titles):
+        if (win.title or win.app_name) and not is_self_window(win, ignore_titles=ignore_titles):
             _LAST_EXTERNAL_CTX = {
                 "title": win.title,
                 "app_name": win.app_name,

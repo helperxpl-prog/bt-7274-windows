@@ -766,6 +766,18 @@ class WindowsPlatformAdapter(PlatformAdapter):
 
     # ── Screen Capture ────────────────────────────────────────────────────────
 
+    def set_window_exclude_from_capture(self, window_handle: int, exclude: bool = True) -> bool:
+        """Apply Win32 WDA_EXCLUDEFROMCAPTURE (Win10 2004+) so BT-7274 never appears in screenshots."""
+        if sys.platform != "win32" or not window_handle:
+            return False
+        try:
+            u32 = self._user32()
+            affinity = 0x00000011 if exclude else 0x00000000
+            return bool(u32.SetWindowDisplayAffinity(int(window_handle), affinity))
+        except Exception as exc:
+            log.debug("SetWindowDisplayAffinity unavailable: %s", exc)
+            return False
+
     def capture_screen(
         self,
         mode: str = "fullscreen",
@@ -773,22 +785,28 @@ class WindowsPlatformAdapter(PlatformAdapter):
     ) -> tuple[bytes, str]:
         m = (mode or "fullscreen").strip().lower()
         bbox = None
-        if m == "active":
+        mon_pt: Optional[tuple[int, int]] = None
+        if sys.platform == "win32":
             try:
                 from ctypes import wintypes
                 u32 = self._user32()
-                hwnd = u32.GetForegroundWindow()
-                if hwnd:
-                    rect = wintypes.RECT()
-                    if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                        w = rect.right - rect.left
-                        h = rect.bottom - rect.top
-                        if w > 50 and h > 50:
-                            bbox = (rect.left, rect.top, w, h)
+                if m == "active":
+                    hwnd = u32.GetForegroundWindow()
+                    if hwnd:
+                        rect = wintypes.RECT()
+                        if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                            w = rect.right - rect.left
+                            h = rect.bottom - rect.top
+                            if w > 50 and h > 50:
+                                bbox = (rect.left, rect.top, w, h)
+                else:
+                    pt = wintypes.POINT()
+                    if u32.GetCursorPos(ctypes.byref(pt)):
+                        mon_pt = (int(pt.x), int(pt.y))
             except Exception:
                 bbox = None
 
-        img_bytes, mime = self._capture_mss(bbox=bbox)
+        img_bytes, mime = self._capture_mss(bbox=bbox, monitor_at_point=mon_pt)
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(img_bytes)

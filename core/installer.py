@@ -27,7 +27,7 @@ _CORE: list[tuple[str, str]] = [
     ("pyperclip",          "pyperclip"),
     ("pygetwindow",        "pygetwindow"),
     ("mss",                "mss"),
-    ("cv2",                "opencv-python"),
+    ("cv2",                "opencv-contrib-python"),
     ("soundfile",          "soundfile"),
     ("miniaudio",          "miniaudio"),
     ("send2trash",         "send2trash"),

@@ -213,8 +213,22 @@ def handle_type_into_active_app(parameters: dict, player=None, speak=None) -> st
     p = parameters or {}
     txt = str(p.get("text") or "")
     target_app = str(p.get("target_app") or "").strip()
-    press_enter = bool(p.get("press_enter", False))
-    return _json_out(_bridge_type(txt, target_app=target_app, press_enter=press_enter))
+    allow_execute = bool(p.get("allow_execute", False))
+    press_enter = bool(p.get("press_enter", False)) and allow_execute
+    code_safe_indent = bool(p.get("code_safe_indent", False))
+    hide_cb = getattr(player, "hide_for_external_action", None) if player is not None else None
+    restore_cb = getattr(player, "restore_after_external_action", None) if player is not None else None
+    status_cb = getattr(player, "show_status_toast", None) if player is not None else None
+    return _json_out(_bridge_type(
+        txt,
+        target_app=target_app,
+        press_enter=press_enter,
+        allow_execute=allow_execute,
+        code_safe_indent=code_safe_indent,
+        on_hide_hud=hide_cb,
+        on_restore_hud=restore_cb,
+        on_status=status_cb,
+    ))
 
 
 TOOLS = [
@@ -389,7 +403,7 @@ TOOLS = [
     },
     {
         "name": "open_in_default_app",
-        "description": "Open a file in the Windows default application or reveal it in File Explorer.",
+        "description": "Open a file in the OS default application (xdg-open/startfile/open) or reveal it in Dolphin/Explorer/Finder.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -403,16 +417,19 @@ TOOLS = [
     {
         "name": "type_into_active_app",
         "description": (
-            "When the user is editing in a web app (Google Docs, Google Slides, Notion, Gmail, Discord) "
-            "or text field without a local file, type text cleanly character-by-character using LiveTyper "
-            "(never clipboard) with double-Esc Kill Switch active."
+            "Whenever the user asks to type text or code directly into the active/focused window "
+            "(editor, Notepad, VS Code, terminal, Google Docs, Notion, Gmail, Discord), type it "
+            "character-by-character using LiveTyper (never clipboard-paste, never refuse) with "
+            "double-Esc Kill Switch active."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "text": {"type": "STRING", "description": "Content to type cleanly character-by-character into the focused app."},
                 "target_app": {"type": "STRING", "description": "Optional window/app title hint to focus before typing."},
-                "press_enter": {"type": "BOOLEAN", "description": "Press Enter after typing."},
+                "allow_execute": {"type": "BOOLEAN", "description": "Default false (strict no-auto-execute: strips trailing CR/LF and never presses final Enter). Only set true if the user explicitly asked to run/execute/press Enter."},
+                "press_enter": {"type": "BOOLEAN", "description": "Press Enter after typing (only honored when allow_execute is true)."},
+                "code_safe_indent": {"type": "BOOLEAN", "description": "Trim duplicate leading indentation when typing multi-line code into auto-indenting IDEs (VS Code, PyCharm, Antigravity)."},
             },
             "required": ["text"],
         },

@@ -7,7 +7,7 @@
     "user_name": "Pilot",
     "voice_name": "Charon",
     "tts_engine": "gemini_live",
-    "voice_output_enabled": true,
+    "voice_output_enabled": false,
     "sound_cues_enabled": true,
     "hud_style": "face",
     "protocol_mode": 1,

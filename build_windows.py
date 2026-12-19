@@ -141,7 +141,7 @@ def build_with_nuitka() -> bool:
         "--enable-plugin=pyqt6",
         "--noinclude-pytest-mode=nofollow",
         "--noinclude-unittest-mode=nofollow",
-        "--nofollow-import-to=docx,matplotlib,cv2,mediapipe,playwright,sounddevice,scipy,torch,PIL",
+        "--nofollow-import-to=playwright,scipy,torch",
         "--follow-imports",
         str(ROOT_DIR / "main.py"),
     ]
@@ -212,6 +212,9 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.workspace_safety",
         "--hidden-import=core.workspace_engine",
         "--hidden-import=core.cross_app_bridge",
+        "--hidden-import=core.memory_engine",
+        "--hidden-import=core.intent_router",
+        "--hidden-import=sqlite3",
         "--hidden-import=actions.terminal_agent",
         "--hidden-import=actions.workspace_tools",
         "--hidden-import=docx",
@@ -229,7 +232,8 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=win32con",
         "--hidden-import=win32api",
         "--hidden-import=pythoncom",
-        "--collect-data=mediapipe",
+        "--collect-all=cv2",
+        "--collect-all=mediapipe",
     ]
 
     # Collect httpx completely for google-genai fallback HTTP client; only collect
@@ -272,19 +276,37 @@ def build_with_pyinstaller() -> bool:
 
 
 def sanitize_distribution():
-    """Ensure no raw .py files or secrets leaked into the distribution."""
+    """Ensure no exposed top-level app .py files or secrets leaked into the distribution.
+
+    IMPORTANT: Never delete .py files inside PyInstaller's ``_internal/`` directory!
+    Packages like ``cv2`` (``__init__.py``, ``config.py``, ``config-3.py``,
+    ``load_config_py3.py``), ``aiohttp``, and ``mediapipe`` require their runtime
+    ``.py`` files on disk inside ``_internal/``; removing them turns ``cv2`` into an
+    empty namespace package lacking ``VideoCapture``.
+    """
     log("Verifying distribution hygiene...")
+    internal_dir = (APP_DIST / "_internal").resolve()
     leaked_py = []
-    # Check that root files and core/actions/plugins don't contain raw .py files in dist
     for p in APP_DIST.rglob("*.py"):
-        # We allow nothing except potential empty drop-ins if specified
-        leaked_py.append(p)
+        try:
+            p.resolve().relative_to(internal_dir)
+            continue
+        except ValueError:
+            leaked_py.append(p)
 
     for p in leaked_py:
         try:
             p.unlink()
         except OSError:
             pass
+
+    for req_rel in (
+        Path("_internal") / "cv2" / "__init__.py",
+        Path("_internal") / "cv2" / "config.py",
+    ):
+        req_path = APP_DIST / req_rel
+        if internal_dir.exists() and not req_path.exists():
+            log(f"WARNING: Required OpenCV runtime file missing: {req_path}")
 
     for secret_name in ("api_keys.json", "secrets.enc", ".keystore", "long_term.json"):
         for leaked in APP_DIST.rglob(secret_name):

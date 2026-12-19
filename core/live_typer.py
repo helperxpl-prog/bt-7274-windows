@@ -56,11 +56,11 @@ class LiveTyper:
         try:
             from memory.config_manager import get_terminal_config
             cfg = get_terminal_config()
-            lo = int(cfg.get("char_delay_min_ms", 20))
-            hi = max(lo, int(cfg.get("char_delay_max_ms", 35)))
+            lo = int(cfg.get("char_delay_min_ms", 15))
+            hi = max(lo, int(cfg.get("char_delay_max_ms", 25)))
             return lo, hi
         except Exception:
-            return 20, 35
+            return 15, 25
 
     def approve_enter_now(self, focus_terminal: bool = True, preferred_terminal: str = "") -> bool:
         """Called when the user clicks 'Approve / Enter' on the HUD (refocuses terminal first)."""
@@ -113,6 +113,12 @@ class LiveTyper:
         for idx, ch in enumerate(text):
             if self._ks.is_triggered():
                 adapter.release_modifiers()
+                reason = self._ks.last_reason or ""
+                msg = (
+                    "Typing stopped (Esc x2)"
+                    if "esc" in reason.lower()
+                    else f"Execution aborted by Pilot after {idx}/{total} characters."
+                )
                 return LiveTypeResult(
                     ok=False,
                     status="aborted",
@@ -120,7 +126,7 @@ class LiveTyper:
                     chars_typed=idx,
                     total_chars=total,
                     enter_sent=False,
-                    message=f"Execution aborted by Pilot after {idx}/{total} characters.",
+                    message=msg,
                 )
 
             res = adapter.type_char(ch)
@@ -149,6 +155,12 @@ class LiveTyper:
                 delay_s = random.uniform(lo_ms, hi_ms) / 1000.0
                 if self._ks.wait_abortable(delay_s):
                     adapter.release_modifiers()
+                    reason = self._ks.last_reason or ""
+                    msg = (
+                        "Typing stopped (Esc x2)"
+                        if "esc" in reason.lower()
+                        else f"Execution aborted by Pilot after {idx + 1}/{total} characters."
+                    )
                     return LiveTypeResult(
                         ok=False,
                         status="aborted",
@@ -156,7 +168,7 @@ class LiveTyper:
                         chars_typed=idx + 1,
                         total_chars=total,
                         enter_sent=False,
-                        message=f"Execution aborted by Pilot after {idx + 1}/{total} characters.",
+                        message=msg,
                     )
 
         return LiveTypeResult(
@@ -173,14 +185,52 @@ class LiveTyper:
         text: str,
         *,
         press_enter: bool = False,
+        allow_execute: bool = False,
+        target_is_terminal: bool = False,
+        code_safe_indent: bool = False,
         char_delay_ms: Optional[tuple[int, int]] = None,
         on_progress: Optional[Callable[[int, int, str], None]] = None,
         on_phase: Optional[Callable[[str, dict], None]] = None,
     ) -> LiveTypeResult:
-        """Live-type multi-line prose/content into web apps or text fields (zero clipboard)."""
-        clean = (text or "").replace("\r\n", "\n")
+        """Live-type multi-line prose/code into editors, terminals, or web apps (zero clipboard).
+
+        Strict No-Auto-Execute Rule:
+        - When `allow_execute=False` (the default), trailing ``\\r``/``\\n`` are ALWAYS stripped
+          and the final Enter key is NEVER sent.
+        - When `target_is_terminal=True` and `allow_execute=False`, embedded newlines are
+          collapsed to `` ; `` so partial commands can never silently execute.
+        - When `code_safe_indent=True`, leading indentation that an auto-indenting IDE would
+          already insert after Enter is trimmed so multi-line code is not double-indented.
+        """
+        clean = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+        if not allow_execute:
+            clean = clean.rstrip("\r\n")
+            if target_is_terminal and "\n" in clean:
+                lines = [ln.strip() for ln in clean.split("\n") if ln.strip()]
+                clean = " ; ".join(lines)
         if not clean:
             return LiveTypeResult(ok=False, status="error", command="", message="Empty text.")
+
+        if code_safe_indent and "\n" in clean and not target_is_terminal:
+            out_lines: list[str] = []
+            prev_indent = ""
+            for i, ln in enumerate(clean.split("\n")):
+                if i == 0:
+                    out_lines.append(ln)
+                    prev_indent = ln[: len(ln) - len(ln.lstrip(" \t"))] if ln.strip() else prev_indent
+                    continue
+                cur_indent = ln[: len(ln) - len(ln.lstrip(" \t"))]
+                if ln.strip():
+                    # Editor carries over prev_indent after Enter; only type extra indent delta
+                    if prev_indent and cur_indent.startswith(prev_indent):
+                        out_lines.append(ln[len(prev_indent):])
+                    else:
+                        out_lines.append(ln)
+                    prev_indent = cur_indent
+                else:
+                    out_lines.append("")
+            clean = "\n".join(out_lines)
+
         lo, hi = char_delay_ms if char_delay_ms else self._delay_bounds_ms()
         res = self._stream_characters(
             clean, lo_ms=max(1, int(lo)), hi_ms=max(int(lo), int(hi)),
@@ -189,7 +239,7 @@ class LiveTyper:
         if not res.ok:
             return res
         enter_sent = False
-        if press_enter and not self._ks.is_triggered():
+        if allow_execute and press_enter and not self._ks.is_triggered():
             ent = get_platform_adapter().type_char("\n")
             enter_sent = bool(ent.ok)
         res.status = "completed"

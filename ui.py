@@ -31,8 +31,9 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMenu, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
-    QStackedWidget, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
+    QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
+    QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QSystemTrayIcon, QTextEdit, QVBoxLayout,
+    QWidget, QProgressBar,
 )
 
 try:
@@ -3329,6 +3330,7 @@ class CustomizeOverlay(QWidget):
             ("◈ FOCUS && HOTKEY", 3),
             ("◈ SENSORS", 4),
             ("◈ SYSTEM", 5),
+            ("◈ MEMORY", 6),
         ]
         for label, idx in tabs_def:
             tb = QPushButton(label)
@@ -3361,6 +3363,7 @@ class CustomizeOverlay(QWidget):
         self._build_tab_protocols()
         self._build_tab_sensors()
         self._build_tab_subsystems()
+        self._build_tab_memory()
 
         self._switch_tab(0)
 
@@ -4046,11 +4049,21 @@ class CustomizeOverlay(QWidget):
         t1_row.addWidget(self._term_pref_input, 1)
 
         t1_row.addWidget(self._lbl("Delay (ms):", 7))
-        self._term_min_spin = _spin(tcfg.get("char_delay_min_ms", 20), 5, 200, "ms")
-        self._term_max_spin = _spin(tcfg.get("char_delay_max_ms", 35), 5, 250, "ms")
+        self._term_min_spin = _spin(tcfg.get("char_delay_min_ms", 15), 5, 200, "ms")
+        self._term_max_spin = _spin(tcfg.get("char_delay_max_ms", 25), 5, 250, "ms")
         t1_row.addWidget(self._term_min_spin)
         t1_row.addWidget(self._term_max_spin)
         lay.addLayout(t1_row)
+
+        t1b_row = QHBoxLayout(); t1b_row.setSpacing(8)
+        self._code_indent_chk = QCheckBox("Code-safe auto-indent (prevent IDE double-indent)")
+        self._code_indent_chk.setChecked(bool(tcfg.get("code_safe_indent", False)))
+        self._code_indent_chk.setStyleSheet("color: #88c0d0; font-size: 9px; background: transparent;")
+        t1b_row.addWidget(self._code_indent_chk, 1)
+        t1b_row.addWidget(self._lbl("Capture Settle:", 7))
+        self._cap_settle_spin = _spin(tcfg.get("capture_settle_ms", 220), 80, 1000, "ms")
+        t1b_row.addWidget(self._cap_settle_spin)
+        lay.addLayout(t1b_row)
 
         t2_row = QHBoxLayout(); t2_row.setSpacing(6)
         t2_row.addWidget(self._lbl("Tier 2 Enter Policy:", 7))
@@ -4370,6 +4383,176 @@ class CustomizeOverlay(QWidget):
         lay.addStretch()
         self._stack.addWidget(page)
 
+    def _build_tab_memory(self):
+        page = QWidget(); page.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(page); lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(8)
+
+        lay.addWidget(self._lbl("SEAMLESS STRUCTURED MEMORY (SQLITE + FTS5)", 9, color="#00e5ff"))
+        filter_row = QHBoxLayout(); filter_row.setSpacing(6)
+        self._mem_search = QLineEdit()
+        self._mem_search.setPlaceholderText("Search memories...")
+        self._mem_search.setFixedHeight(26)
+        self._mem_search.setStyleSheet(self._input_style())
+        self._mem_search.textChanged.connect(self._refresh_memory_list)
+        filter_row.addWidget(self._mem_search, 1)
+
+        self._mem_cat_filter = QComboBox()
+        self._mem_cat_filter.setFixedHeight(26)
+        self._mem_cat_filter.setStyleSheet(self._input_style())
+        for label, pfx in (
+            ("All", ""),
+            ("Profile", "profile/"),
+            ("Preferences", "preferences/"),
+            ("Projects", "projects/"),
+            ("Setup", "setup/"),
+            ("Topics", "topics/"),
+            ("Rules", "rules/"),
+        ):
+            self._mem_cat_filter.addItem(label, pfx)
+        self._mem_cat_filter.currentIndexChanged.connect(self._refresh_memory_list)
+        filter_row.addWidget(self._mem_cat_filter)
+
+        self._mem_wipe_armed = False
+        self._mem_wipe_btn = QPushButton("Wipe All")
+        self._mem_wipe_btn.setFixedHeight(26)
+        self._mem_wipe_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._mem_wipe_btn.setStyleSheet("QPushButton { background: rgba(255,51,102,0.12); color: #ff6688; border: 1px solid #ff3366; border-radius: 3px; padding: 0 8px; }")
+        self._mem_wipe_btn.clicked.connect(self._on_wipe_memories_clicked)
+        filter_row.addWidget(self._mem_wipe_btn)
+        lay.addLayout(filter_row)
+
+        add_row = QHBoxLayout(); add_row.setSpacing(6)
+        self._mem_add_input = QLineEdit()
+        self._mem_add_input.setPlaceholderText("Add a pinned memory fact (secrets auto-blocked)...")
+        self._mem_add_input.setFixedHeight(26)
+        self._mem_add_input.setStyleSheet(self._input_style())
+        add_row.addWidget(self._mem_add_input, 1)
+        self._mem_add_cat = QComboBox()
+        self._mem_add_cat.setFixedHeight(26)
+        self._mem_add_cat.setStyleSheet(self._input_style())
+        for label, target_id in (
+            ("Preferences", "preferences/style"),
+            ("Profile", "profile/main"),
+            ("Project", "projects/active"),
+            ("Setup", "setup/os"),
+            ("Topic", "topics/general"),
+            ("Never Do", "rules/never_do"),
+        ):
+            self._mem_add_cat.addItem(label, target_id)
+        add_row.addWidget(self._mem_add_cat)
+        add_btn = QPushButton("+ Pin")
+        add_btn.setFixedHeight(26)
+        add_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        add_btn.setStyleSheet("QPushButton { background: rgba(0,255,136,0.12); color: #00ff88; border: 1px solid #00ff88; border-radius: 3px; padding: 0 8px; }")
+        add_btn.clicked.connect(self._on_add_memory_clicked)
+        add_row.addWidget(add_btn)
+        lay.addLayout(add_row)
+
+        self._mem_status_lbl = QLabel("")
+        self._mem_status_lbl.setFont(QFont("Segoe UI", 7))
+        self._mem_status_lbl.setStyleSheet("color: #88c0d0; background: transparent;")
+        lay.addWidget(self._mem_status_lbl)
+
+        self._mem_list_container = QVBoxLayout()
+        self._mem_list_container.setSpacing(4)
+        lay.addLayout(self._mem_list_container)
+        lay.addStretch()
+        self._stack.addWidget(page)
+        self._refresh_memory_list()
+
+    def _on_add_memory_clicked(self):
+        txt = self._mem_add_input.text().strip()
+        if not txt:
+            return
+        target_id = self._mem_add_cat.currentData() or "preferences/style"
+        try:
+            from core.memory_engine import get_memory_engine
+            rec, status = get_memory_engine().upsert_memory(target_id, txt, pinned=True)
+            if rec is None:
+                self._mem_status_lbl.setText(f"Rejected: {status.replace('rejected:', '')}")
+            else:
+                self._mem_add_input.clear()
+                self._mem_status_lbl.setText(f"{'Updated' if status == 'updated' else 'Pinned'} [{rec.memory_id}]: {rec.description[:60]}")
+                self._refresh_memory_list()
+        except Exception as exc:
+            self._mem_status_lbl.setText(f"Memory error: {exc}")
+
+    def _on_wipe_memories_clicked(self):
+        if not self._mem_wipe_armed:
+            self._mem_wipe_armed = True
+            self._mem_wipe_btn.setText("Confirm Wipe?")
+            return
+        self._mem_wipe_armed = False
+        self._mem_wipe_btn.setText("Wipe All")
+        try:
+            from core.memory_engine import get_memory_engine
+            n = get_memory_engine().wipe_all_memories()
+            self._mem_status_lbl.setText(f"Cleared {n} memories & recent context.")
+            self._refresh_memory_list()
+        except Exception as exc:
+            self._mem_status_lbl.setText(f"Wipe failed: {exc}")
+
+    def _refresh_memory_list(self):
+        if not hasattr(self, "_mem_list_container"):
+            return
+        while self._mem_list_container.count():
+            it = self._mem_list_container.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+            elif it.layout():
+                while it.layout().count():
+                    sub = it.layout().takeAt(0)
+                    if sub.widget():
+                        sub.widget().deleteLater()
+        try:
+            from core.memory_engine import get_memory_engine
+            eng = get_memory_engine()
+            q = self._mem_search.text().strip() if hasattr(self, "_mem_search") else ""
+            pfx = self._mem_cat_filter.currentData() if hasattr(self, "_mem_cat_filter") else ""
+            recs = eng.search_memories(q, prefix=pfx or "", limit=40)
+        except Exception as exc:
+            lbl = QLabel(f"Memory DB unavailable: {exc}")
+            lbl.setStyleSheet("color: #ff6688; background: transparent;")
+            self._mem_list_container.addWidget(lbl)
+            return
+
+        if not recs:
+            lbl = QLabel("No memories saved yet. Say 'Remember that ...' or add one above.")
+            lbl.setStyleSheet("color: #5a8fa8; font-size: 9px; background: transparent;")
+            self._mem_list_container.addWidget(lbl)
+            return
+
+        for rec in recs:
+            row = QHBoxLayout(); row.setSpacing(6)
+            pin_btn = QPushButton("★" if rec.pinned else "☆")
+            pin_btn.setFixedSize(22, 22)
+            pin_btn.setToolTip("Pin / Unpin memory")
+            pin_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {'#ffaa00' if rec.pinned else '#5a8fa8'}; border: 1px solid #144460; border-radius: 3px; }}"
+            )
+            pin_btn.clicked.connect(lambda _=False, mid=rec.memory_id, p=rec.pinned: (eng.set_pinned(mid, not p), self._refresh_memory_list()))
+            row.addWidget(pin_btn)
+
+            id_lbl = QLabel(rec.memory_id)
+            id_lbl.setFixedWidth(132)
+            id_lbl.setToolTip(rec.description or rec.memory_id)
+            id_lbl.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+            id_lbl.setStyleSheet("color: #00e5ff; background: rgba(0,229,255,0.08); border-radius: 2px; padding: 2px 4px;")
+            row.addWidget(id_lbl)
+
+            txt_lbl = QLabel(rec.content)
+            txt_lbl.setWordWrap(True)
+            txt_lbl.setFont(QFont("Segoe UI", 8))
+            txt_lbl.setStyleSheet("color: #d8f4ff; background: transparent;")
+            row.addWidget(txt_lbl, 1)
+
+            del_btn = QPushButton("✕")
+            del_btn.setFixedSize(22, 22)
+            del_btn.setStyleSheet("QPushButton { background: transparent; color: #ff6688; border: 1px solid #442233; border-radius: 3px; }")
+            del_btn.clicked.connect(lambda _=False, mid=rec.memory_id: (eng.delete_memory(mid), self._refresh_memory_list()))
+            row.addWidget(del_btn)
+            self._mem_list_container.addLayout(row)
+
     def _toggle_row(self, label: str, active: bool, slot) -> QPushButton:
         btn = QPushButton(f"{label}: {'ON' if active else 'OFF'}")
         btn.setFixedHeight(26)
@@ -4629,6 +4812,8 @@ class CustomizeOverlay(QWidget):
                     "char_delay_max_ms": hi_ms,
                     "tier2_enter_mode": self._term_enter_combo.currentData() or "hold",
                     "kill_hotkey": kill_hk,
+                    "code_safe_indent": bool(self._code_indent_chk.isChecked()) if hasattr(self, "_code_indent_chk") else False,
+                    "capture_settle_ms": int(self._cap_settle_spin.value()) if hasattr(self, "_cap_settle_spin") else 220,
                 })
                 if callable(getattr(self, "on_terminal_config_changed", None)):
                     self.on_terminal_config_changed(kill_hk)
@@ -6400,8 +6585,13 @@ class MainWindow(QMainWindow):
     _pomodoro_sig       = pyqtSignal(object)            # PomodoroState
     _guard_sig          = pyqtSignal(object)            # GuardWarning
     _screen_cap_sig     = pyqtSignal(bytes, str)        # captured screenshot (bytes, mime) -> main thread
+    _ctx_cap_sig        = pyqtSignal(object)            # captured external CTX dict -> main thread
     _term_exec_sig      = pyqtSignal(object)            # TerminalExecutionSnapshot -> HUD card
     _file_action_sig    = pyqtSignal(object)            # FileActionEvent -> HUD file card
+    _external_hide_sig  = pyqtSignal()                  # thread-safe HUD hide for capture/typing
+    _external_restore_sig = pyqtSignal()                # thread-safe HUD restore after capture/abort
+    _status_toast_sig   = pyqtSignal(str)               # thread-safe non-blocking HUD toast
+    _vision_fallback_sig = pyqtSignal(str, object, str, object)  # (cur_model, alt_cfg, retry_text, retry_images)
 
 
     def __init__(self, face_path: str):
@@ -6662,8 +6852,14 @@ class MainWindow(QMainWindow):
         self._pomodoro_sig.connect(self._on_pomodoro_update)
         self._guard_sig.connect(self._on_guard_warning)
         self._screen_cap_sig.connect(self._set_captured_image)
+        self._ctx_cap_sig.connect(self._set_captured_context)
         self._term_exec_sig.connect(self._on_terminal_exec_update)
         self._file_action_sig.connect(self._on_file_action_update)
+        self._external_hide_sig.connect(self._do_external_hide)
+        self._external_restore_sig.connect(self._summon_hud)
+        self._status_toast_sig.connect(lambda m: self.hud.show_gesture_feedback(m))
+        self._vision_fallback_sig.connect(self._on_vision_fallback)
+        self._wda_applied = False
 
         self._kill_shortcut = None
         self._init_terminal_agent_wiring()
@@ -6746,29 +6942,24 @@ class MainWindow(QMainWindow):
         self._cam_thread.start()
 
     def _cam_loop(self) -> None:
+        cap = None
+        vcam_fd = None
         try:
             import cv2
+            from core.camera_devices import open_camera, validate_cv2
             from memory.config_manager import get_camera_index
+            ok_cv2, _, cv2_diag = validate_cv2(cv2)
+            if not ok_cv2:
+                print(f"[Camera] {cv2_diag}")
+                return
             cam_idx = get_camera_index()
-            try:
-                backend = cv2.CAP_DSHOW if _OS == "Windows" else cv2.CAP_ANY
-            except AttributeError:
-                backend = 0
-            cap = cv2.VideoCapture(cam_idx, backend)
-            reading_vcam = False
-            if not cap.isOpened() and cam_idx != 0:
-                cap = cv2.VideoCapture(0)
-            if not cap.isOpened() and os.path.exists("/dev/video10"):
-                cap = cv2.VideoCapture("/dev/video10")
-                if cap.isOpened():
-                    reading_vcam = True
-            if not cap.isOpened():
+            cap, reading_vcam = open_camera(cam_idx, width=640, height=480, fps=30)
+            if cap is None or not cap.isOpened():
                 return
             # warm-up frames
             for _ in range(5):
                 cap.read()
 
-            vcam_fd = None
             if os.path.exists("/dev/video10") and not reading_vcam:
                 try:
                     vcam_fd = os.open("/dev/video10", os.O_WRONLY | os.O_NONBLOCK)
@@ -6787,15 +6978,19 @@ class MainWindow(QMainWindow):
                             pass
                     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
                     self._cam_frame_sig.emit(buf.tobytes())
-            cap.release()
+        except Exception as e:
+            print(f"[Camera] Stream error: {e}")
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
             if vcam_fd is not None:
                 try:
                     os.close(vcam_fd)
                 except Exception:
                     pass
-        except Exception as e:
-            print(f"[Camera] Stream error: {e}")
-        finally:
             if not getattr(self, '_cam_for_pip_only', False):
                 self._cam_stream_sig.emit(False)
 
@@ -7034,6 +7229,10 @@ class MainWindow(QMainWindow):
         # Pilot live webcam PIP overlay — reposition if open
         if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
             self._reposition_pip()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_capture_exclusion()
 
     def closeEvent(self, event):
         self._force_quit = True
@@ -7484,6 +7683,7 @@ class MainWindow(QMainWindow):
         self._clear_btn.setFixedHeight(18)
         self._clear_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.setToolTip("Clear visible chat view (keeps long-term memory)")
         self._clear_btn.setStyleSheet("""
             QPushButton {
                 background: transparent; color: #00e5ff;
@@ -7669,7 +7869,7 @@ class MainWindow(QMainWindow):
         btn_scr.setFixedHeight(22)
         btn_scr.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
         btn_scr.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_scr.setToolTip("Attach full screenshot for vision reasoning")
+        btn_scr.setToolTip("Attach full screenshot for vision reasoning (hides BT-7274 first)")
         btn_scr.setStyleSheet(_cap_css)
         btn_scr.clicked.connect(self._capture_screen_context)
         cap_row.addWidget(btn_scr, 1)
@@ -9768,35 +9968,151 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _do_external_hide(self):
+        try:
+            self.hide()
+        except Exception:
+            pass
+
+    def _apply_capture_exclusion(self):
+        if getattr(self, "_wda_applied", False):
+            return
+        try:
+            from core.platform import get_platform_adapter
+            self._wda_applied = bool(get_platform_adapter().set_window_exclude_from_capture(int(self.winId()), True))
+        except Exception:
+            self._wda_applied = True
+
+    def _get_capture_settle_s(self) -> float:
+        try:
+            from memory.config_manager import get_terminal_config
+            return max(0.08, min(1.0, float(get_terminal_config().get("capture_settle_ms", 220)) / 1000.0))
+        except Exception:
+            return 0.22
+
     def _attach_active_context(self):
         try:
-            from core.context_router import snapshot_external_context
-            ctx = snapshot_external_context()
-            self._pending_context = ctx
-            self._refresh_attachment_chips()
-            try:
-                from core.sound_cues import play_cue
-                play_cue("capture")
-            except Exception:
-                pass
-        except Exception as exc:
-            self._log.append_log(f"ERR: Context attach failed: {exc}")
+            from core.context_router import get_last_external_context, update_external_context_cache
+            if not self.isActiveWindow():
+                update_external_context_cache()
+            ext = get_last_external_context() or {}
+        except Exception:
+            ext = {}
 
-    def _capture_screen_context(self):
+        settle_s = self._get_capture_settle_s()
+        self.hide()
+
         def _worker():
             try:
                 from core.platform import get_platform_adapter
-                raw, cap_mime = get_platform_adapter().capture_screen("fullscreen")
+                from core.context_router import snapshot_external_context
+                target = str(ext.get("app_name") or ext.get("title") or "").strip()
+                if target:
+                    try:
+                        get_platform_adapter().window_action("focus", target)
+                    except Exception:
+                        pass
+                time.sleep(settle_s)
+                ctx = snapshot_external_context()
+                self._ctx_cap_sig.emit(ctx)
+            except Exception as exc:
+                self._log_sig.emit(f"ERR: Context attach failed: {exc}")
+                self._external_restore_sig.emit()
+
+        threading.Thread(target=_worker, daemon=True, name="bt-ctx-cap").start()
+
+    def _set_captured_context(self, ctx: dict):
+        self._pending_context = ctx
+        self._refresh_attachment_chips()
+        self._summon_hud()
+        try:
+            from core.sound_cues import play_cue
+            play_cue("capture")
+        except Exception:
+            pass
+
+    def _capture_screen_context(self):
+        try:
+            from core.context_router import get_last_external_context, update_external_context_cache
+            if not self.isActiveWindow():
+                update_external_context_cache()
+            ext = get_last_external_context() or {}
+        except Exception:
+            ext = {}
+
+        settle_s = self._get_capture_settle_s()
+        self.hide()
+
+        def _worker():
+            try:
+                from core.paths import get_captures_dir
+                from core.platform import get_platform_adapter
+                from core.platform.base import prune_capture_files
+
+                adapter = get_platform_adapter()
+                target = str(ext.get("app_name") or ext.get("title") or "").strip()
+                if target:
+                    try:
+                        adapter.window_action("focus", target)
+                    except Exception:
+                        pass
+                time.sleep(settle_s)
+
+                caps_dir = get_captures_dir()
+                out_file = caps_dir / f"cap_{int(time.time() * 1000)}.jpg"
+                raw, cap_mime = adapter.capture_screen("fullscreen", out_path=out_file)
+                prune_capture_files(caps_dir, keep_max=10)
                 if not raw:
-                    self._log.append_log("ERR: Screen capture returned no pixels.")
+                    self._log_sig.emit("ERR: Screen capture returned no pixels.")
+                    self._external_restore_sig.emit()
                     return
                 self._screen_cap_sig.emit(raw, cap_mime or "image/jpeg")
             except Exception as exc:
-                self._log.append_log(f"ERR: Screen capture failed: {exc}")
+                self._log_sig.emit(f"ERR: Screen capture failed: {exc}")
+                self._external_restore_sig.emit()
+
         threading.Thread(target=_worker, daemon=True, name="bt-screen-cap").start()
+
+    def _on_vision_fallback(self, cur_model: str, alt_cfg: dict, retry_text: str, retry_images):
+        label = str((alt_cfg or {}).get("label") or alt_cfg.get("provider") or "Vision Model")
+        model = str((alt_cfg or {}).get("model") or "")
+        self._log.append_log(f"WRN: Model '{cur_model}' is text-only — no OCR text detected.")
+        box = QMessageBox(self)
+        box.setWindowTitle("Vision Model Required")
+        box.setText(f"'{cur_model}' does not support image input.\nSwitch to {label} ({model}) and retry?")
+        sw_btn = box.addButton(f"Switch to {label}", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == sw_btn:
+            try:
+                from memory.config_manager import save_ai_config
+                save_ai_config(
+                    provider=alt_cfg["provider"],
+                    model=model,
+                    base_url=alt_cfg.get("base_url", ""),
+                )
+                if callable(getattr(self, "on_backend_changed", None)):
+                    self.on_backend_changed()
+                if self.on_rich_command and retry_images:
+                    payload = {
+                        "text": retry_text,
+                        "context": None,
+                        "image_bytes": retry_images[0][0],
+                        "image_mime": retry_images[0][1],
+                    }
+                    threading.Thread(target=self.on_rich_command, args=(payload,), daemon=True).start()
+            except Exception as exc:
+                self._log.append_log(f"ERR: Vision switch failed: {exc}")
 
     def _set_captured_image(self, raw: bytes, mime: str):
         self._pending_image = (raw, mime or "image/jpeg")
+        try:
+            pix = QPixmap()
+            if raw and pix.loadFromData(raw):
+                self._img_chip_btn.setIcon(QIcon(pix.scaled(32, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+                self._img_chip_btn.setIconSize(QSize(32, 18))
+        except Exception:
+            pass
         self._refresh_attachment_chips()
         self._summon_hud()
         try:
@@ -9950,7 +10266,15 @@ class MainWindow(QMainWindow):
             from core.terminal_agent import get_terminal_agent
 
             ks = get_kill_switch()
-            self._ks_log_cb = lambda msg: self._log_sig.emit(f"SYS: {msg}")
+            def _on_ks_log(msg: str):
+                self._log_sig.emit(f"SYS: {msg}")
+                if "Esc x2" in msg:
+                    try:
+                        self._external_restore_sig.emit()
+                        QTimer.singleShot(0, self, lambda m=msg: self.hud.show_gesture_feedback(m))
+                    except Exception:
+                        pass
+            self._ks_log_cb = _on_ks_log
             ks.register_log_callback(self._ks_log_cb)
             ks.start_listener()
             self._register_kill_shortcut(ks.kill_hotkey)
@@ -10434,6 +10758,34 @@ class BTUI:
         """Thread-safe: display content in the panel below the HUD."""
         try:
             self._win._content_sig.emit(title[:48], text[:4000])
+        except Exception:
+            pass
+
+    def hide_for_external_action(self) -> None:
+        """Thread-safe: hide HUD before direct typing or screen capture."""
+        try:
+            self._win._external_hide_sig.emit()
+        except Exception:
+            pass
+
+    def restore_after_external_action(self) -> None:
+        """Thread-safe: restore HUD after capture or double-Esc abort."""
+        try:
+            self._win._external_restore_sig.emit()
+        except Exception:
+            pass
+
+    def show_status_toast(self, message: str) -> None:
+        """Thread-safe: display non-blocking HUD toast."""
+        try:
+            self._win._status_toast_sig.emit(str(message or "")[:80])
+        except Exception:
+            pass
+
+    def show_vision_fallback_banner(self, cur_model: str, alt_cfg: dict, retry_text: str, retry_images) -> None:
+        """Thread-safe: offer 1-click switch to a configured vision-capable model."""
+        try:
+            self._win._vision_fallback_sig.emit(str(cur_model), dict(alt_cfg or {}), str(retry_text), retry_images)
         except Exception:
             pass
 

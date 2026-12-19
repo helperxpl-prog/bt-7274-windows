@@ -1091,6 +1091,18 @@ class BTLive:
         elif not text and context_info:
             text = "Summarize or assist with the attached active context."
 
+        # Zero-token natural memory commands ("Remember that...", "Forget...", "Stop doing...", "What do you remember?")
+        if not img_bytes and not context_info:
+            try:
+                from core.memory_engine import get_memory_engine
+                _mem_reply = get_memory_engine().handle_memory_command(text)
+                if _mem_reply is not None:
+                    self.ui.write_log(f"{self._asst_name}: {_mem_reply}")
+                    self._speak_router_tts(_mem_reply)
+                    return
+            except Exception as _mem_exc:
+                print(f"[Memory] Command check skipped: {_mem_exc}")
+
         # Zero-token local quick commands (skip if image/context attached for AI reasoning)
         if not img_bytes and not context_info:
             try:
@@ -1208,7 +1220,7 @@ class BTLive:
         images = [(img_bytes, img_mime)] if img_bytes else None
         threading.Thread(
             target=self._handle_router_request,
-            args=(enriched_text, images),
+            args=(enriched_text, images, context_info),
             daemon=True,
             name="bt-ai-router-turn",
         ).start()
@@ -1279,15 +1291,85 @@ class BTLive:
         except Exception:
             pass
 
-    def _handle_router_request(self, text: str, images: list | None = None) -> None:
-        """Execute a chat turn (text + optional screenshots) via unified AIRouter."""
+    def _handle_router_request(self, text: str, images: list | None = None, context_info: dict | None = None) -> None:
+        """Execute a chat turn (text + optional screenshots) via unified AIRouter with
+        persistent SQLite memory, adaptive intent routing, token budgeting, and vision fallback."""
         with self._router_req_lock:
             self.ui.set_state("THINKING")
-            sys_prompt, all_decls = self._build_system_instruction(for_live=False)
+            ai_cfg = get_ai_config()
+            provider = str(ai_cfg.get("provider") or "gemini")
+            model = str(ai_cfg.get("model") or "")
 
-            user_msg = {"role": "user", "content": text}
-            turn_messages = list(self._router_history[-16:]) + [user_msg]
             pending_images = list(images) if images else None
+            effective_text = text
+            if pending_images:
+                try:
+                    from core.intent_router import (
+                        extract_ocr_fallback,
+                        find_configured_vision_fallback,
+                        model_supports_vision,
+                    )
+                    if not model_supports_vision(provider, model):
+                        ocr_txt, ocr_err = extract_ocr_fallback(pending_images[0][0])
+                        pending_images = None
+                        if ocr_txt:
+                            self.ui.write_log(f"SYS: Model '{model}' is text-only — attached OCR text from capture.")
+                            effective_text = f"[OCR TEXT FROM CAPTURE]\n{ocr_txt}\n\n{text}"
+                        else:
+                            alt = find_configured_vision_fallback(ai_cfg)
+                            if alt and hasattr(self.ui, "show_vision_fallback_banner"):
+                                self.ui.show_vision_fallback_banner(model, alt, text, images)
+                                if not self.ui.muted and not self._sleep_mode:
+                                    self.ui.set_state("LISTENING")
+                                return
+                            hint = f" Switch to a vision-capable model (e.g. {alt['label']}: {alt['model']})." if alt else " Switch to a vision-capable model in Settings -> AI Backend."
+                            self.ui.write_log(f"WRN: Model '{model}' is text-only and {ocr_err}{hint}")
+                except Exception as _v_exc:
+                    print(f"[VisionGuard] Check skipped: {_v_exc}")
+
+            base_sys_prompt, all_decls = self._build_system_instruction(for_live=False)
+            active_mode = "GENERAL"
+            token_budget = 4096 if provider.lower() in ("ollama", "lmstudio") else 16384
+            try:
+                from core.intent_router import classify_intent, filter_tools_for_mode
+                decision = classify_intent(
+                    effective_text,
+                    has_image=bool(pending_images),
+                    context=context_info,
+                    provider=provider,
+                )
+                active_mode = decision.mode
+                token_budget = decision.token_budget
+                base_sys_prompt = f"{base_sys_prompt}\n\n{decision.system_addon}"
+                all_decls = filter_tools_for_mode(all_decls, active_mode)
+            except Exception as _ir_exc:
+                print(f"[IntentRouter] Fallback to GENERAL: {_ir_exc}")
+
+            mem_eng = None
+            active_ctx_label = ""
+            if isinstance(context_info, dict):
+                active_ctx_label = str(
+                    context_info.get("display_label")
+                    or context_info.get("title")
+                    or context_info.get("app_name")
+                    or ""
+                ).strip()
+            sys_prompt = base_sys_prompt
+            prior_messages: list[dict] = list(self._router_history[-16:])
+            try:
+                from core.memory_engine import get_memory_engine
+                mem_eng = get_memory_engine()
+                sys_prompt = mem_eng.recall_for_prompt(
+                    user_query=effective_text,
+                    active_ctx=active_ctx_label,
+                    base_system_prompt=base_sys_prompt,
+                    total_token_budget=token_budget,
+                )
+            except Exception as _mb_exc:
+                print(f"[MemoryEngine] Recall fallback: {_mb_exc}")
+
+            user_msg = {"role": "user", "content": effective_text}
+            turn_messages = prior_messages + [user_msg]
             final_text = ""
 
             for _round in range(4):
@@ -1398,6 +1480,11 @@ class BTLive:
                 self._router_history.append({"role": "assistant", "content": final_text})
                 if len(self._router_history) > 20:
                     self._router_history = self._router_history[-20:]
+                if mem_eng is not None:
+                    try:
+                        mem_eng.consolidate_turn_async(text, final_text, active_ctx=active_ctx_label)
+                    except Exception:
+                        pass
                 if self._dashboard and self._loop:
                     asyncio.run_coroutine_threadsafe(
                         self._dashboard.broadcast({

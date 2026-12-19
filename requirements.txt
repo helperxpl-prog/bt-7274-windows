@@ -26,7 +26,7 @@ pygetwindow
 
 # ── Vision & media ────────────────────────────────────────────────────────────
 pillow>=10,<13
-opencv-python>=4.8,<5
+opencv-contrib-python>=4.8
 mediapipe>=0.10.0
 mss>=9,<11
 

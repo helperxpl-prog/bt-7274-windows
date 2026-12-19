@@ -229,7 +229,9 @@ def list_files(path: str = "desktop", show_hidden: bool = False) -> str:
 def create_file(path: str, name: str = "", content: str = "") -> str:
     try:
         base   = _resolve_path(path)
-        target = (base / name) if name else base
+        import re as _re
+        clean_name = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(". ") if name else ""
+        target = (base / clean_name) if clean_name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -240,10 +242,24 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
                 previous = target.read_text(encoding="utf-8", errors="ignore")
             except Exception:
                 previous = None
-        target.write_text(content, encoding="utf-8")
+        normalized = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+        with open(target, "w", encoding="utf-8", newline="\n") as f:
+            f.write(normalized)
+        if not target.exists() or (normalized and target.stat().st_size == 0):
+            return f"Could not verify saved file: {target}"
         push_undo(f"created {target.name}",
                   _undo_write(target, previous) if existed else _undo_create(target))
-        return f"File created: {target.name}"
+        try:
+            from core.workspace_engine import FileActionEvent, emit_file_event
+            emit_file_event(FileActionEvent(
+                file_path=str(target),
+                filename=target.name,
+                action_kind="edited" if existed else "created",
+                summary=f"Saved {len(normalized.splitlines())} lines ({target.stat().st_size} bytes).",
+            ))
+        except Exception:
+            pass
+        return f"File created: {target}"
     except Exception as e:
         return f"Could not create file: {e}"
 
@@ -436,14 +452,27 @@ def write_file(path: str, name: str = "", content: str = "",
                 undoable = False           # binary, locked, unreadable
 
         mode = "a" if append else "w"
-        with open(target, mode, encoding="utf-8") as f:
-            f.write(content)
+        normalized = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+        with open(target, mode, encoding="utf-8", newline="\n") as f:
+            f.write(normalized)
+        if not target.exists() or (normalized and target.stat().st_size == 0):
+            return f"Could not verify saved file: {target}"
+        try:
+            from core.workspace_engine import FileActionEvent, emit_file_event
+            emit_file_event(FileActionEvent(
+                file_path=str(target),
+                filename=target.name,
+                action_kind="edited",
+                summary=f"Wrote {len(normalized.splitlines())} lines ({target.stat().st_size} bytes).",
+            ))
+        except Exception:
+            pass
 
         action = "Appended to" if append else "Written to"
         if undoable:
             push_undo(f"wrote to {target.name}", _undo_write(target, previous))
-            return f"{action}: {target.name}"
-        return (f"{action}: {target.name}. "
+            return f"{action}: {target}"
+        return (f"{action}: {target}. "
                 f"(Too large to keep a copy of the old contents, so this one "
                 f"cannot be undone.)")
     except Exception as e:

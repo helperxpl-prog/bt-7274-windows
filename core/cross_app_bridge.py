@@ -279,48 +279,131 @@ def type_into_active_app(
     *,
     target_app: str = "",
     press_enter: bool = False,
-    min_delay_ms: int = 8,
-    max_delay_ms: int = 18,
+    allow_execute: bool = False,
+    code_safe_indent: bool = False,
+    min_delay_ms: int = 15,
+    max_delay_ms: int = 25,
+    on_hide_hud: Optional[Any] = None,
+    on_restore_hud: Optional[Any] = None,
+    on_status: Optional[Any] = None,
+    wait_for_external_focus_s: float = 5.0,
 ) -> dict[str, Any]:
-    """Type content character-by-character into active app/web editor via LiveTyper + KillSwitch.
+    """Zero-popup direct character-by-character typing into the target external window.
 
-    Never writes to clipboard. If BT-7274 HUD is focused, focuses `target_app` (or last
-    external app window) first so text lands in the user's Google Doc / Notion / editor.
+    - Never writes to clipboard.
+    - Never types into BT-7274 itself: hides HUD -> restores focus to `last_external_window`
+      -> waits 180ms -> verifies foreground window is NOT BT-7274 (or waits up to 5s with
+      non-blocking toast 'Click the target window to type').
+    - Strict no-auto-execute: `allow_execute=False` by default strips trailing CR/LF,
+      guards terminal targets against embedded newlines, and never sends final Enter.
     """
-    clean = (text or "")
+    from core.context_router import get_last_external_context, is_self_window, is_terminal_window
+
+    clean = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not clean.strip():
         return {"ok": False, "status": "error", "message": "No text provided to type."}
 
     adapter = get_platform_adapter()
-    ctx = inspect_active_app()
-
-    # Ensure external target app has focus if BT-7274 is currently foreground
-    focus_target = (target_app or "").strip()
-    if not focus_target:
-        cur = adapter.get_active_window()
-        if "bt-7274" in (cur.title or "").lower():
-            focus_target = ctx.app_name or ctx.web_app_name or ctx.title
-    if focus_target:
-        adapter.window_action("focus", focus_target)
-        time.sleep(0.18)
+    ext_ctx = get_last_external_context() or {}
+    focus_target = (target_app or "").strip() or str(ext_ctx.get("app_name") or ext_ctx.get("title") or "").strip()
 
     ks = get_kill_switch()
+    started_here = False
+    if not (ks._listener_thread and ks._listener_thread.is_alive()):
+        ks.start_listener()
+        started_here = True
     seq = ks.arm()
+
+    def _emit_status(msg: str) -> None:
+        if callable(on_status):
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
     try:
+        cur_win = adapter.get_active_window()
+        if is_self_window(cur_win):
+            if callable(on_hide_hud):
+                try:
+                    on_hide_hud()
+                except Exception:
+                    pass
+            if focus_target:
+                try:
+                    adapter.window_action("focus", focus_target)
+                except Exception:
+                    pass
+            if ks.wait_abortable(0.18):
+                adapter.release_modifiers()
+                return {
+                    "ok": False,
+                    "status": "aborted",
+                    "chars_typed": 0,
+                    "total_chars": len(clean.rstrip("\r\n")),
+                    "target_app": focus_target or "active window",
+                    "message": "Typing stopped (Esc x2)" if "esc" in (ks.last_reason or "").lower() else "Typing aborted.",
+                    "setup_hint": "",
+                }
+            cur_win = adapter.get_active_window()
+
+        # If foreground is still BT-7274, show non-blocking toast and wait up to 5s for external focus
+        if is_self_window(cur_win) and wait_for_external_focus_s > 0:
+            _emit_status("Click the target window to type")
+            deadline = time.monotonic() + float(wait_for_external_focus_s)
+            while time.monotonic() < deadline:
+                if ks.wait_abortable(0.12):
+                    adapter.release_modifiers()
+                    return {
+                        "ok": False,
+                        "status": "aborted",
+                        "chars_typed": 0,
+                        "total_chars": len(clean.rstrip("\r\n")),
+                        "target_app": focus_target or "active window",
+                        "message": "Typing stopped (Esc x2)" if "esc" in (ks.last_reason or "").lower() else "Typing aborted.",
+                        "setup_hint": "",
+                    }
+                cur_win = adapter.get_active_window()
+                if not is_self_window(cur_win):
+                    break
+
+        if is_self_window(cur_win):
+            return {
+                "ok": False,
+                "status": "no_external_focus",
+                "chars_typed": 0,
+                "total_chars": len(clean.rstrip("\r\n")),
+                "target_app": "BT-7274",
+                "message": "Click the target window to type",
+                "setup_hint": "",
+            }
+
+        target_is_term = is_terminal_window(cur_win)
         typer = LiveTyper(kill_switch=ks, min_delay_ms=min_delay_ms, max_delay_ms=max_delay_ms)
         res = typer.type_prose(
             clean,
-            press_enter=press_enter,
+            press_enter=bool(press_enter and allow_execute),
+            allow_execute=bool(allow_execute),
+            target_is_terminal=target_is_term,
+            code_safe_indent=bool(code_safe_indent),
             char_delay_ms=(min_delay_ms, max_delay_ms),
         )
+        if not res.ok and res.status == "aborted" and callable(on_restore_hud):
+            try:
+                on_restore_hud()
+            except Exception:
+                pass
         return {
             "ok": bool(res.ok),
             "status": res.status,
             "chars_typed": res.chars_typed,
             "total_chars": res.total_chars,
-            "target_app": focus_target or ctx.web_app_name or ctx.app_name or "active window",
+            "enter_sent": bool(res.enter_sent),
+            "target_app": cur_win.display_label or focus_target or "active window",
             "message": res.message,
             "setup_hint": res.setup_hint,
         }
     finally:
         ks.disarm(seq)
+        if started_here:
+            ks.stop_listener()

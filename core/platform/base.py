@@ -154,9 +154,9 @@ APP_ALIASES: dict[str, dict[str, str]] = {
 def compress_image_bytes(
     img_bytes: bytes,
     source_format: str = "PNG",
-    max_w: int = 1440,
-    max_h: int = 900,
-    jpeg_quality: int = 84,
+    max_w: int = 1920,
+    max_h: int = 1080,
+    jpeg_quality: int = 85,
 ) -> tuple[bytes, str]:
     """Compress raw image bytes to JPEG for efficient multimodal transport."""
     try:
@@ -169,6 +169,28 @@ def compress_image_bytes(
         return buf.getvalue(), "image/jpeg"
     except Exception:
         return img_bytes, f"image/{source_format.lower()}"
+
+
+def prune_capture_files(captures_dir: Path, keep_max: int = 10) -> int:
+    """Keep only the newest `keep_max` temporary capture files in `captures_dir`."""
+    try:
+        if not captures_dir.exists():
+            return 0
+        files = sorted(
+            (p for p in captures_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        removed = 0
+        for stale in files[max(1, int(keep_max)):]:
+            try:
+                stale.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+        return removed
+    except Exception:
+        return 0
 
 
 class PlatformAdapter(ABC):
@@ -278,8 +300,12 @@ class PlatformAdapter(ABC):
             top_processes=top_procs,
         )
 
-    def _capture_mss(self, bbox: Optional[tuple[int, int, int, int]] = None) -> tuple[bytes, str]:
-        """Cross-platform screen capture fallback using mss."""
+    def _capture_mss(
+        self,
+        bbox: Optional[tuple[int, int, int, int]] = None,
+        monitor_at_point: Optional[tuple[int, int]] = None,
+    ) -> tuple[bytes, str]:
+        """Cross-platform multi-monitor screen capture fallback using mss."""
         import mss
         import mss.tools
 
@@ -296,9 +322,23 @@ class PlatformAdapter(ABC):
             else:
                 monitors = sct.monitors
                 target = monitors[1] if len(monitors) > 1 else monitors[0]
+                if monitor_at_point is not None and len(monitors) > 1:
+                    px, py = int(monitor_at_point[0]), int(monitor_at_point[1])
+                    for mon in monitors[1:]:
+                        ml = int(mon.get("left", 0))
+                        mt = int(mon.get("top", 0))
+                        mw = int(mon.get("width", 0))
+                        mh = int(mon.get("height", 0))
+                        if ml <= px < ml + mw and mt <= py < mt + mh:
+                            target = mon
+                            break
                 shot = sct.grab(target)
             png = mss.tools.to_png(shot.rgb, shot.size)
         return compress_image_bytes(png, "PNG")
+
+    def set_window_exclude_from_capture(self, window_handle: int, exclude: bool = True) -> bool:
+        """Exclude app window from OS screen capture buffers where supported (e.g. Win32 WDA)."""
+        return False
 
     def capabilities(self) -> dict[str, bool]:
         """Report detected capability availability for health diagnostics."""

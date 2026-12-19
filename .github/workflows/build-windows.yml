@@ -71,10 +71,21 @@ jobs:
               exit 1
             }
           }
-          $leakedPy = Get-ChildItem -Path "dist\BT-7274" -Filter "*.py" -Recurse
+          # Never delete .py files inside _internal\ — cv2, aiohttp, and mediapipe require
+          # their runtime .py loaders on disk (deleting them turns cv2 into an empty namespace
+          # package without VideoCapture).
+          $internalPrefix = (Resolve-Path "dist\BT-7274\_internal").Path + "\"
+          $leakedPy = Get-ChildItem -Path "dist\BT-7274" -Filter "*.py" -Recurse |
+            Where-Object { -not $_.FullName.StartsWith($internalPrefix, [System.StringComparison]::OrdinalIgnoreCase) }
           if ($leakedPy.Count -gt 0) {
-            Write-Warning "Removing exposed raw python files in distribution:"
+            Write-Warning "Removing exposed raw python files outside _internal:"
             $leakedPy | ForEach-Object { Remove-Item $_.FullName -Force }
+          }
+          foreach ($cv2File in @("dist\BT-7274\_internal\cv2\__init__.py", "dist\BT-7274\_internal\cv2\config.py")) {
+            if (-not (Test-Path $cv2File)) {
+              Write-Error "CRITICAL: Required OpenCV runtime file missing: $cv2File"
+              exit 1
+            }
           }
           Write-Host "✅ Standalone Windows executable verified."
 

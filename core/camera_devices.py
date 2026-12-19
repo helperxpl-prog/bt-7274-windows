@@ -291,3 +291,103 @@ def switch_camera(target_index: int | None = None) -> int:
 
     save_camera_index(chosen)
     return chosen
+
+
+def validate_cv2(cv2_mod=None) -> tuple[bool, Any, str]:
+    """Validate that OpenCV exposes ``VideoCapture`` and return diagnostic info."""
+    try:
+        mod = cv2_mod
+        if mod is None:
+            import cv2 as mod  # type: ignore
+    except Exception as exc:
+        return False, None, f"OpenCV import failed: {exc}"
+
+    cv2_file = getattr(mod, "__file__", None) or "<namespace/unknown>"
+    cv2_ver = getattr(mod, "__version__", None) or "<unknown>"
+    if not hasattr(mod, "VideoCapture"):
+        return (
+            False,
+            mod,
+            f"Broken cv2 module (missing VideoCapture): __file__={cv2_file}, __version__={cv2_ver}",
+        )
+    return True, mod, f"cv2 OK: __file__={cv2_file}, __version__={cv2_ver}"
+
+
+def open_camera(
+    camera_index: int = 0,
+    width: int = 640,
+    height: int = 480,
+    fps: int = 30,
+) -> tuple[Any, bool]:
+    """Open a webcam with OS-specific backend fallbacks.
+
+    Returns ``(cap_or_None, reading_from_vcam)``. Raises ``RuntimeError`` with
+    ``cv2.__file__`` and ``cv2.__version__`` diagnostics if OpenCV is broken.
+    """
+    import sys
+
+    ok, cv2, diag = validate_cv2()
+    if not ok or cv2 is None:
+        raise RuntimeError(diag)
+
+    indices: list[int] = [int(camera_index)]
+    if int(camera_index) != 0:
+        indices.append(0)
+
+    backends: list[int | None] = []
+    if sys.platform == "win32":
+        # Default backend first, then CAP_DSHOW, then CAP_MSMF.
+        backends.append(None)
+        for attr in ("CAP_DSHOW", "CAP_MSMF"):
+            b = getattr(cv2, attr, None)
+            if b is not None and b not in backends:
+                backends.append(b)
+    elif sys.platform == "darwin":
+        for attr in ("CAP_AVFOUNDATION", "CAP_ANY"):
+            b = getattr(cv2, attr, None)
+            if b is not None and b not in backends:
+                backends.append(b)
+        backends.append(None)
+    else:
+        for attr in ("CAP_ANY", "CAP_V4L2"):
+            b = getattr(cv2, attr, None)
+            if b is not None and b not in backends:
+                backends.append(b)
+        backends.append(None)
+
+    for idx in indices:
+        for b in backends:
+            cap = None
+            try:
+                cap = cv2.VideoCapture(idx) if b is None else cv2.VideoCapture(idx, b)
+                if cap is not None and cap.isOpened():
+                    if width:
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                    if height:
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                    if fps:
+                        cap.set(cv2.CAP_PROP_FPS, fps)
+                    return cap, False
+            except Exception:
+                pass
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+    if sys.platform.startswith("linux") and os.path.exists("/dev/video10"):
+        cap = None
+        try:
+            cap = cv2.VideoCapture("/dev/video10")
+            if cap is not None and cap.isOpened():
+                return cap, True
+        except Exception:
+            pass
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    return None, False
