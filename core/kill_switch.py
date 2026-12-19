@@ -120,10 +120,15 @@ class KillSwitch:
     def notify_escape_press(self) -> bool:
         """Called on Escape key press from Qt window or global listener.
 
+        Only triggers when BT-7274 is actively typing or running a task
+        (`self._active` is True), so pressing Esc twice while idle never fires.
         Returns True if rapid double-Esc triggered an immediate abort.
         """
         now = time.monotonic()
         with self._lock:
+            if not self._active:
+                self._last_esc_tap = 0.0
+                return False
             delta = now - self._last_esc_tap
             self._last_esc_tap = now
         if 0.02 <= delta <= DOUBLE_ESC_WINDOW_S:
