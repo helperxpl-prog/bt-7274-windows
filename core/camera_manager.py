@@ -44,8 +44,8 @@ STATE_ACTIVE = "active"
 STATE_RECONNECTING = "reconnecting"
 STATE_ERROR = "error"
 
-_WARMUP_TIMEOUT_SEC = 2.0
-_WARMUP_MAX_READS = 25
+_WARMUP_TIMEOUT_SEC = 3.5
+_WARMUP_MAX_READS = 40
 _WARMUP_RETRY_SLEEP = 0.05
 _MAX_CONSECUTIVE_FAILURES = 15
 _MAX_RECONNECT_ATTEMPTS = 5
@@ -152,13 +152,33 @@ def actionable_camera_error(
     )
 
 
-def apply_capture_properties(cv2_mod: Any, cap: Any, width: int, height: int, fps: int) -> None:
-    """Apply low-latency capture properties safely (ignoring unsupported flags)."""
+def apply_capture_properties(
+    cv2_mod: Any,
+    cap: Any,
+    width: int,
+    height: int,
+    fps: int,
+    *,
+    platform_name: Optional[str] = None,
+) -> None:
+    """Apply practical low-latency capture properties safely.
+
+    On Windows DirectShow/MSMF, forcing CAP_PROP_BUFFERSIZE or CAP_PROP_FPS
+    before the first read can stall or produce empty frames on several laptop
+    webcams, so Windows only sets width/height (with a native-defaults retry
+    in ``_open_device`` if warm-up fails).
+    """
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
     prop_buf = getattr(cv2_mod, "CAP_PROP_BUFFERSIZE", None)
     prop_w = getattr(cv2_mod, "CAP_PROP_FRAME_WIDTH", None)
     prop_h = getattr(cv2_mod, "CAP_PROP_FRAME_HEIGHT", None)
     prop_fps = getattr(cv2_mod, "CAP_PROP_FPS", None)
-    for prop, val in ((prop_buf, 1), (prop_w, width), (prop_h, height), (prop_fps, fps)):
+    pairs = (
+        ((prop_w, width), (prop_h, height))
+        if plat == "win32"
+        else ((prop_buf, 1), (prop_w, width), (prop_h, height), (prop_fps, fps))
+    )
+    for prop, val in pairs:
         if prop is None or not val:
             continue
         try:
@@ -573,7 +593,7 @@ class CameraManager:
                     cap = cv2_mod.VideoCapture(i) if b_val is None else cv2_mod.VideoCapture(i, b_val)
                     if cap is not None and cap.isOpened():
                         opened_any = True
-                        apply_capture_properties(cv2_mod, cap, self._width, self._height, self._fps)
+                        apply_capture_properties(cv2_mod, cap, self._width, self._height, self._fps, platform_name=plat)
                         ret, frame = cap.read()
                         if ret and is_valid_frame(frame):
                             label = names[i] if i < len(names) else f"Camera {i}"
@@ -646,7 +666,7 @@ class CameraManager:
                         _safe_release(cap)
                         continue
 
-                    apply_capture_properties(cv2_mod, cap, width, height, fps)
+                    apply_capture_properties(cv2_mod, cap, width, height, fps, platform_name=plat)
 
                     # Warm-up verification: confirm real non-empty frame arrives
                     first_frame = self._warmup_read(cap)
@@ -665,6 +685,28 @@ class CameraManager:
                         self._warmup_timeout,
                     )
                     _safe_release(cap)
+                    cap = None
+
+                    # On Windows, some webcams reject requested 640x480 and emit no frames;
+                    # retry once using the camera driver's native defaults (no cap.set calls).
+                    if plat == "win32" and not self._stop_event.is_set():
+                        retry_cap = None
+                        try:
+                            retry_cap = cv2_mod.VideoCapture(idx) if b_val is None else cv2_mod.VideoCapture(idx, b_val)
+                            if retry_cap is not None and retry_cap.isOpened():
+                                first_frame = self._warmup_read(retry_cap)
+                                if first_frame is not None:
+                                    log.info(
+                                        "Camera opened with native defaults: index=%d backend=%s shape=%s",
+                                        idx,
+                                        b_name,
+                                        getattr(first_frame, "shape", "?"),
+                                    )
+                                    return retry_cap, idx, b_name, first_frame, False, attempted
+                            _safe_release(retry_cap)
+                        except Exception as exc:
+                            log.warning("Camera native-defaults retry exception (%s): %s", tag, exc)
+                            _safe_release(retry_cap)
                 except Exception as exc:
                     log.warning("Camera open exception (%s): %s", tag, exc)
                     _safe_release(cap)

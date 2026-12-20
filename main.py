@@ -1158,18 +1158,21 @@ class BTLive:
                 return
             if low in ("show webcam", "show my video", "show camera feed", "webcam feed on", "turn on webcam feed", "pip on", "enable pip", "pilot feed on", "optic feed on"):
                 if hasattr(self.ui, "toggle_webcam_pip"):
-                    self.ui.toggle_webcam_pip(True)
-                    self.speak("Pilot optic feed online, Pilot.")
+                    st = self.ui.toggle_webcam_pip(True)
+                    if st:
+                        self.speak("Gesture optic preview online, Pilot.")
+                    else:
+                        self.speak("Standalone pilot feed is disabled, Pilot. Enable gestures to view the hand tracking preview.")
                 return
             if low in ("hide webcam", "hide my video", "hide camera feed", "webcam feed off", "turn off webcam feed", "pip off", "disable pip", "pilot feed off", "optic feed off"):
                 if hasattr(self.ui, "toggle_webcam_pip"):
                     self.ui.toggle_webcam_pip(False)
-                    self.speak("Pilot optic feed offline, Pilot.")
+                    self.speak("Gesture optic preview hidden, Pilot.")
                 return
             if low in ("toggle webcam", "toggle webcam feed", "toggle pip", "toggle video feed", "webcam pip"):
                 if hasattr(self.ui, "toggle_webcam_pip"):
                     st = self.ui.toggle_webcam_pip()
-                    self.speak(f"Pilot optic feed {'online' if st else 'offline'}, Pilot.")
+                    self.speak(f"Gesture optic preview {'online' if st else 'offline'}, Pilot.")
                 return
 
         if self._sleep_mode:

@@ -158,12 +158,65 @@ class TestCameraManager(unittest.TestCase):
             # Failed DSHOW capture must have been released
             dshow_caps = [c for _, b, c in fake.calls if b == _FakeCV2.CAP_DSHOW]
             self.assertTrue(dshow_caps and all(c.released for c in dshow_caps))
-            # Capture properties must have been applied on the winning MSMF capture
+            # Windows sets width/height without forcing BUFFERSIZE/FPS before first read
             msmf_cap = [c for _, b, c in fake.calls if b == _FakeCV2.CAP_MSMF][0]
-            self.assertEqual(msmf_cap.props.get(_FakeCV2.CAP_PROP_BUFFERSIZE), 1)
             self.assertEqual(msmf_cap.props.get(_FakeCV2.CAP_PROP_FRAME_WIDTH), 640)
             self.assertEqual(msmf_cap.props.get(_FakeCV2.CAP_PROP_FRAME_HEIGHT), 480)
-            self.assertEqual(msmf_cap.props.get(_FakeCV2.CAP_PROP_FPS), 30)
+            self.assertNotIn(_FakeCV2.CAP_PROP_BUFFERSIZE, msmf_cap.props)
+            self.assertNotIn(_FakeCV2.CAP_PROP_FPS, msmf_cap.props)
+        finally:
+            mgr.shutdown()
+
+    def test_windows_retries_native_defaults_when_set_breaks_frames(self):
+        good_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        class _RejectSetCapture(_FakeCapture):
+            def read(self):
+                # If caller forced width/height, simulate driver returning empty frames
+                if _FakeCV2.CAP_PROP_FRAME_WIDTH in self.props or _FakeCV2.CAP_PROP_FRAME_HEIGHT in self.props:
+                    return False, None
+                return super().read()
+
+        def factory(idx, backend):
+            if idx == 0 and backend == _FakeCV2.CAP_DSHOW:
+                return _RejectSetCapture(idx, backend, opened=True, frames=[(True, good_frame)])
+            return _FakeCapture(idx, backend, opened=False)
+
+        fake = _FakeCV2(factory)
+        mgr = CameraManager(cv2_mod=fake, platform_name="win32", get_index_fn=lambda: 0, warmup_timeout=0.2)
+        try:
+            mgr.acquire("gestures")
+            self.assertTrue(_wait_until(lambda: mgr.state == STATE_ACTIVE, timeout=2.5))
+            info = mgr.get_opened_info()
+            self.assertEqual(info["index"], 0)
+            self.assertEqual(info["backend"], "CAP_DSHOW")
+            # First attempt (with cap.set) was released; second attempt (native defaults) won
+            self.assertEqual(len(fake.calls), 2)
+            self.assertTrue(fake.calls[0][2].released)
+            self.assertFalse(fake.calls[1][2].released)
+            self.assertEqual(fake.calls[1][2].props, {})
+        finally:
+            mgr.shutdown()
+
+    def test_gesture_tracker_unique_consumer_ids_prevent_rapid_toggle_race(self):
+        from core.gesture_tracker import GestureTracker
+
+        fake = _FakeCV2(lambda i, b: _FakeCapture(i, b))
+        mgr = CameraManager(cv2_mod=fake, platform_name="win32", get_index_fn=lambda: 0, warmup_timeout=0.25)
+        try:
+            gt1 = GestureTracker(camera_index=0, camera_manager=mgr)
+            gt2 = GestureTracker(camera_index=0, camera_manager=mgr)
+            self.assertNotEqual(gt1._consumer_name, gt2._consumer_name)
+            mgr.acquire(gt1._consumer_name)
+            mgr.acquire(gt2._consumer_name)
+            self.assertTrue(_wait_until(lambda: mgr.state == STATE_ACTIVE, timeout=2.0))
+            # Late release from gt1 must NOT kill gt2's camera subscription
+            mgr.release(gt1._consumer_name)
+            self.assertEqual(mgr.state, STATE_ACTIVE)
+            self.assertEqual(mgr.get_active_consumers(), {gt2._consumer_name})
+            # Releasing gt2 releases the hardware cleanly
+            mgr.release(gt2._consumer_name)
+            self.assertEqual(mgr.state, STATE_IDLE)
         finally:
             mgr.shutdown()
 

@@ -21,6 +21,7 @@ Gestures:
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import shutil
@@ -172,6 +173,7 @@ GESTURE_PROFILES = {
 
 class GestureTracker:
     CONSUMER_NAME = "gestures"
+    _INSTANCE_COUNTER = itertools.count(1)
 
     def __init__(
         self,
@@ -197,9 +199,11 @@ class GestureTracker:
         self.on_disable = on_disable
         self.on_state = on_state
         self._camera_mgr = camera_manager
+        self._consumer_name: str = f"gestures-{next(self._INSTANCE_COUNTER)}"
         self._camera_state: str = "idle"
         self._camera_detail: str = ""
         self._state_listener = None
+        self._error_emitted: bool = False
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -1354,6 +1358,7 @@ class GestureTracker:
 
         mgr = self._get_cam_manager()
         self._last_frame_id = 0
+        self._error_emitted = False
         self._running = True
         self._emit_state("starting", f"Opening camera {self.camera_index}...")
 
@@ -1361,15 +1366,19 @@ class GestureTracker:
             def _on_cam_state(state: str, detail: str) -> None:
                 if not self._running and state not in ("idle", "error"):
                     return
-                if state in ("starting", "active", "reconnecting", "error"):
-                    if state == "error":
-                        self._running = False
+                if state == "error":
+                    self._running = False
+                    if not self._error_emitted:
+                        self._error_emitted = True
+                        self._emit_state("error", detail)
+                    return
+                if state in ("starting", "active", "reconnecting"):
                     self._emit_state(state, detail)
             self._state_listener = _on_cam_state
         mgr.add_state_listener(self._state_listener)
 
         ok = mgr.acquire(
-            self.CONSUMER_NAME,
+            self._consumer_name,
             camera_index=self.camera_index,
             width=640,
             height=480,
@@ -1403,7 +1412,7 @@ class GestureTracker:
             except Exception:
                 pass
             try:
-                mgr.release(self.CONSUMER_NAME)
+                mgr.release(self._consumer_name)
             except Exception:
                 pass
         cur = threading.current_thread()
@@ -1444,7 +1453,7 @@ class GestureTracker:
             last_frame_id=self._last_frame_id,
             timeout=timeout,
             copy=False,
-            consumer_name=self.CONSUMER_NAME,
+            consumer_name=self._consumer_name,
         )
         if frame is not None:
             self._last_frame_id = fid
@@ -1455,10 +1464,21 @@ class GestureTracker:
             return frame
         state, detail = mgr.get_state()
         if state == "error":
-            if self.on_log:
-                self.on_log(f"ERR: {detail or 'Camera failed to deliver frames.'}")
-            self._emit_state("error", detail or "Camera failed to deliver frames.")
             self._running = False
+            if not self._error_emitted:
+                self._error_emitted = True
+                err_txt = detail or "Camera failed to deliver frames."
+                if self.on_log:
+                    self.on_log(f"ERR: {err_txt}")
+                self._emit_state("error", err_txt)
+        elif state == "idle" and self._running:
+            self._running = False
+            if not self._error_emitted:
+                self._error_emitted = True
+                err_txt = "Camera stream closed unexpectedly."
+                if self.on_log:
+                    self.on_log(f"ERR: {err_txt}")
+                self._emit_state("error", err_txt)
         return None
 
     def _worker_loop(self) -> None:
@@ -1486,7 +1506,7 @@ class GestureTracker:
             except Exception:
                 pass
             try:
-                mgr.release(self.CONSUMER_NAME)
+                mgr.release(self._consumer_name)
             except Exception:
                 pass
             self._release_pinch()
@@ -1505,7 +1525,13 @@ class GestureTracker:
             self._emit_state("error", msg)
             return
 
-        base_options = python.BaseOptions(model_asset_path=model_path)
+        try:
+            # Prefer model_asset_buffer so Windows paths with spaces/Unicode or PyInstaller
+            # frozen directories never fail inside MediaPipe's C++ file loader.
+            model_bytes = Path(model_path).read_bytes()
+            base_options = python.BaseOptions(model_asset_buffer=model_bytes)
+        except Exception:
+            base_options = python.BaseOptions(model_asset_path=model_path)
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
             running_mode=vision.RunningMode.IMAGE,
@@ -1522,6 +1548,7 @@ class GestureTracker:
             self._emit_state("error", msg)
             return
 
+        detect_errors = 0
         try:
             while self._running:
                 frame = self._next_frame(timeout=0.25)
@@ -1535,6 +1562,7 @@ class GestureTracker:
 
                 try:
                     detection_result = detector.detect(mp_image)
+                    detect_errors = 0
                     if detection_result.hand_landmarks:
                         landmarks = detection_result.hand_landmarks[0]
                         fh, fw = frame.shape[:2]
@@ -1551,7 +1579,11 @@ class GestureTracker:
                             self.on_frame(annotated)
                         except Exception:
                             pass
-                except Exception:
+                except Exception as exc:
+                    detect_errors += 1
+                    if detect_errors == 1 or detect_errors % 30 == 0:
+                        if self.on_log:
+                            self.on_log(f"ERR: Gesture frame processing failed ({detect_errors}x): {exc}")
                     time.sleep(0.01)
                     continue
         finally:
@@ -1575,6 +1607,7 @@ class GestureTracker:
             self._emit_state("error", msg)
             return
 
+        detect_errors = 0
         try:
             while self._running:
                 frame = self._next_frame(timeout=0.25)
@@ -1587,6 +1620,7 @@ class GestureTracker:
 
                 try:
                     res = hands.process(rgb)
+                    detect_errors = 0
                     if res.multi_hand_landmarks:
                         landmarks = res.multi_hand_landmarks[0].landmark
                         fh, fw = frame.shape[:2]
@@ -1603,7 +1637,11 @@ class GestureTracker:
                             self.on_frame(annotated)
                         except Exception:
                             pass
-                except Exception:
+                except Exception as exc:
+                    detect_errors += 1
+                    if detect_errors == 1 or detect_errors % 30 == 0:
+                        if self.on_log:
+                            self.on_log(f"ERR: Gesture frame processing failed ({detect_errors}x): {exc}")
                     time.sleep(0.01)
                     continue
         finally:
