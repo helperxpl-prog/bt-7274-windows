@@ -108,7 +108,6 @@ def _detect_camera_index() -> int:
         if cams:
             chosen = int(cams[0]["index"])
             print(f"[Vision] ✅ Camera detected via camera_devices at index {chosen} ({cams[0]['name']})")
-            _save_config_key("camera_index", chosen)
             return chosen
     except Exception:
         pass
@@ -118,20 +117,17 @@ def _detect_camera_index() -> int:
     for idx in range(6):
         if _probe_camera(idx, backend):
             print(f"[Vision] ✅ Camera found at index {idx}")
-            _save_config_key("camera_index", idx)
             return idx
         print(f"[Vision] ⚠️  Camera index {idx}: no usable frame")
 
     print("[Vision] ⚠️  No camera found — defaulting to index 0")
-    _save_config_key("camera_index", 0)
     return 0
 
 
 def _get_camera_index() -> int:
-    cfg = _load_config()
-    if "camera_index" in cfg:
-        return int(cfg["camera_index"])
-    return _detect_camera_index()
+    from memory.config_manager import get_camera_index
+    idx = get_camera_index()
+    return int(idx) if idx is not None else _detect_camera_index()
 
 
 def _capture_camera() -> tuple[bytes, str]:

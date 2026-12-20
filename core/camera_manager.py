@@ -353,7 +353,8 @@ def _mark_readonly(frame: Any) -> Any:
 def _default_get_camera_index() -> int:
     try:
         from memory.config_manager import get_camera_index
-        return int(get_camera_index())
+        idx = get_camera_index()
+        return int(idx) if idx is not None else 0
     except Exception:
         return 0
 
@@ -397,6 +398,7 @@ class CameraManager:
         self._width: int = _DEFAULT_WIDTH
         self._height: int = _DEFAULT_HEIGHT
         self._fps: int = _DEFAULT_FPS
+        self._strict_index: bool = False
 
         self._latest_frame: Any = None
         self._frame_id: int = 0
@@ -486,6 +488,7 @@ class CameraManager:
         width: int = _DEFAULT_WIDTH,
         height: int = _DEFAULT_HEIGHT,
         fps: int = _DEFAULT_FPS,
+        strict_index: bool = False,
     ) -> bool:
         """Subscribe ``consumer_name`` to the single shared camera stream.
 
@@ -522,6 +525,7 @@ class CameraManager:
                 self._width = int(width or _DEFAULT_WIDTH)
                 self._height = int(height or _DEFAULT_HEIGHT)
                 self._fps = int(fps or _DEFAULT_FPS)
+                self._strict_index = bool(strict_index)
                 self._stop_event.clear()
                 self._switch_event.clear()
                 self._state = STATE_STARTING
@@ -789,9 +793,9 @@ class CameraManager:
                 return None, None, "", None, False, [reason]
 
         indices: list[int] = [int(requested_index)]
-        if int(requested_index) != 0:
-            indices.append(0)
         if probe_fallback:
+            if int(requested_index) != 0:
+                indices.append(0)
             for extra in range(_MAX_PROBE_INDICES):
                 if extra not in indices:
                     indices.append(extra)
@@ -1025,9 +1029,10 @@ class CameraManager:
                 width = self._width
                 height = self._height
                 fps = self._fps
+                strict_idx = self._strict_index
 
             cap, opened_idx, backend_name, first_frame, is_vcam, attempted = self._open_device(
-                cv2_mod, req_idx, width, height, fps, probe_fallback=True
+                cv2_mod, req_idx, width, height, fps, probe_fallback=(not strict_idx)
             )
             if self._stop_event.is_set():
                 return

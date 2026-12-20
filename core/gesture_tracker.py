@@ -190,8 +190,10 @@ class GestureTracker:
         on_disable: Optional[Callable[[], None]] = None,
         on_state: Optional[Callable[[str, str], None]] = None,
         camera_manager=None,
+        strict_index: bool = False,
     ):
         self.camera_index = camera_index
+        self._strict_index = bool(strict_index)
         self._current_profile: str = "balanced"
         self.on_feedback = on_feedback
         self.on_swipe = on_swipe
@@ -1386,6 +1388,7 @@ class GestureTracker:
             width=640,
             height=480,
             fps=30,
+            strict_index=self._strict_index,
         )
         if not ok:
             mgr.remove_state_listener(self._state_listener)

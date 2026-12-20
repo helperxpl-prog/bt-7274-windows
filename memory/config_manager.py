@@ -627,18 +627,26 @@ def save_output_device(name: str) -> None:
     _patch_config(output_device=(name or "").strip())
 
 
-def get_camera_index() -> int:
-    """Active camera index for vision, PiP, and gesture tracking (default: 0)."""
-    try:
-        val = load_api_keys().get("camera_index", 0)
-        return int(val)
-    except (TypeError, ValueError):
-        return 0
+_SESSION_CAMERA_INDEX: int | None = None
 
 
-def save_camera_index(index: int) -> None:
-    """Persist active camera index to api_keys.json."""
-    _patch_config(camera_index=int(index))
+def get_camera_index() -> int | None:
+    """Session-only selected camera index (never persisted to api_keys.json).
+
+    Returns ``None`` until the user explicitly chooses a camera in this session,
+    preventing stale saved indices (e.g. a static virtual camera) from being
+    auto-selected on launch.
+    """
+    return _SESSION_CAMERA_INDEX
+
+
+def save_camera_index(index: int | None) -> None:
+    """Store active camera index for the current session only (not saved to disk)."""
+    global _SESSION_CAMERA_INDEX
+    if index is None:
+        _SESSION_CAMERA_INDEX = None
+    else:
+        _SESSION_CAMERA_INDEX = int(index)
 
 
 def get_plugin_enabled(plugin_name: str) -> bool:

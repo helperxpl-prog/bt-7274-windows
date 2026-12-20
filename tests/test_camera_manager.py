@@ -431,6 +431,28 @@ class TestCameraManager(unittest.TestCase):
         finally:
             mgr.shutdown()
 
+    def test_session_only_camera_index_ignores_disk_and_strict_index(self):
+        from memory import config_manager
+
+        # Session camera index must start unset (None) regardless of api_keys.json on disk
+        config_manager.save_camera_index(None)
+        self.assertIsNone(config_manager.get_camera_index())
+        config_manager.save_camera_index(0)
+        self.assertEqual(config_manager.get_camera_index(), 0)
+        config_manager.save_camera_index(None)
+        self.assertIsNone(config_manager.get_camera_index())
+
+        # strict_index=True must ONLY attempt the chosen index (never jump to index 0)
+        fake = _FakeCV2(lambda i, b: _FakeCapture(i, b, opened=(i == 0)))
+        mgr = CameraManager(cv2_mod=fake, platform_name="win32", get_index_fn=lambda: 0, warmup_timeout=0.15)
+        try:
+            mgr.acquire("gestures", camera_index=2, strict_index=True)
+            self.assertTrue(_wait_until(lambda: mgr.state == STATE_ERROR, timeout=2.0))
+            tried_indices = {i for i, _, _ in fake.calls}
+            self.assertEqual(tried_indices, {2})
+        finally:
+            mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

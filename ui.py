@@ -4887,7 +4887,10 @@ class CustomizeOverlay(QWidget):
 
         # Populate a fast non-blocking placeholder while probing in the background.
         self._cam_combo.clear()
-        self._cam_combo.addItem(f"Camera {cur_idx} (saved)", cur_idx)
+        if cur_idx is not None:
+            self._cam_combo.addItem(f"Camera {cur_idx} (this session)", cur_idx)
+        else:
+            self._cam_combo.addItem("Select camera (click Refresh to scan)", None)
         self._cam_combo.setCurrentIndex(0)
 
         if not async_probe or getattr(self, "_cam_scan_running", False):
@@ -4919,12 +4922,11 @@ class CustomizeOverlay(QWidget):
             found_match = False
             for c in (cams or []):
                 self._cam_combo.addItem(c["name"], c["index"])
-                if c["index"] == cur_idx:
+                if cur_idx is not None and c["index"] == cur_idx:
                     self._cam_combo.setCurrentIndex(self._cam_combo.count() - 1)
                     found_match = True
-            if not found_match and cur_idx is not None:
-                self._cam_combo.addItem(f"Camera {cur_idx} (saved)", cur_idx)
-                self._cam_combo.setCurrentIndex(self._cam_combo.count() - 1)
+            if not found_match and self._cam_combo.count() > 0:
+                self._cam_combo.setCurrentIndex(0)
         except Exception:
             if self._cam_combo.count() == 0:
                 self._cam_combo.addItem("Default Camera (0)", 0)
@@ -5489,7 +5491,7 @@ class CameraDeviceOverlay(_HudOverlay):
 
         self._cam_scan_running = False
         self._cams_sig.connect(self._on_cams_loaded)
-        self._refresh_list(False)
+        self._refresh_list(True)
 
         note = QLabel("Applying live-switches the active camera feed and gesture tracker.")
         note.setWordWrap(True)
@@ -5533,7 +5535,10 @@ class CameraDeviceOverlay(_HudOverlay):
             self._on_cams_loaded(cached)
             return
         self._cam_box.clear()
-        self._cam_box.addItem(f"Camera {cur_idx} (saved)", cur_idx)
+        if cur_idx is not None:
+            self._cam_box.addItem(f"Camera {cur_idx} (this session)", cur_idx)
+        else:
+            self._cam_box.addItem("Scanning available cameras...", None)
         self._cam_box.setCurrentIndex(0)
         if self._cam_scan_running:
             return
@@ -5561,24 +5566,21 @@ class CameraDeviceOverlay(_HudOverlay):
         found_match = False
         for c in (cams or []):
             self._cam_box.addItem(c["name"], c["index"])
-            if c["index"] == cur_idx:
+            if cur_idx is not None and c["index"] == cur_idx:
                 self._cam_box.setCurrentIndex(self._cam_box.count() - 1)
                 found_match = True
-        if not found_match and cur_idx is not None:
-            self._cam_box.addItem(f"Camera {cur_idx} (saved)", cur_idx)
-            self._cam_box.setCurrentIndex(self._cam_box.count() - 1)
+        if not found_match and self._cam_box.count() > 0:
+            self._cam_box.setCurrentIndex(0)
 
     def _apply(self):
-        from memory.config_manager import get_camera_index, save_camera_index
+        from memory.config_manager import save_camera_index
         selected = self._cam_box.currentData()
         if selected is None:
-            selected = 0
+            return
         selected = int(selected)
-        old_idx = get_camera_index()
         save_camera_index(selected)
         self.hide()
-        if selected != old_idx:
-            self.picked.emit(selected)
+        self.picked.emit(selected)
 
 
 
@@ -7286,6 +7288,12 @@ class MainWindow(QMainWindow):
                     pass
                 threading.Thread(target=gt.stop, daemon=True, name="stop-gesture-tracker-err").start()
             self._update_gesture_btn_ui(False)
+            # Clear session choice on camera error so next click lets the pilot pick another camera
+            try:
+                from memory.config_manager import save_camera_index
+                save_camera_index(None)
+            except Exception:
+                pass
             err_msg = detail or "Camera unavailable or blocked."
             self._log.append_log(f"ERR: {err_msg}")
             self.hud.show_gesture_feedback("◈ CAMERA ERROR — SEE LOG")
@@ -8478,6 +8486,16 @@ class MainWindow(QMainWindow):
                 self._update_gesture_btn_ui(False)
                 return
 
+            from memory.config_manager import get_camera_index
+            cam_idx = get_camera_index()
+            if cam_idx is None:
+                # No camera saved or chosen yet — prompt user to pick one for this session.
+                self._update_gesture_btn_ui(False)
+                self._log.append_log("SYS: Select which camera to use for gesture tracking.")
+                self._pending_start_gestures = True
+                self._open_camera_devices()
+                return
+
             # Cleanly retire any previous tracker instance (unique consumer ID prevents release races).
             prev_gt = self._gesture_tracker
             self._gesture_tracker = None
@@ -8491,9 +8509,7 @@ class MainWindow(QMainWindow):
                     pass
                 threading.Thread(target=prev_gt.stop, daemon=True, name="stop-gesture-tracker-prev").start()
 
-            from memory.config_manager import get_camera_index
-            cam_idx = get_camera_index()
-
+            # Use exact user-selected camera index (strict_index=True so BT never jumps to a wrong/virtual camera)
             self._gesture_active_logged = False
             self._gesture_preview_dismissed = False
             self._update_gesture_btn_ui(False, label_override="STARTING...")
@@ -8501,6 +8517,7 @@ class MainWindow(QMainWindow):
             try:
                 gt = _GT(
                     camera_index=cam_idx,
+                    strict_index=True,
                     on_feedback=lambda txt, _g=cur_gen: self._gesture_feedback_sig.emit(txt) if _g == self._gesture_gen else None,
                     on_swipe=lambda d, _g=cur_gen: self._gesture_swipe_sig.emit(d) if _g == self._gesture_gen else None,
                     on_pan=lambda dx, dy, _g=cur_gen: self._gesture_pan_sig.emit(dx, dy) if _g == self._gesture_gen else None,
@@ -10032,9 +10049,16 @@ class MainWindow(QMainWindow):
 
     def _on_camera_device_applied(self, new_idx: int):
         from core.camera_devices import get_camera_name
+        from memory.config_manager import save_camera_index
+        save_camera_index(int(new_idx))
         name = get_camera_name(new_idx)
-        self._log.append_log(f"SYS: Camera device updated to index {new_idx} ({name}).")
+        self._log.append_log(f"SYS: Camera device selected for this session: index {new_idx} ({name}).")
         self.hud.show_gesture_feedback(f"◈ CAM: {new_idx}")
+
+        if getattr(self, "_pending_start_gestures", False):
+            self._pending_start_gestures = False
+            self._toggle_gestures(True)
+            return
 
         # Live-switch the shared camera stream without restarting consumers
         try:
