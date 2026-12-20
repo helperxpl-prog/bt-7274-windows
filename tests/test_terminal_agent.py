@@ -187,9 +187,9 @@ class TestLiveTyperAndKillSwitch(unittest.TestCase):
         def _fake_type_char(ch):
             typed.append(ch)
             if len(typed) == 5:
-                # Rapid double-Esc press!
+                # Rapid double-Esc press (0.08s avoids Windows ~15.6ms timer jitter dropping below 0.02s debounce)
                 ks.notify_escape_press()
-                time.sleep(0.03)
+                time.sleep(0.08)
                 ks.notify_escape_press()
             return ActionResult(True, "ok")
 

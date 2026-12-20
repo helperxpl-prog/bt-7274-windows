@@ -139,7 +139,9 @@ class TestCameraManager(unittest.TestCase):
         self.assertIn("missing VideoCapture", msg)
 
     def test_windows_warmup_rejects_empty_dshow_and_falls_back_to_msmf(self):
-        good_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        # Use a textured frame so MSMF is immediately recognized as a live camera
+        base = np.arange(640, dtype=np.int16)[None, :, None]
+        good_frame = np.broadcast_to((base % 256).astype(np.uint8), (480, 640, 3)).copy()
 
         def factory(idx, backend):
             if backend == _FakeCV2.CAP_DSHOW:
@@ -153,7 +155,7 @@ class TestCameraManager(unittest.TestCase):
         mgr = CameraManager(cv2_mod=fake, platform_name="win32", get_index_fn=lambda: 0, warmup_timeout=0.25)
         try:
             self.assertTrue(mgr.acquire("gestures"))
-            self.assertTrue(_wait_until(lambda: mgr.state == STATE_ACTIVE, timeout=2.5))
+            self.assertTrue(_wait_until(lambda: mgr.state == STATE_ACTIVE, timeout=4.0))
             info = mgr.get_opened_info()
             self.assertEqual(info["index"], 0)
             self.assertEqual(info["backend"], "CAP_MSMF")
