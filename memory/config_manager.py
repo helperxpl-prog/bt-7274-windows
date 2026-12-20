@@ -627,26 +627,34 @@ def save_output_device(name: str) -> None:
     _patch_config(output_device=(name or "").strip())
 
 
-_SESSION_CAMERA_INDEX: int | None = None
+_SESSION_CAMERA_INDEX: int = 0
+_CAMERA_USER_SELECTED: bool = False
 
 
-def get_camera_index() -> int | None:
-    """Session-only selected camera index (never persisted to api_keys.json).
+def get_camera_index() -> int:
+    """Session-only camera index; always starts on default system camera ``0``.
 
-    Returns ``None`` until the user explicitly chooses a camera in this session,
-    preventing stale saved indices (e.g. a static virtual camera) from being
-    auto-selected on launch.
+    Ignores any stale ``camera_index`` left in ``api_keys.json`` so launch
+    always uses the system default webcam unless changed in Settings for the
+    current session.
     """
     return _SESSION_CAMERA_INDEX
 
 
+def is_camera_user_selected() -> bool:
+    """Return True if the pilot explicitly selected a camera in this session."""
+    return _CAMERA_USER_SELECTED
+
+
 def save_camera_index(index: int | None) -> None:
-    """Store active camera index for the current session only (not saved to disk)."""
-    global _SESSION_CAMERA_INDEX
+    """Update camera index for the current session only (never saved to disk)."""
+    global _SESSION_CAMERA_INDEX, _CAMERA_USER_SELECTED
     if index is None:
-        _SESSION_CAMERA_INDEX = None
+        _SESSION_CAMERA_INDEX = 0
+        _CAMERA_USER_SELECTED = False
     else:
         _SESSION_CAMERA_INDEX = int(index)
+        _CAMERA_USER_SELECTED = True
 
 
 def get_plugin_enabled(plugin_name: str) -> bool:

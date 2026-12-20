@@ -3610,7 +3610,7 @@ class CustomizeOverlay(QWidget):
         if idx == 1 and not self._ai_scanned_once:
             self._ai_start_scan(force=False)
         elif idx == 4 and not self._cam_loaded_once:
-            self._populate_cam_combo(force=False, async_probe=True)
+            self._populate_cam_combo(force=True, async_probe=True)
         elif idx == 6 and not self._mem_loaded_once:
             self._mem_loaded_once = True
             self._refresh_memory_list()
@@ -4887,10 +4887,8 @@ class CustomizeOverlay(QWidget):
 
         # Populate a fast non-blocking placeholder while probing in the background.
         self._cam_combo.clear()
-        if cur_idx is not None:
-            self._cam_combo.addItem(f"Camera {cur_idx} (this session)", cur_idx)
-        else:
-            self._cam_combo.addItem("Select camera (click Refresh to scan)", None)
+        label = "Default Camera (0)" if cur_idx == 0 else f"Camera {cur_idx} (this session)"
+        self._cam_combo.addItem(label, cur_idx)
         self._cam_combo.setCurrentIndex(0)
 
         if not async_probe or getattr(self, "_cam_scan_running", False):
@@ -8486,15 +8484,9 @@ class MainWindow(QMainWindow):
                 self._update_gesture_btn_ui(False)
                 return
 
-            from memory.config_manager import get_camera_index
+            from memory.config_manager import get_camera_index, is_camera_user_selected
             cam_idx = get_camera_index()
-            if cam_idx is None:
-                # No camera saved or chosen yet — prompt user to pick one for this session.
-                self._update_gesture_btn_ui(False)
-                self._log.append_log("SYS: Select which camera to use for gesture tracking.")
-                self._pending_start_gestures = True
-                self._open_camera_devices()
-                return
+            strict_cam = is_camera_user_selected()
 
             # Cleanly retire any previous tracker instance (unique consumer ID prevents release races).
             prev_gt = self._gesture_tracker
@@ -8509,7 +8501,6 @@ class MainWindow(QMainWindow):
                     pass
                 threading.Thread(target=prev_gt.stop, daemon=True, name="stop-gesture-tracker-prev").start()
 
-            # Use exact user-selected camera index (strict_index=True so BT never jumps to a wrong/virtual camera)
             self._gesture_active_logged = False
             self._gesture_preview_dismissed = False
             self._update_gesture_btn_ui(False, label_override="STARTING...")
@@ -8517,7 +8508,7 @@ class MainWindow(QMainWindow):
             try:
                 gt = _GT(
                     camera_index=cam_idx,
-                    strict_index=True,
+                    strict_index=strict_cam,
                     on_feedback=lambda txt, _g=cur_gen: self._gesture_feedback_sig.emit(txt) if _g == self._gesture_gen else None,
                     on_swipe=lambda d, _g=cur_gen: self._gesture_swipe_sig.emit(d) if _g == self._gesture_gen else None,
                     on_pan=lambda dx, dy, _g=cur_gen: self._gesture_pan_sig.emit(dx, dy) if _g == self._gesture_gen else None,
