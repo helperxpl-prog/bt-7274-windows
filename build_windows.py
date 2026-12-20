@@ -199,6 +199,7 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.platform.base",
         "--hidden-import=core.platform.windows",
         "--hidden-import=core.ai_router",
+        "--hidden-import=core.camera_manager",
         "--hidden-import=core.secrets_store",
         "--hidden-import=core.protocols",
         "--hidden-import=core.sound_cues",
@@ -307,6 +308,21 @@ def sanitize_distribution():
         req_path = APP_DIST / req_rel
         if internal_dir.exists() and not req_path.exists():
             log(f"WARNING: Required OpenCV runtime file missing: {req_path}")
+
+    # Check that OpenCV video I/O backend DLLs (MSMF/FFmpeg) are bundled inside _internal/
+    if internal_dir.exists():
+        videoio_dlls = sorted(p.name for p in internal_dir.rglob("opencv_videoio_*.dll"))
+        if videoio_dlls:
+            log(f"Verified OpenCV video I/O backends: {', '.join(videoio_dlls)}")
+        else:
+            log(
+                "WARNING: No opencv_videoio_*.dll found in _internal/. "
+                "Verify opencv-contrib-python is installed cleanly and --collect-all=cv2 is active."
+            )
+
+    landmarker_model = APP_DIST / "config" / "hand_landmarker.task"
+    if not landmarker_model.exists():
+        log(f"WARNING: Gesture tracking model missing from dist: {landmarker_model}")
 
     for secret_name in ("api_keys.json", "secrets.enc", ".keystore", "long_term.json"):
         for leaked in APP_DIST.rglob(secret_name):

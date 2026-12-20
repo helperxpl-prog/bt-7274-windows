@@ -2818,9 +2818,16 @@ class WebcamPIPOverlay(QWidget):
         event.accept()
 
     def update_frame(self, frame_bgr) -> None:
-        """Render an annotated BGR numpy frame into the feed label without memory freezing."""
+        """Render a BGR numpy frame into the feed label without mutating the shared buffer."""
         try:
-            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            if frame_bgr is None:
+                return
+            try:
+                import cv2 as _cv2
+                rgb = _cv2.cvtColor(frame_bgr, _cv2.COLOR_BGR2RGB)
+            except Exception:
+                # Fallback if cv2 is unavailable: reverse channel order without mutating input
+                rgb = frame_bgr[:, :, ::-1].copy()
             h, w, ch = rgb.shape
             bytes_per_line = ch * w
             # .copy() creates an independent Qt buffer, decoupling from numpy thread memory
@@ -2832,8 +2839,25 @@ class WebcamPIPOverlay(QWidget):
                 Qt.TransformationMode.FastTransformation
             )
             self._feed_lbl.setPixmap(pix)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[PiP] Frame render error: {exc}")
+
+    def show_camera_status(self, message: str, is_error: bool = False) -> None:
+        """Display camera lifecycle or actionable error state inside the PiP feed."""
+        self.show_feedback(message[:42])
+        if is_error:
+            self._feed_lbl.clear()
+            self._feed_lbl.setWordWrap(True)
+            self._feed_lbl.setText(message)
+            self._feed_lbl.setStyleSheet(
+                "background: rgba(32, 6, 6, 180); border: 1px solid #ff5555; "
+                "border-radius: 4px; color: #ff8888; padding: 6px; font-size: 9px;"
+            )
+        else:
+            self._feed_lbl.setStyleSheet(
+                "background: rgba(0, 8, 16, 80); border: 1px solid rgba(0, 229, 255, 0.25); "
+                "border-radius: 4px;"
+            )
 
     def update_pixmap(self, pix: QPixmap) -> None:
         try:
@@ -6814,6 +6838,8 @@ class MainWindow(QMainWindow):
     _news_cmd_sig       = pyqtSignal(str, int)          # ("close"|"open", index)
     _pip_np_frame_sig   = pyqtSignal(object)            # BGR numpy frame for pilot PIP overlay
     _gesture_feedback_sig = pyqtSignal(str)           # thread-safe gesture action HUD banner
+    _gesture_state_sig  = pyqtSignal(str, str)          # (state, detail) from CameraManager / GestureTracker
+    _cam_state_sig      = pyqtSignal(str, str)          # (state, detail) for HUD / PiP camera feeds
     _disable_gestures_sig = pyqtSignal()                # closed fist -> thread-safe gesture disable
     _sleep_sig          = pyqtSignal(bool)              # low-power standby mode toggle (thread-safe)
     _toggle_gestures_sig = pyqtSignal(object)          # thread-safe gesture toggle (bool | None)
@@ -7051,6 +7077,11 @@ class MainWindow(QMainWindow):
         self._sleep_sig.connect(self.set_sleep_mode)
         self._gesture_tracker = None
         self._cam_stop = threading.Event()
+        self._hud_cam_active = False
+        self._pip_feed_active = False
+        self._cam_thread = None
+        self._gesture_state_sig.connect(self._on_gesture_state)
+        self._cam_state_sig.connect(self._on_cam_state)
 
         self._fullscreen_news_modal = FullscreenNewsModal(self.centralWidget())
         self._fullscreen_news_modal.prev_requested.connect(self._prev_fullscreen_news)
@@ -7182,87 +7213,208 @@ class MainWindow(QMainWindow):
                               Qt.AspectRatioMode.KeepAspectRatio,
                               Qt.TransformationMode.SmoothTransformation)
                 )
-            if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
-                self._pip_overlay.update_pixmap(px)
 
     def _on_pip_np_frame(self, frame_bgr) -> None:
         if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
             self._pip_overlay.update_frame(frame_bgr)
+
+    def _gestures_delivering_frames(self) -> bool:
+        gt = getattr(self, "_gesture_tracker", None)
+        return bool(gt is not None and gt.is_running and getattr(gt, "camera_state", "") == "active")
 
     def _on_gesture_feedback(self, text: str) -> None:
         self.hud.show_gesture_feedback(text)
         if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
             self._pip_overlay.show_feedback(text)
 
-    def start_camera_stream(self, for_pip_only: bool = False) -> None:
+    def _on_gesture_state(self, state: str, detail: str) -> None:
+        """Update Gesture UI strictly from real camera lifecycle state (no false ON)."""
+        if state == "starting":
+            self._update_gesture_btn_ui(False, label_override="STARTING...")
+            self.hud.show_gesture_feedback("◈ CAMERA: STARTING...")
+            try:
+                from core.subsystem_health import get_health_tracker
+                get_health_tracker().set_status("gestures", "initializing", "Opening camera...", detail)
+            except Exception:
+                pass
+        elif state == "active":
+            self._update_gesture_btn_ui(True)
+            self.hud.show_gesture_feedback("◈ GESTURE TRACKING ONLINE")
+            if getattr(self, "_gesture_active_logged", False) is False:
+                self._gesture_active_logged = True
+                self._log.append_log(
+                    f"SYS: BT-7274 Gesture Tracking online — {detail or 'camera active'} "
+                    "(Fist->Open Desktop, Pointer, Click, 2F-Scroll/Skip, ThumbsUp-Play/Pause, ClosedFist-Off, 3F-Switch, Shaka-Vol)."
+                )
+            try:
+                from core.subsystem_health import get_health_tracker
+                get_health_tracker().set_status("gestures", "online", "OPTICAL ACTIVE", detail)
+            except Exception:
+                pass
+        elif state == "reconnecting":
+            self.hud.show_gesture_feedback("◈ CAMERA: RECONNECTING...")
+            self._log.append_log(f"WARN: {detail or 'Camera feed interrupted; reconnecting...'}")
+            try:
+                from core.subsystem_health import get_health_tracker
+                get_health_tracker().set_status("gestures", "degraded", "Reconnecting...", detail)
+            except Exception:
+                pass
+        elif state == "error":
+            self._gesture_active_logged = False
+            gt = self._gesture_tracker
+            self._gesture_tracker = None
+            if gt is not None:
+                try:
+                    gt._running = False
+                    gt.emergency_release()
+                except Exception:
+                    pass
+                threading.Thread(target=gt.stop, daemon=True, name="stop-gesture-tracker-err").start()
+            self._update_gesture_btn_ui(False)
+            err_msg = detail or "Camera unavailable or blocked."
+            self._log.append_log(f"ERR: {err_msg}")
+            self.hud.show_gesture_feedback("◈ CAMERA ERROR — SEE LOG")
+            if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
+                self._pip_overlay.show_camera_status(err_msg, is_error=True)
+            try:
+                from core.subsystem_health import get_health_tracker
+                get_health_tracker().set_status("gestures", "degraded", "Camera error", err_msg)
+            except Exception:
+                pass
+
+    def _on_cam_state(self, state: str, detail: str) -> None:
+        if state == "error":
+            err_msg = detail or "Camera unavailable or blocked."
+            self._log.append_log(f"ERR: Camera feed — {err_msg}")
+            self.hud.show_gesture_feedback("◈ CAMERA ERROR — SEE LOG")
+            if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
+                self._pip_overlay.show_camera_status(err_msg, is_error=True)
+            self._pip_feed_active = False
+            if hasattr(self, '_pip_drawer_btn'):
+                self._pip_drawer_btn.setText("📷  WEBCAM FEED: OFF")
+            if self._hud_cam_active:
+                self._hud_cam_active = False
+                self._cam_stream_sig.emit(False)
+        elif state == "active":
+            if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
+                self._pip_overlay.show_camera_status("AI: [ PILOT OPTIC FEED ACTIVE ]", is_error=False)
+        elif state == "reconnecting":
+            if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
+                self._pip_overlay.show_camera_status("CAMERA RECONNECTING...", is_error=False)
+
+    def _ensure_cam_consumer_thread(self) -> None:
+        ct = getattr(self, "_cam_thread", None)
+        if ct is not None and ct.is_alive():
+            return
         self._cam_stop.clear()
-        self._cam_for_pip_only = for_pip_only
-        if not for_pip_only:
-            self._cam_stream_sig.emit(True)
         self._cam_thread = threading.Thread(target=self._cam_loop, daemon=True, name="cam-stream")
         self._cam_thread.start()
 
-    def _cam_loop(self) -> None:
-        cap = None
-        vcam_fd = None
+    def start_camera_stream(self, for_pip_only: bool = False) -> None:
+        """Subscribe HUD stream and/or Pilot Feed to the single shared CameraManager."""
         try:
-            import cv2
-            from core.camera_devices import open_camera, validate_cv2
+            from core.camera_manager import get_camera_manager
             from memory.config_manager import get_camera_index
-            ok_cv2, _, cv2_diag = validate_cv2(cv2)
-            if not ok_cv2:
-                print(f"[Camera] {cv2_diag}")
-                return
+            mgr = get_camera_manager()
             cam_idx = get_camera_index()
-            cap, reading_vcam = open_camera(cam_idx, width=640, height=480, fps=30)
-            if cap is None or not cap.isOpened():
-                return
-            # warm-up frames
-            for _ in range(5):
-                cap.read()
+            if for_pip_only:
+                self._pip_feed_active = True
+                mgr.acquire("pilot_feed", camera_index=cam_idx, width=640, height=480, fps=30)
+            else:
+                self._hud_cam_active = True
+                self._cam_stream_sig.emit(True)
+                mgr.acquire("hud_stream", camera_index=cam_idx, width=640, height=480, fps=30)
+            self._ensure_cam_consumer_thread()
+        except Exception as exc:
+            self._cam_state_sig.emit("error", f"Failed to start camera feed: {exc}")
 
-            if os.path.exists("/dev/video10") and not reading_vcam:
-                try:
-                    vcam_fd = os.open("/dev/video10", os.O_WRONLY | os.O_NONBLOCK)
-                except Exception:
-                    vcam_fd = None
+    def _cam_loop(self) -> None:
+        """Lightweight consumer loop reading shared frames from CameraManager.
 
-            while not self._cam_stop.wait(0.033) and cap.isOpened():
-                ret, frame = cap.read()
-                if ret and frame is not None:
-                    if vcam_fd is not None:
-                        try:
-                            h, w = frame.shape[:2]
-                            v_fr = cv2.resize(frame, (640, 480)) if (w, h) != (640, 480) else frame
-                            os.write(vcam_fd, cv2.cvtColor(v_fr, cv2.COLOR_BGR2BGRA).tobytes())
-                        except Exception:
-                            pass
-                    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-                    self._cam_frame_sig.emit(buf.tobytes())
+        Slow JPEG encoding / Qt rendering automatically skips intermediate frames
+        and never stalls GestureTracker.
+        """
+        mgr = None
+        last_fid = 0
+        last_state = ""
+        try:
+            from core.camera_manager import get_camera_manager, STATE_ERROR, STATE_ACTIVE, STATE_RECONNECTING
+            mgr = get_camera_manager()
+
+            while not self._cam_stop.is_set() and (self._hud_cam_active or self._pip_feed_active):
+                consumer = "hud_stream" if self._hud_cam_active else "pilot_feed"
+                fid, frame, _ts = mgr.get_latest_frame(
+                    last_frame_id=last_fid,
+                    timeout=0.25,
+                    copy=False,
+                    consumer_name=consumer,
+                )
+                state, detail = mgr.get_state()
+                if state != last_state and state in (STATE_ACTIVE, STATE_RECONNECTING, STATE_ERROR):
+                    last_state = state
+                    self._cam_state_sig.emit(state, detail)
+                if state == STATE_ERROR:
+                    break
+                if frame is None:
+                    continue
+                last_fid = fid
+
+                if self._pip_feed_active and not self._gestures_delivering_frames():
+                    self._pip_np_frame_sig.emit(frame)
+
+                if self._hud_cam_active:
+                    try:
+                        import cv2 as _cv2
+                        ok_enc, buf = _cv2.imencode(".jpg", frame, [_cv2.IMWRITE_JPEG_QUALITY, 65])
+                        if ok_enc:
+                            self._cam_frame_sig.emit(buf.tobytes())
+                    except Exception:
+                        pass
         except Exception as e:
-            print(f"[Camera] Stream error: {e}")
+            self._cam_state_sig.emit("error", f"Camera stream consumer error: {e}")
         finally:
-            if cap is not None:
+            if mgr is not None and not self._hud_cam_active and not self._pip_feed_active:
                 try:
-                    cap.release()
+                    mgr.release("hud_stream")
+                    mgr.release("pilot_feed")
                 except Exception:
                     pass
-            if vcam_fd is not None:
-                try:
-                    os.close(vcam_fd)
-                except Exception:
-                    pass
-            if not getattr(self, '_cam_for_pip_only', False):
+            if not self._hud_cam_active:
                 self._cam_stream_sig.emit(False)
 
-    def stop_camera_stream(self) -> None:
-        self._cam_stop.set()
-        ct = getattr(self, '_cam_thread', None)
-        if ct and ct.is_alive() and ct != threading.current_thread():
-            try:
-                ct.join(timeout=0.35)
-            except Exception:
-                pass
+    def stop_camera_stream(self, for_pip_only: bool = False) -> None:
+        """Unsubscribe HUD stream (or Pilot Feed) without disturbing other consumers."""
+        try:
+            from core.camera_manager import get_camera_manager
+            mgr = get_camera_manager()
+        except Exception:
+            mgr = None
+
+        if for_pip_only:
+            self._pip_feed_active = False
+            if mgr is not None:
+                try:
+                    mgr.release("pilot_feed")
+                except Exception:
+                    pass
+        else:
+            self._hud_cam_active = False
+            self._cam_stream_sig.emit(False)
+            if mgr is not None:
+                try:
+                    mgr.release("hud_stream")
+                except Exception:
+                    pass
+
+        if not self._hud_cam_active and not self._pip_feed_active:
+            self._cam_stop.set()
+            ct = getattr(self, '_cam_thread', None)
+            if ct and ct.is_alive() and ct != threading.current_thread():
+                try:
+                    ct.join(timeout=0.5)
+                except Exception:
+                    pass
+            self._cam_thread = None
 
     # ------------------------------------------------------------------
     # Icon generation — arc-reactor style, rendered with Pillow
@@ -7566,7 +7718,13 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._gesture_tracker = None
-        self.stop_camera_stream()
+        self.stop_camera_stream(for_pip_only=False)
+        self.stop_camera_stream(for_pip_only=True)
+        try:
+            from core.camera_manager import get_camera_manager
+            get_camera_manager().shutdown(join_timeout=1.5)
+        except Exception:
+            pass
         if getattr(self, "_pip_overlay", None):
             try:
                 self._pip_overlay.close()
@@ -8362,11 +8520,13 @@ class MainWindow(QMainWindow):
         self._quick_drawer.adjustSize()
         self._quick_drawer.setGeometry(12, 54, _W, self._quick_drawer.sizeHint().height())
 
-    def _update_gesture_btn_ui(self, active: bool):
+    def _update_gesture_btn_ui(self, active: bool, label_override: str = ""):
+        btn_txt = f"◈ GESTURES: {label_override}" if label_override else ("◈ GESTURES: ON" if active else "◈ GESTURES: OFF")
+        short_txt = f"🖐  GESTURES: {label_override}" if label_override else ("🖐  GESTURES: " + ("ON" if active else "OFF"))
         if hasattr(self, '_gesture_btn'):
             self._gesture_btn.blockSignals(True)
             self._gesture_btn.setChecked(active)
-            self._gesture_btn.setText("◈ GESTURES: ON" if active else "◈ GESTURES: OFF")
+            self._gesture_btn.setText(btn_txt)
             self._gesture_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: {'#002b3d' if active else C.PANEL2};
@@ -8380,7 +8540,7 @@ class MainWindow(QMainWindow):
             self._gesture_btn.blockSignals(False)
 
         if hasattr(self, '_gesture_drawer_btn'):
-            self._gesture_drawer_btn.setText("🖐  GESTURES: " + ("ON" if active else "OFF"))
+            self._gesture_drawer_btn.setText(short_txt)
             self._gesture_drawer_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: {C.PRI_GHO if active else 'transparent'};
@@ -8396,7 +8556,7 @@ class MainWindow(QMainWindow):
             if hasattr(self._customize_overlay, '_gesture_chk'):
                 self._customize_overlay._gesture_chk.blockSignals(True)
                 self._customize_overlay._gesture_chk.setChecked(active)
-                self._customize_overlay._gesture_chk.setText("🖐  GESTURES: " + ("ON" if active else "OFF"))
+                self._customize_overlay._gesture_chk.setText(short_txt)
                 self._customize_overlay._gesture_chk.setStyleSheet(f"""
                     QPushButton {{
                         background: {C.PRI_GHO if active else 'transparent'};
@@ -8423,9 +8583,10 @@ class MainWindow(QMainWindow):
                 return
             from memory.config_manager import get_camera_index
             cam_idx = get_camera_index()
-            
-            # Stop standalone pip/camera stream so GestureTracker can grab camera exclusively
-            self.stop_camera_stream()
+
+            # Shared CameraManager allows Gestures + Live Pilot Feed + HUD stream simultaneously.
+            self._gesture_active_logged = False
+            self._update_gesture_btn_ui(False, label_override="STARTING...")
 
             try:
                 self._gesture_tracker = _GT(
@@ -8437,6 +8598,7 @@ class MainWindow(QMainWindow):
                     on_frame=lambda fr: self._pip_np_frame_sig.emit(fr),
                     on_log=lambda txt: self._log.append_log(txt),
                     on_disable=lambda: self._disable_gestures_sig.emit(),
+                    on_state=lambda st, det: self._gesture_state_sig.emit(st, det),
                 )
                 if hasattr(self, "_current_gesture_profile"):
                     self._gesture_tracker.set_profile(self._current_gesture_profile)
@@ -8454,24 +8616,19 @@ class MainWindow(QMainWindow):
                 return
 
             if started:
-                self.hud.show_gesture_feedback("◈ GESTURE TRACKING ONLINE")
-                self._log.append_log("SYS: BT-7274 Gesture Tracking online (Fist->Open Desktop, Pointer, Click, 2F-Scroll/Skip, ThumbsUp-Play/Pause, ClosedFist-Off, 3F-Switch, Shaka-Vol).")
-                self._update_gesture_btn_ui(True)
-                try:
-                    from core.subsystem_health import get_health_tracker
-                    get_health_tracker().set_status("gestures", "online", "OPTICAL ACTIVE")
-                except Exception:
-                    pass
+                # Stay in STARTING state until CameraManager confirms real frames arrive.
+                self.hud.show_gesture_feedback("◈ GESTURE TRACKING STARTING...")
+                self._log.append_log("SYS: Starting Gesture Tracking on shared camera stream...")
             else:
                 self._gesture_tracker = None
-                self._log.append_log("ERR: Failed to open camera for gesture tracking.")
+                self._update_gesture_btn_ui(False)
                 try:
                     from core.subsystem_health import get_health_tracker
                     get_health_tracker().set_status("gestures", "degraded", "Camera unavailable")
                 except Exception:
                     pass
-                self._update_gesture_btn_ui(False)
         else:
+            self._gesture_active_logged = False
             gt = self._gesture_tracker
             self._gesture_tracker = None
             if gt:
@@ -8484,10 +8641,15 @@ class MainWindow(QMainWindow):
             self.hud.show_gesture_feedback("◈ GESTURE TRACKING OFF")
             self._log.append_log("SYS: Gesture Tracking stopped.")
             self._update_gesture_btn_ui(False)
-            if hasattr(self, '_pip_overlay'):
-                self._toggle_webcam_pip(False)
-            if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
-                self.start_camera_stream(for_pip_only=True)
+            try:
+                from core.subsystem_health import get_health_tracker
+                get_health_tracker().set_status("gestures", "disabled", "Standby (off)")
+            except Exception:
+                pass
+            # Leave Live Pilot Feed running uninterrupted if it is open (shared CameraManager handles ref-count).
+            if getattr(self, "_pip_feed_active", False) or (hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible()):
+                self._pip_feed_active = True
+                self._ensure_cam_consumer_thread()
 
     def _reposition_pip(self, force: bool = False) -> None:
         if not hasattr(self, '_pip_overlay'):
@@ -8519,14 +8681,11 @@ class MainWindow(QMainWindow):
             self._pip_overlay.show()
             self._pip_overlay.raise_()
             QTimer.singleShot(40, lambda: self._reposition_pip(force=not getattr(self._pip_overlay, '_user_dragged', False)))
-            gt_active = bool(self._gesture_tracker is not None)
-            if not gt_active and (self._cam_stop.is_set() or not hasattr(self, '_cam_for_pip_only')):
-                self.start_camera_stream(for_pip_only=True)
+            # Always subscribe "pilot_feed" so turning Gestures off later leaves Pilot Feed live uninterrupted.
+            self.start_camera_stream(for_pip_only=True)
         else:
             self._pip_overlay.hide()
-            gt_active = bool(self._gesture_tracker and self._gesture_tracker.is_running)
-            if not gt_active:
-                self.stop_camera_stream()
+            self.stop_camera_stream(for_pip_only=True)
 
         if hasattr(self, '_pip_drawer_btn'):
             self._pip_drawer_btn.setText("📷  WEBCAM FEED: " + ("ON" if enable else "OFF"))
@@ -9776,23 +9935,11 @@ class MainWindow(QMainWindow):
     # ── Customization ────────────────────────────────────────────────────────────
 
     def _get_active_camera_indices(self) -> set[int]:
-        active: set[int] = set()
         try:
-            cam_running = bool(
-                getattr(self, "_cam_thread", None)
-                and self._cam_thread.is_alive()
-                and not self._cam_stop.is_set()
-            )
-            gest_running = bool(
-                getattr(self, "_gesture_tracker", None)
-                and getattr(self._gesture_tracker, "is_running", False)
-            )
-            if cam_running or gest_running:
-                from memory.config_manager import get_camera_index
-                active.add(int(get_camera_index()))
+            from core.camera_manager import get_camera_manager
+            return get_camera_manager().get_active_indices()
         except Exception:
-            pass
-        return active
+            return set()
 
     def _on_settings_visibility_changed(self, visible: bool):
         """Throttle continuous 60fps HUD animation while Settings modal is open."""
@@ -9989,18 +10136,12 @@ class MainWindow(QMainWindow):
         self._log.append_log(f"SYS: Camera device updated to index {new_idx} ({name}).")
         self.hud.show_gesture_feedback(f"◈ CAM: {new_idx}")
 
-        # Restart active camera feed if currently streaming
-        if hasattr(self, '_cam_thread') and self._cam_thread and self._cam_thread.is_alive():
-            self.stop_camera_stream()
-            time.sleep(0.08)
-            pip_only = getattr(self, '_cam_for_pip_only', False)
-            self.start_camera_stream(for_pip_only=pip_only)
-
-        # Restart gesture tracker if currently running
-        if getattr(self, '_gesture_tracker', None) and self._gesture_tracker.is_running:
-            self._toggle_gestures(False)
-            time.sleep(0.08)
-            self._toggle_gestures(True)
+        # Live-switch the shared camera stream without restarting consumers
+        try:
+            from core.camera_manager import get_camera_manager
+            get_camera_manager().set_camera_index(new_idx)
+        except Exception as exc:
+            self._log.append_log(f"ERR: Camera live-switch failed ({exc}).")
 
     # ── Memory panel ─────────────────────────────────────────────────────────
 

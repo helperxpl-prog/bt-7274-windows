@@ -87,20 +87,18 @@ def _cv2_backend() -> int:
 
 
 def _probe_camera(index: int, backend: int, warmup: int = 5) -> bool:
-
+    """Probe whether ``index`` is usable via shared CameraManager (never hijacks live camera)."""
     if not _CV2:
         return False
-    cap = cv2.VideoCapture(index, backend)
-    if not cap.isOpened():
-        cap.release()
+    try:
+        from core.camera_manager import get_camera_manager
+        mgr = get_camera_manager()
+        if index in mgr.get_active_indices():
+            return True
+        found = mgr.probe_indices(max_indices=max(1, int(index) + 1))
+        return any(int(c["index"]) == int(index) for c in found)
+    except Exception:
         return False
-    for _ in range(warmup):
-        cap.read()
-    ret, frame = cap.read()
-    cap.release()
-    if not ret or frame is None:
-        return False
-    return bool(np.mean(frame) > 8)
 
 
 def _detect_camera_index() -> int:
@@ -137,31 +135,34 @@ def _get_camera_index() -> int:
 
 
 def _capture_camera() -> tuple[bytes, str]:
+    """Capture a single JPEG frame via the shared CameraManager.
+
+    Safe to call while Gestures or Live Pilot Feed are running — shares the
+    active stream without opening a second VideoCapture or dropping other consumers.
+    """
     if not _CV2:
         raise RuntimeError("OpenCV (cv2) is missing or broken. Install: pip install opencv-contrib-python")
 
-    index   = _get_camera_index()
-    cap     = None
+    from core.camera_manager import get_camera_manager, STATE_ERROR
+
+    index = _get_camera_index()
+    mgr = get_camera_manager()
+    consumer = "vision_snapshot"
+    frame = None
     try:
-        from core.camera_devices import open_camera
-        cap, _ = open_camera(index, width=640, height=480, fps=30)
-    except Exception:
-        cap = None
-    if cap is None:
-        backend = _cv2_backend()
-        cap     = cv2.VideoCapture(index, backend)
-
-    if not cap.isOpened():
-        raise RuntimeError(f"Camera index {index} could not be opened.")
-
-    for _ in range(10):
-        cap.read()
-
-    ret, frame = cap.read()
-    cap.release()
-
-    if not ret or frame is None:
-        raise RuntimeError("Camera returned no frame.")
+        mgr.acquire(consumer, camera_index=index, width=640, height=480, fps=30)
+        # If stream is already active, grab the latest frame immediately; otherwise wait for warm-up frame
+        _, frame, _ = mgr.wait_for_frame(timeout=5.0, min_frame_id=0, copy=True, consumer_name=consumer)
+        if frame is None:
+            state, detail = mgr.get_state()
+            if state == STATE_ERROR and detail:
+                raise RuntimeError(detail)
+            raise RuntimeError(detail or f"Camera index {index} returned no frame.")
+    finally:
+        try:
+            mgr.release(consumer)
+        except Exception:
+            pass
 
     if _PIL:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)

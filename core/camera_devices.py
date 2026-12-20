@@ -46,13 +46,19 @@ def set_active_camera_provider(fn: Callable[[], set[int]] | None) -> None:
 
 
 def _get_active_camera_indices() -> set[int]:
-    fn = _active_cam_provider
-    if fn is None:
-        return set()
+    indices: set[int] = set()
     try:
-        return {int(i) for i in (fn() or ())}
+        from core.camera_manager import get_camera_manager
+        indices.update(get_camera_manager().get_active_indices())
     except Exception:
-        return set()
+        pass
+    fn = _active_cam_provider
+    if fn is not None:
+        try:
+            indices.update(int(i) for i in (fn() or ()))
+        except Exception:
+            pass
+    return indices
 
 
 def get_cached_cameras() -> list[dict[str, Any]] | None:
@@ -136,7 +142,6 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
 
     cameras: list[dict[str, Any]] = []
     seen_indices: set[int] = set()
-    active_indices = _get_active_camera_indices()
 
     # 1. Linux v4l2-ctl enumeration (most accurate capabilities check)
     if shutil.which("v4l2-ctl"):
@@ -219,83 +224,25 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
             except Exception:
                 pass
 
-    # 3. OpenCV probe fallback (e.g. Windows/macOS or minimal environments)
+    # 3. Delegated probe via CameraManager (Windows/macOS or minimal environments)
+    #    CameraManager owns all VideoCapture calls and strictly skips active indices.
     if not cameras:
         try:
-            import cv2
             import sys
+            from core.camera_manager import get_camera_manager
 
-            if sys.platform == "win32":
-                win_names = _get_windows_camera_names()
-                # Preserve currently-active camera indices without re-opening them!
-                for act_idx in sorted(active_indices):
-                    label = win_names[act_idx] if act_idx < len(win_names) else f"Camera {act_idx} (active)"
-                    cameras.append({"index": act_idx, "name": label, "path": str(act_idx)})
-                    seen_indices.add(act_idx)
-
-                backends: list[int] = []
-                for attr in ("CAP_DSHOW", "CAP_MSMF", "CAP_ANY"):
-                    b = getattr(cv2, attr, None)
-                    if b is not None and b not in backends:
-                        backends.append(b)
-                if not backends:
-                    backends = [cv2.CAP_ANY]
-                max_probe = min(6, max(2, len(win_names) if win_names else 4))
-                consecutive_misses = 0
-                for i in range(max_probe):
-                    if i in seen_indices:
-                        consecutive_misses = 0
-                        continue
-                    opened_any = False
-                    for b in backends:
-                        cap = None
-                        try:
-                            cap = cv2.VideoCapture(i, b)
-                            if cap.isOpened():
-                                opened_any = True
-                                ret, frame = cap.read()
-                                if ret and frame is not None:
-                                    label = win_names[i] if i < len(win_names) else f"Camera {i}"
-                                    cameras.append({"index": i, "name": label, "path": str(i)})
-                                    seen_indices.add(i)
-                                    opened_any = False
-                                    break
-                        except Exception as exc:
-                            log.debug("Camera probe failed (index=%d, backend=%s): %s", i, b, exc)
-                        finally:
-                            if cap is not None:
-                                try:
-                                    cap.release()
-                                except Exception:
-                                    pass
-                    if opened_any and i not in seen_indices:
-                        label = win_names[i] if i < len(win_names) else f"Camera {i}"
-                        cameras.append({"index": i, "name": label, "path": str(i)})
-                        seen_indices.add(i)
-                    if i in seen_indices:
-                        consecutive_misses = 0
-                    else:
-                        consecutive_misses += 1
-                        if not win_names and consecutive_misses >= 2:
-                            break
-            else:
-                cap_backend = (
-                    getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY)
-                    if sys.platform == "darwin"
-                    else cv2.CAP_ANY
-                )
-                for i in range(4):
-                    if i in active_indices:
-                        cameras.append({"index": i, "name": f"Camera {i} (active)", "path": str(i)})
-                        seen_indices.add(i)
-                        continue
-                    cap = cv2.VideoCapture(i, cap_backend)
-                    if cap.isOpened():
-                        cameras.append({"index": i, "name": f"Camera {i}", "path": str(i)})
-                        cap.release()
-                        seen_indices.add(i)
-        except Exception:
-            pass
+            win_names = _get_windows_camera_names() if sys.platform == "win32" else []
+            probed = get_camera_manager().probe_indices(
+                max_indices=6 if sys.platform == "win32" else 4,
+                win_names=win_names,
+            )
+            for entry in probed:
+                idx = int(entry["index"])
+                if idx not in seen_indices:
+                    cameras.append(entry)
+                    seen_indices.add(idx)
+        except Exception as exc:
+            log.debug("CameraManager probe fallback failed: %s", exc)
 
     # Final fallback if absolutely nothing responds
     if not cameras:
@@ -352,99 +299,5 @@ def switch_camera(target_index: int | None = None) -> int:
 
 def validate_cv2(cv2_mod=None) -> tuple[bool, Any, str]:
     """Validate that OpenCV exposes ``VideoCapture`` and return diagnostic info."""
-    try:
-        mod = cv2_mod
-        if mod is None:
-            import cv2 as mod  # type: ignore
-    except Exception as exc:
-        return False, None, f"OpenCV import failed: {exc}"
-
-    cv2_file = getattr(mod, "__file__", None) or "<namespace/unknown>"
-    cv2_ver = getattr(mod, "__version__", None) or "<unknown>"
-    if not hasattr(mod, "VideoCapture"):
-        return (
-            False,
-            mod,
-            f"Broken cv2 module (missing VideoCapture): __file__={cv2_file}, __version__={cv2_ver}",
-        )
-    return True, mod, f"cv2 OK: __file__={cv2_file}, __version__={cv2_ver}"
-
-
-def open_camera(
-    camera_index: int = 0,
-    width: int = 640,
-    height: int = 480,
-    fps: int = 30,
-) -> tuple[Any, bool]:
-    """Open a webcam with OS-specific backend fallbacks.
-
-    Returns ``(cap_or_None, reading_from_vcam)``. Raises ``RuntimeError`` with
-    ``cv2.__file__`` and ``cv2.__version__`` diagnostics if OpenCV is broken.
-    """
-    import sys
-
-    ok, cv2, diag = validate_cv2()
-    if not ok or cv2 is None:
-        raise RuntimeError(diag)
-
-    indices: list[int] = [int(camera_index)]
-    if int(camera_index) != 0:
-        indices.append(0)
-
-    backends: list[int | None] = []
-    if sys.platform == "win32":
-        # Default backend first, then CAP_DSHOW, then CAP_MSMF.
-        backends.append(None)
-        for attr in ("CAP_DSHOW", "CAP_MSMF"):
-            b = getattr(cv2, attr, None)
-            if b is not None and b not in backends:
-                backends.append(b)
-    elif sys.platform == "darwin":
-        for attr in ("CAP_AVFOUNDATION", "CAP_ANY"):
-            b = getattr(cv2, attr, None)
-            if b is not None and b not in backends:
-                backends.append(b)
-        backends.append(None)
-    else:
-        for attr in ("CAP_ANY", "CAP_V4L2"):
-            b = getattr(cv2, attr, None)
-            if b is not None and b not in backends:
-                backends.append(b)
-        backends.append(None)
-
-    for idx in indices:
-        for b in backends:
-            cap = None
-            try:
-                cap = cv2.VideoCapture(idx) if b is None else cv2.VideoCapture(idx, b)
-                if cap is not None and cap.isOpened():
-                    if width:
-                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-                    if height:
-                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-                    if fps:
-                        cap.set(cv2.CAP_PROP_FPS, fps)
-                    return cap, False
-            except Exception:
-                pass
-            if cap is not None:
-                try:
-                    cap.release()
-                except Exception:
-                    pass
-
-    if sys.platform.startswith("linux") and os.path.exists("/dev/video10"):
-        cap = None
-        try:
-            cap = cv2.VideoCapture("/dev/video10")
-            if cap is not None and cap.isOpened():
-                return cap, True
-        except Exception:
-            pass
-        if cap is not None:
-            try:
-                cap.release()
-            except Exception:
-                pass
-
-    return None, False
+    from core.camera_manager import validate_cv2 as _validate
+    return _validate(cv2_mod)

@@ -171,6 +171,8 @@ GESTURE_PROFILES = {
 
 
 class GestureTracker:
+    CONSUMER_NAME = "gestures"
+
     def __init__(
         self,
         camera_index: int = 0,
@@ -181,6 +183,8 @@ class GestureTracker:
         on_frame: Optional[Callable[[np.ndarray], None]] = None,
         on_log: Optional[Callable[[str], None]] = None,
         on_disable: Optional[Callable[[], None]] = None,
+        on_state: Optional[Callable[[str, str], None]] = None,
+        camera_manager=None,
     ):
         self.camera_index = camera_index
         self._current_profile: str = "balanced"
@@ -191,10 +195,14 @@ class GestureTracker:
         self.on_frame = on_frame
         self.on_log = on_log
         self.on_disable = on_disable
+        self.on_state = on_state
+        self._camera_mgr = camera_manager
+        self._camera_state: str = "idle"
+        self._camera_detail: str = ""
+        self._state_listener = None
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._cap: Optional[cv2.VideoCapture] = None
 
         # Screen size for cursor mapping
         self._screen_w = 1920
@@ -287,14 +295,35 @@ class GestureTracker:
         self._cached_ctx: dict = {"class": "", "title": "", "is_browser": False, "is_media": False, "tag": "DESKTOP"}
         self._last_ctx_time: float = 0.0
 
-        # Virtual camera loopback broadcast (v4l2loopback /dev/video10)
-        self._vcam_fd: Optional[int] = None
-        self._vcam_available: bool = os.path.exists("/dev/video10")
-        self._reading_from_vcam: bool = False
+        # Frame tracking state for shared CameraManager subscription
+        self._last_frame_id: int = 0
 
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def camera_state(self) -> str:
+        return self._camera_state
+
+    @property
+    def camera_detail(self) -> str:
+        return self._camera_detail
+
+    def _get_cam_manager(self):
+        if self._camera_mgr is None:
+            from core.camera_manager import get_camera_manager
+            self._camera_mgr = get_camera_manager()
+        return self._camera_mgr
+
+    def _emit_state(self, state: str, detail: str = "") -> None:
+        self._camera_state = state
+        self._camera_detail = detail
+        if self.on_state:
+            try:
+                self.on_state(state, detail)
+            except Exception:
+                pass
 
     def get_profile(self) -> str:
         return getattr(self, "_current_profile", "balanced")
@@ -1281,30 +1310,8 @@ class GestureTracker:
                     pass
 
     def _broadcast_vcam_frame(self, frame) -> None:
-        """Mirror current camera frame to /dev/video10 (v4l2loopback) so other apps can stream concurrently."""
-        if sys.platform in ("win32", "darwin") or not self._vcam_available or self._reading_from_vcam or frame is None:
-            return
-        try:
-            if self._vcam_fd is None:
-                if os.path.exists("/dev/video10"):
-                    self._vcam_fd = os.open("/dev/video10", os.O_WRONLY | os.O_NONBLOCK)
-                else:
-                    self._vcam_available = False
-                    return
-            h, w = frame.shape[:2]
-            if (w, h) != (640, 480):
-                frame = cv2.resize(frame, (640, 480))
-            bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
-            os.write(self._vcam_fd, bgra.tobytes())
-        except (BlockingIOError, InterruptedError):
-            pass
-        except Exception:
-            if self._vcam_fd is not None:
-                try:
-                    os.close(self._vcam_fd)
-                except Exception:
-                    pass
-                self._vcam_fd = None
+        """Deprecated no-op: Linux /dev/video10 mirroring is handled inside CameraManager."""
+        return
 
     def start(self) -> bool:
         if self._running:
@@ -1319,16 +1326,68 @@ class GestureTracker:
             except Exception:
                 pass
 
-        if not _HAVE_MEDIAPIPE:
+        from core.camera_manager import validate_cv2
+        ok_cv2, _, cv2_diag = validate_cv2(cv2)
+        if not ok_cv2:
+            msg = (
+                f"Broken OpenCV (cv2) module ({cv2_diag}). "
+                "Reinstall single package: pip uninstall opencv-python && pip install opencv-contrib-python"
+            )
             if self.on_log:
-                self.on_log("ERR: mediapipe is not available.")
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
             return False
 
+        if not _HAVE_MEDIAPIPE:
+            msg = "MediaPipe is not available for gesture tracking."
+            if self.on_log:
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
+            return False
+
+        if _USE_TASKS_API and not _find_model_path():
+            msg = "hand_landmarker.task model file not found in config/."
+            if self.on_log:
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
+            return False
+
+        mgr = self._get_cam_manager()
+        self._last_frame_id = 0
         self._running = True
+        self._emit_state("starting", f"Opening camera {self.camera_index}...")
+
+        if self._state_listener is None:
+            def _on_cam_state(state: str, detail: str) -> None:
+                if not self._running and state not in ("idle", "error"):
+                    return
+                if state in ("starting", "active", "reconnecting", "error"):
+                    if state == "error":
+                        self._running = False
+                    self._emit_state(state, detail)
+            self._state_listener = _on_cam_state
+        mgr.add_state_listener(self._state_listener)
+
+        ok = mgr.acquire(
+            self.CONSUMER_NAME,
+            camera_index=self.camera_index,
+            width=640,
+            height=480,
+            fps=30,
+        )
+        if not ok:
+            mgr.remove_state_listener(self._state_listener)
+            self._running = False
+            msg = "Failed to subscribe to shared CameraManager."
+            if self.on_log:
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
+            return False
+
         self._thread = threading.Thread(
             target=self._worker_loop,
             daemon=True,
-            name="bt-gesture-tracker"
+            name="bt-gesture-tracker",
         )
         self._thread.start()
         return True
@@ -1336,25 +1395,25 @@ class GestureTracker:
     def stop(self) -> None:
         self._running = False
         self.emergency_release()
+        mgr = self._camera_mgr
+        if mgr is not None:
+            try:
+                if self._state_listener is not None:
+                    mgr.remove_state_listener(self._state_listener)
+            except Exception:
+                pass
+            try:
+                mgr.release(self.CONSUMER_NAME)
+            except Exception:
+                pass
         cur = threading.current_thread()
         if self._thread and self._thread.is_alive() and self._thread != cur:
             try:
-                self._thread.join(timeout=0.35)
+                self._thread.join(timeout=0.6)
             except Exception:
                 pass
-        if self._cap:
-            try:
-                self._cap.release()
-            except Exception:
-                pass
-            self._cap = None
         self._thread = None
-        if self._vcam_fd is not None:
-            try:
-                os.close(self._vcam_fd)
-            except Exception:
-                pass
-            self._vcam_fd = None
+        self._emit_state("idle", "")
         self._smooth_x = None
         self._smooth_y = None
         self._smooth_dx = 0.0
@@ -1375,90 +1434,62 @@ class GestureTracker:
         self._hold_progress = 0.0
         self._hold_label = ""
 
+    def _next_frame(self, timeout: float = 0.25) -> Optional[np.ndarray]:
+        """Pull newest frame from shared CameraManager without busy-waiting.
+
+        Returns None on transient wait timeout or stops the loop on camera error.
+        """
+        mgr = self._get_cam_manager()
+        fid, frame, _ts = mgr.get_latest_frame(
+            last_frame_id=self._last_frame_id,
+            timeout=timeout,
+            copy=False,
+            consumer_name=self.CONSUMER_NAME,
+        )
+        if frame is not None:
+            self._last_frame_id = fid
+            if self._camera_state != "active":
+                info = mgr.get_opened_info()
+                detail = info.get("detail") or f"Camera {self.camera_index} active"
+                self._emit_state("active", detail)
+            return frame
+        state, detail = mgr.get_state()
+        if state == "error":
+            if self.on_log:
+                self.on_log(f"ERR: {detail or 'Camera failed to deliver frames.'}")
+            self._emit_state("error", detail or "Camera failed to deliver frames.")
+            self._running = False
+        return None
+
     def _worker_loop(self) -> None:
+        mgr = self._get_cam_manager()
         try:
-            self._reading_from_vcam = False
-            if not hasattr(cv2, "VideoCapture"):
-                self._running = False
-                cv2_file = getattr(cv2, "__file__", None) or "<namespace/unknown>"
-                cv2_ver = getattr(cv2, "__version__", None) or "<unknown>"
-                if self.on_log:
-                    self.on_log(
-                        f"ERR: Broken OpenCV (cv2) module missing VideoCapture "
-                        f"(__file__={cv2_file}, __version__={cv2_ver}). "
-                        f"Reinstall single package: pip uninstall opencv-python && pip install opencv-contrib-python"
-                    )
-                return
-            try:
-                from core.camera_devices import open_camera
-                self._cap, self._reading_from_vcam = open_camera(
-                    self.camera_index, width=640, height=480, fps=30
-                )
-                if self._reading_from_vcam and self.on_log:
-                    self.on_log("SYS: Primary camera busy; attached to virtual loopback (/dev/video10).")
-            except Exception:
-                if sys.platform == "win32":
-                    self._cap = cv2.VideoCapture(self.camera_index)
-                    if (self._cap is None or not self._cap.isOpened()) and self.camera_index != 0:
-                        if self._cap is not None:
-                            self._cap.release()
-                        self._cap = cv2.VideoCapture(0)
-                    if self._cap is None or not self._cap.isOpened():
-                        if self._cap is not None:
-                            self._cap.release()
-                        cap_backend = getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY)
-                        self._cap = cv2.VideoCapture(self.camera_index, cap_backend)
-                    if (self._cap is None or not self._cap.isOpened()) and self.camera_index != 0:
-                        if self._cap is not None:
-                            self._cap.release()
-                        cap_backend = getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY)
-                        self._cap = cv2.VideoCapture(0, cap_backend)
-                else:
-                    self._cap = cv2.VideoCapture(self.camera_index)
-                    if self._cap is None or not self._cap.isOpened():
-                        if self._cap is not None:
-                            self._cap.release()
-                        v4l2 = getattr(cv2, "CAP_V4L2", cv2.CAP_ANY)
-                        self._cap = cv2.VideoCapture(self.camera_index, v4l2)
-
-            if self._cap is None or not self._cap.isOpened():
-                self._running = False
-                if self.on_log:
-                    self.on_log("ERR: Cannot open webcam device for gesture control (camera busy or disconnected).")
-                return
-
-            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            self._cap.set(cv2.CAP_PROP_FPS, 30)
-
             if _USE_TASKS_API:
                 self._run_tasks_loop()
             elif _MP_HANDS_LEGACY:
                 self._run_legacy_loop()
             else:
                 self._running = False
+                self._emit_state("error", "MediaPipe hand tracker unavailable.")
         except Exception as e:
+            cv2_file = getattr(cv2, "__file__", None) or "<namespace/unknown>"
+            cv2_ver = getattr(cv2, "__version__", None) or "<unknown>"
+            msg = f"Gesture tracker loop failed: {e} (cv2={cv2_ver}, path={cv2_file})"
             if self.on_log:
-                cv2_file = getattr(cv2, "__file__", None) or "<namespace/unknown>"
-                cv2_ver = getattr(cv2, "__version__", None) or "<unknown>"
-                self.on_log(
-                    f"ERR: Gesture tracker loop failed: {e} "
-                    f"(cv2={cv2_ver}, path={cv2_file})"
-                )
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
         finally:
-            if self._cap:
-                try:
-                    self._cap.release()
-                except Exception:
-                    pass
-                self._cap = None
-            if self._vcam_fd is not None:
-                try:
-                    os.close(self._vcam_fd)
-                except Exception:
-                    pass
-                self._vcam_fd = None
             self._running = False
+            try:
+                if self._state_listener is not None:
+                    mgr.remove_state_listener(self._state_listener)
+            except Exception:
+                pass
+            try:
+                mgr.release(self.CONSUMER_NAME)
+            except Exception:
+                pass
+            self._release_pinch()
             self._thread = None
 
     def _run_tasks_loop(self) -> None:
@@ -1468,8 +1499,10 @@ class GestureTracker:
 
         model_path = _find_model_path()
         if not model_path:
+            msg = "hand_landmarker.task model file not found in config/."
             if self.on_log:
-                self.on_log("ERR: hand_landmarker.task model file not found in config/.")
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
             return
 
         base_options = python.BaseOptions(model_asset_path=model_path)
@@ -1483,23 +1516,19 @@ class GestureTracker:
         try:
             detector = vision.HandLandmarker.create_from_options(options)
         except Exception as e:
+            msg = f"Failed to initialize HandLandmarker detector: {e}"
             if self.on_log:
-                self.on_log(f"ERR: Failed to initialize HandLandmarker detector: {e}")
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
             return
 
         try:
             while self._running:
-                if not self._cap:
-                    break
-                ret, frame = self._cap.read()
-                if not ret or frame is None:
-                    time.sleep(0.02)
+                frame = self._next_frame(timeout=0.25)
+                if frame is None:
                     continue
 
-                # Mirror to virtual camera loopback (/dev/video10) so other apps can stream concurrently
-                self._broadcast_vcam_frame(frame)
-
-                # Mirror horizontally for natural pointer control
+                # cv2.flip returns a new writable buffer — never mutates shared CameraManager frame
                 frame = cv2.flip(frame, 1)
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -1540,22 +1569,19 @@ class GestureTracker:
                 min_tracking_confidence=0.70,
             )
         except Exception as e:
+            msg = f"Failed to initialize MediaPipe Hands: {e}"
             if self.on_log:
-                self.on_log(f"ERR: Failed to initialize MediaPipe Hands: {e}")
+                self.on_log(f"ERR: {msg}")
+            self._emit_state("error", msg)
             return
 
         try:
             while self._running:
-                if not self._cap:
-                    break
-                ret, frame = self._cap.read()
-                if not ret or frame is None:
-                    time.sleep(0.02)
+                frame = self._next_frame(timeout=0.25)
+                if frame is None:
                     continue
 
-                # Mirror to virtual camera loopback (/dev/video10) so other apps can stream concurrently
-                self._broadcast_vcam_frame(frame)
-
+                # cv2.flip returns a new writable buffer — never mutates shared CameraManager frame
                 frame = cv2.flip(frame, 1)
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
