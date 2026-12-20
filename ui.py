@@ -2644,11 +2644,12 @@ class WebcamPIPOverlay(QWidget):
             Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if sys.platform != "win32":
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_AlwaysStackOnTop, True)
-        self.setWindowOpacity(0.75)
+        self.setWindowOpacity(0.92 if sys.platform == "win32" else 0.75)
         self.setStyleSheet(f"""
             WebcamPIPOverlay {{
                 background: rgba(4, 10, 18, 120);
@@ -2818,20 +2819,30 @@ class WebcamPIPOverlay(QWidget):
         event.accept()
 
     def update_frame(self, frame_bgr) -> None:
-        """Render a BGR numpy frame into the feed label without mutating the shared buffer."""
+        """Render a BGR numpy frame into the feed label cleanly (zero stride/static bugs)."""
         try:
             if frame_bgr is None:
                 return
+            import numpy as _np
             try:
                 import cv2 as _cv2
-                rgb = _cv2.cvtColor(frame_bgr, _cv2.COLOR_BGR2RGB)
             except Exception:
-                # Fallback if cv2 is unavailable: reverse channel order without mutating input
-                rgb = frame_bgr[:, :, ::-1].copy()
+                _cv2 = None
+            from core.camera_manager import normalize_bgr_frame
+            norm = normalize_bgr_frame(frame_bgr, _cv2)
+            if norm is None:
+                return
+            if _cv2 is not None:
+                rgb = _cv2.cvtColor(norm, _cv2.COLOR_BGR2RGB)
+            else:
+                rgb = norm[:, :, ::-1]
+            rgb = _np.ascontiguousarray(rgb, dtype=_np.uint8)
             h, w, ch = rgb.shape
-            bytes_per_line = ch * w
-            # .copy() creates an independent Qt buffer, decoupling from numpy thread memory
-            qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
+            if ch != 3 or h <= 0 or w <= 0:
+                return
+            # Own bytes via .tobytes() + explicit w*3 stride so PyQt6 never reads stale/strided memory
+            buf = rgb.tobytes()
+            qimg = QImage(buf, w, h, w * 3, QImage.Format.Format_RGB888).copy()
             pix = QPixmap.fromImage(qimg).scaled(
                 self._feed_lbl.width(),
                 self._feed_lbl.height(),

@@ -22,8 +22,11 @@ Gestures:
 from __future__ import annotations
 
 import itertools
+import logging
 import math
 import os
+
+log = logging.getLogger("bt7274.gesture_tracker")
 import shutil
 import subprocess
 import sys
@@ -1530,7 +1533,9 @@ class GestureTracker:
             # frozen directories never fail inside MediaPipe's C++ file loader.
             model_bytes = Path(model_path).read_bytes()
             base_options = python.BaseOptions(model_asset_buffer=model_bytes)
-        except Exception:
+            log.info("Loaded hand_landmarker.task via model_asset_buffer (%d bytes) from %s", len(model_bytes), model_path)
+        except Exception as buf_exc:
+            log.warning("model_asset_buffer failed (%s); falling back to model_asset_path=%s", buf_exc, model_path)
             base_options = python.BaseOptions(model_asset_path=model_path)
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
@@ -1541,23 +1546,40 @@ class GestureTracker:
         )
         try:
             detector = vision.HandLandmarker.create_from_options(options)
+            log.info("MediaPipe HandLandmarker initialized successfully.")
         except Exception as e:
             msg = f"Failed to initialize HandLandmarker detector: {e}"
+            log.error("%s", msg)
             if self.on_log:
                 self.on_log(f"ERR: {msg}")
             self._emit_state("error", msg)
             return
 
+        from core.camera_manager import normalize_bgr_frame
         detect_errors = 0
+        logged_first_frame = False
         try:
             while self._running:
                 frame = self._next_frame(timeout=0.25)
                 if frame is None:
                     continue
 
+                frame = normalize_bgr_frame(frame, cv2)
+                if frame is None:
+                    continue
+                if not logged_first_frame:
+                    logged_first_frame = True
+                    log.info(
+                        "GestureTracker received first frame: shape=%s dtype=%s mean=%.1f std=%.1f",
+                        getattr(frame, "shape", "?"),
+                        getattr(frame, "dtype", "?"),
+                        float(np.mean(frame[::8, ::8])),
+                        float(np.std(frame[::8, ::8])),
+                    )
+
                 # cv2.flip returns a new writable buffer — never mutates shared CameraManager frame
                 frame = cv2.flip(frame, 1)
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), dtype=np.uint8)
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
                 try:
@@ -1582,6 +1604,7 @@ class GestureTracker:
                 except Exception as exc:
                     detect_errors += 1
                     if detect_errors == 1 or detect_errors % 30 == 0:
+                        log.error("Gesture frame processing failed (%dx): %s", detect_errors, exc)
                         if self.on_log:
                             self.on_log(f"ERR: Gesture frame processing failed ({detect_errors}x): {exc}")
                     time.sleep(0.01)

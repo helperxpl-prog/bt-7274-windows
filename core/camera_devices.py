@@ -251,7 +251,17 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
         dev_path = "0" if sys.platform in ("darwin", "win32") else "/dev/video0"
         cameras = [{"index": 0, "name": default_label, "path": dev_path}]
 
-    cameras.sort(key=lambda c: c["index"])
+    # Sort real hardware cameras ahead of virtual cameras (e.g. NVIDIA Broadcast / OBS)
+    try:
+        from core.camera_manager import is_virtual_camera_name
+        for c in cameras:
+            is_virt = is_virtual_camera_name(str(c.get("name", "")))
+            c["virtual"] = is_virt
+            if is_virt and "(virtual)" not in str(c.get("name", "")).lower():
+                c["name"] = f"{c['name']} (virtual)"
+        cameras.sort(key=lambda c: (1 if c.get("virtual") else 0, int(c["index"])))
+    except Exception:
+        cameras.sort(key=lambda c: c["index"])
 
     with _cache_lock:
         _cache = list(cameras)

@@ -58,6 +58,146 @@ _MAX_PROBE_INDICES = 4
 StateListener = Callable[[str, str], None]
 
 
+_VIRTUAL_CAM_KEYWORDS = (
+    "nvidia broadcast",
+    "obs virtual",
+    "obs-camera",
+    "virtual camera",
+    "virtual cam",
+    "droidcam",
+    "iriun",
+    "snap camera",
+    "manycam",
+    "xsplit",
+    "epoccam",
+    "camo",
+    "reincubate",
+)
+
+
+def is_virtual_camera_name(name: str) -> bool:
+    """Return True if a Windows camera device name looks like a virtual camera."""
+    low = (name or "").strip().lower()
+    return any(k in low for k in _VIRTUAL_CAM_KEYWORDS)
+
+
+def check_windows_camera_privacy() -> tuple[bool, str]:
+    """Check Windows desktop-app camera privacy settings via winreg.
+
+    Returns ``(allowed, reason_if_denied)``. Non-Windows or unreadable keys
+    return ``(True, "")`` so we never false-block a working camera.
+    """
+    if sys.platform != "win32":
+        return True, ""
+    try:
+        import winreg  # type: ignore
+    except Exception:
+        return True, ""
+
+    checks = (
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
+            "Windows system camera access is turned OFF. Enable it in Windows Settings -> Privacy & security -> Camera.",
+        ),
+        (
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
+            "Windows camera access for your account is turned OFF. Enable it in Windows Settings -> Privacy & security -> Camera.",
+        ),
+        (
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\NonPackaged",
+            "Windows desktop-app camera permission is turned OFF. Enable Windows Settings -> Privacy & security -> Camera -> 'Let desktop apps access your camera'.",
+        ),
+    )
+    for hive, subkey, msg in checks:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, "Value")
+                if str(val).strip().lower() == "deny":
+                    return False, msg
+        except OSError:
+            continue
+        except Exception:
+            continue
+    return True, ""
+
+
+def normalize_bgr_frame(frame: Any, cv2_mod: Any = None) -> Any:
+    """Normalize a raw OpenCV frame to contiguous ``uint8`` 3-channel BGR.
+
+    Fixes Windows DirectShow drivers that deliver 2D grayscale, 2-channel YUY2,
+    4-channel BGRA, or non-contiguous buffers (which render as TV static in Qt).
+    """
+    if frame is None:
+        return None
+    try:
+        import numpy as np
+        arr = np.asarray(frame)
+        if arr.size == 0 or arr.ndim < 2:
+            return None
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        if arr.ndim == 2:
+            if cv2_mod is not None and hasattr(cv2_mod, "cvtColor"):
+                arr = cv2_mod.cvtColor(arr, cv2_mod.COLOR_GRAY2BGR)
+            else:
+                arr = np.stack([arr, arr, arr], axis=-1)
+        elif arr.ndim == 3:
+            ch = arr.shape[2]
+            if ch == 1:
+                arr = np.repeat(arr, 3, axis=2)
+            elif ch == 2 and cv2_mod is not None and hasattr(cv2_mod, "cvtColor"):
+                code = getattr(cv2_mod, "COLOR_YUV2BGR_YUY2", None)
+                if code is not None:
+                    arr = cv2_mod.cvtColor(arr, code)
+            elif ch == 4:
+                if cv2_mod is not None and hasattr(cv2_mod, "cvtColor"):
+                    arr = cv2_mod.cvtColor(arr, cv2_mod.COLOR_BGRA2BGR)
+                else:
+                    arr = arr[:, :, :3]
+            elif ch != 3:
+                return None
+        else:
+            return None
+        if not arr.flags["C_CONTIGUOUS"]:
+            arr = np.ascontiguousarray(arr)
+        return arr
+    except Exception:
+        return frame
+
+
+def _frame_stats(frame: Any) -> tuple[float, float]:
+    """Return ``(mean, std)`` on a strided subsample of ``frame``."""
+    try:
+        import numpy as np
+        arr = np.asarray(frame)
+        sample = arr[::8, ::8] if arr.ndim >= 2 else arr
+        return float(np.mean(sample)), float(np.std(sample))
+    except Exception:
+        return 0.0, 0.0
+
+
+def _frame_diff(frame_a: Any, frame_b: Any) -> float:
+    """Return mean absolute pixel difference on a strided subsample."""
+    try:
+        import numpy as np
+        a = np.asarray(frame_a)[::8, ::8].astype(np.int16)
+        b = np.asarray(frame_b)[::8, ::8].astype(np.int16)
+        if a.shape != b.shape:
+            return 255.0
+        return float(np.mean(np.abs(a - b)))
+    except Exception:
+        return 0.0
+
+
+def is_blank_or_flat_frame(frame: Any) -> bool:
+    """Return True if ``frame`` is solid black, solid gray, or totally flat."""
+    mean_v, std_v = _frame_stats(frame)
+    return (mean_v < 2.0 and std_v < 1.5) or (std_v < 0.8)
+
+
 def is_valid_frame(frame: Any) -> bool:
     """Return True if ``frame`` is a non-None, non-empty image buffer."""
     if frame is None:
@@ -170,11 +310,12 @@ def apply_capture_properties(
     """
     plat = (platform_name if platform_name is not None else sys.platform).lower()
     prop_buf = getattr(cv2_mod, "CAP_PROP_BUFFERSIZE", None)
+    prop_rgb = getattr(cv2_mod, "CAP_PROP_CONVERT_RGB", None)
     prop_w = getattr(cv2_mod, "CAP_PROP_FRAME_WIDTH", None)
     prop_h = getattr(cv2_mod, "CAP_PROP_FRAME_HEIGHT", None)
     prop_fps = getattr(cv2_mod, "CAP_PROP_FPS", None)
     pairs = (
-        ((prop_w, width), (prop_h, height))
+        ((prop_rgb, 1), (prop_w, width), (prop_h, height))
         if plat == "win32"
         else ((prop_buf, 1), (prop_w, width), (prop_h, height), (prop_fps, fps))
     )
@@ -640,6 +781,13 @@ class CameraManager:
         plat = (self._platform_name if self._platform_name is not None else sys.platform).lower()
         backends = get_backend_candidates(cv2_mod, plat)
 
+        # Fail fast on Windows if Camera privacy settings explicitly block desktop apps
+        if plat == "win32" and self._cv2_override is None:
+            allowed, reason = check_windows_camera_privacy()
+            if not allowed:
+                log.error("%s", reason)
+                return None, None, "", None, False, [reason]
+
         indices: list[int] = [int(requested_index)]
         if int(requested_index) != 0:
             indices.append(0)
@@ -649,13 +797,71 @@ class CameraManager:
                     indices.append(extra)
 
         attempted: list[str] = []
+        # Track best non-live candidate so we prefer:
+        #   1) live changing video (not flat, motion_diff >= 0.05)
+        #   2) non-flat static image (e.g. virtual cam placeholder or still scene)
+        #   3) blank/flat frame (closed shutter / dim room)
+        fallback_candidate: Optional[tuple[Any, int, str, Any]] = None
+        fallback_tier = 99  # lower is better
+
+        def _consider_candidate(cand_cap: Any, cand_idx: int, cand_backend: str, raw_first: Any) -> Optional[tuple[Any, int, str, Any]]:
+            nonlocal fallback_candidate, fallback_tier
+            norm = normalize_bgr_frame(raw_first, cv2_mod)
+            if norm is None:
+                return None
+            mean_v, std_v = _frame_stats(norm)
+            is_flat = is_blank_or_flat_frame(norm)
+            motion_diff = 0.0
+            got_second = False
+            # On Windows, take a quick follow-up read to detect frozen/static virtual-cam placeholders
+            if plat == "win32" and not self._stop_event.is_set():
+                try:
+                    self._stop_event.wait(0.05)
+                    ret2, frame2 = cand_cap.read()
+                    if ret2 and is_valid_frame(frame2):
+                        norm2 = normalize_bgr_frame(frame2, cv2_mod)
+                        if norm2 is not None:
+                            got_second = True
+                            motion_diff = _frame_diff(norm, norm2)
+                            m2, s2 = _frame_stats(norm2)
+                            if not is_blank_or_flat_frame(norm2):
+                                norm, mean_v, std_v, is_flat = norm2, m2, s2, False
+                except Exception:
+                    pass
+            is_live = (not is_flat) and (plat != "win32" or not got_second or motion_diff >= 0.05)
+            log.info(
+                "Camera candidate idx=%d backend=%s shape=%s dtype=%s mean=%.1f std=%.1f diff=%.2f flat=%s live=%s",
+                cand_idx,
+                cand_backend,
+                getattr(norm, "shape", "?"),
+                getattr(norm, "dtype", "?"),
+                mean_v,
+                std_v,
+                motion_diff,
+                is_flat,
+                is_live,
+            )
+            if is_live:
+                if fallback_candidate is not None:
+                    _safe_release(fallback_candidate[0])
+                    fallback_candidate = None
+                return cand_cap, cand_idx, cand_backend, norm
+            tier = 2 if not is_flat else 3
+            if fallback_candidate is None or tier < fallback_tier:
+                if fallback_candidate is not None:
+                    _safe_release(fallback_candidate[0])
+                fallback_candidate = (cand_cap, cand_idx, cand_backend, norm)
+                fallback_tier = tier
+            else:
+                _safe_release(cand_cap)
+            return None
 
         for idx in indices:
             if self._stop_event.is_set():
-                return None, None, "", None, False, attempted
+                break
             for b_name, b_val in backends:
                 if self._stop_event.is_set():
-                    return None, None, "", None, False, attempted
+                    break
                 tag = f"idx={idx}/{b_name}"
                 attempted.append(tag)
                 cap = None
@@ -671,13 +877,18 @@ class CameraManager:
                     # Warm-up verification: confirm real non-empty frame arrives
                     first_frame = self._warmup_read(cap)
                     if first_frame is not None:
-                        log.info(
-                            "Camera opened successfully: index=%d backend=%s shape=%s",
-                            idx,
-                            b_name,
-                            getattr(first_frame, "shape", "?"),
-                        )
-                        return cap, idx, b_name, first_frame, False, attempted
+                        winner = _consider_candidate(cap, idx, b_name, first_frame)
+                        if winner is not None:
+                            w_cap, w_idx, w_back, w_frame = winner
+                            log.info(
+                                "Camera opened successfully: index=%d backend=%s shape=%s",
+                                w_idx,
+                                w_back,
+                                getattr(w_frame, "shape", "?"),
+                            )
+                            return w_cap, w_idx, w_back, w_frame, False, attempted
+                        cap = None
+                        continue
 
                     log.warning(
                         "Camera %s returned isOpened=True but delivered no valid frame within %.1fs; trying fallback",
@@ -696,13 +907,17 @@ class CameraManager:
                             if retry_cap is not None and retry_cap.isOpened():
                                 first_frame = self._warmup_read(retry_cap)
                                 if first_frame is not None:
-                                    log.info(
-                                        "Camera opened with native defaults: index=%d backend=%s shape=%s",
-                                        idx,
-                                        b_name,
-                                        getattr(first_frame, "shape", "?"),
-                                    )
-                                    return retry_cap, idx, b_name, first_frame, False, attempted
+                                    winner = _consider_candidate(retry_cap, idx, b_name, first_frame)
+                                    if winner is not None:
+                                        w_cap, w_idx, w_back, w_frame = winner
+                                        log.info(
+                                            "Camera opened with native defaults: index=%d backend=%s shape=%s",
+                                            w_idx,
+                                            w_back,
+                                            getattr(w_frame, "shape", "?"),
+                                        )
+                                        return w_cap, w_idx, w_back, w_frame, False, attempted
+                                    retry_cap = None
                             _safe_release(retry_cap)
                         except Exception as exc:
                             log.warning("Camera native-defaults retry exception (%s): %s", tag, exc)
@@ -710,6 +925,19 @@ class CameraManager:
                 except Exception as exc:
                     log.warning("Camera open exception (%s): %s", tag, exc)
                     _safe_release(cap)
+
+        # If only a valid blank/flat candidate responded (e.g. closed shutter or dim room), use it
+        if fallback_candidate is not None and not self._stop_event.is_set():
+            f_cap, f_idx, f_back, f_frame = fallback_candidate
+            log.warning(
+                "Using fallback camera (blank/flat warm-up frame): index=%d backend=%s shape=%s",
+                f_idx,
+                f_back,
+                getattr(f_frame, "shape", "?"),
+            )
+            return f_cap, f_idx, f_back, f_frame, False, attempted
+        if fallback_candidate is not None:
+            _safe_release(fallback_candidate[0])
 
         # Linux virtual loopback fallback (/dev/video10)
         if plat.startswith("linux") and os.path.exists("/dev/video10") and not self._stop_event.is_set():
@@ -744,8 +972,9 @@ class CameraManager:
                 break
         return None
 
-    def _publish_frame(self, frame: Any) -> None:
-        ro = _mark_readonly(frame)
+    def _publish_frame(self, frame: Any, cv2_mod: Any = None) -> None:
+        norm = normalize_bgr_frame(frame, cv2_mod) if cv2_mod is not None else frame
+        ro = _mark_readonly(norm)
         with self._cond:
             self._frame_id += 1
             self._latest_frame = ro
@@ -804,7 +1033,10 @@ class CameraManager:
                 return
             if cap is None:
                 final_state = STATE_ERROR
-                final_detail = actionable_camera_error(self._platform_name, attempted=attempted)
+                if attempted and len(attempted) == 1 and "Windows" in attempted[0] and "turned OFF" in attempted[0]:
+                    final_detail = attempted[0]
+                else:
+                    final_detail = actionable_camera_error(self._platform_name, attempted=attempted)
                 log.error("%s", final_detail)
                 return
 
@@ -873,7 +1105,7 @@ class CameraManager:
                     consecutive_failures = 0
                     reconnect_attempts = 0
                     self._broadcast_vcam_linux(cv2_mod, frame)
-                    self._publish_frame(frame)
+                    self._publish_frame(frame, cv2_mod)
                     continue
 
                 consecutive_failures += 1

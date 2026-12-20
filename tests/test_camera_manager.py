@@ -62,12 +62,14 @@ class _FakeCapture:
             if self._frames:
                 item = self._frames.pop(0) if (len(self._frames) > 1 or not self._repeat) else self._frames[0]
                 if item[1] is not None:
-                    # Emit a fresh array with a changing pixel value per read
+                    # Emit a fresh array with subtle per-frame variation like a real sensor
                     arr = item[1].copy()
-                    arr[0, 0, 0] = self._reads % 255
+                    arr = ((arr.astype(np.int16) + self._reads) % 256).astype(np.uint8)
                     return item[0], arr
                 return item
-            arr = np.full((480, 640, 3), self._reads % 255, dtype=np.uint8)
+            # Emit a textured gradient frame with per-frame shift (models a live webcam)
+            base = np.arange(640, dtype=np.int16)[None, :, None]
+            arr = np.broadcast_to(((base + (self._reads * 5)) % 256).astype(np.uint8), (480, 640, 3)).copy()
             time.sleep(0.005)
             return True, arr
 
@@ -168,7 +170,7 @@ class TestCameraManager(unittest.TestCase):
             mgr.shutdown()
 
     def test_windows_retries_native_defaults_when_set_breaks_frames(self):
-        good_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        good_frame = np.arange(720 * 1280 * 3, dtype=np.uint8).reshape((720, 1280, 3))
 
         class _RejectSetCapture(_FakeCapture):
             def read(self):
@@ -379,6 +381,55 @@ class TestCameraManager(unittest.TestCase):
     def test_actionable_error_message_for_broken_cv2(self):
         msg = actionable_camera_error(platform_name="win32", cv2_error="missing VideoCapture")
         self.assertIn("opencv-contrib-python", msg)
+
+    def test_windows_skips_static_virtual_cam_for_live_hardware_cam(self):
+        from core.camera_manager import is_virtual_camera_name, normalize_bgr_frame
+
+        self.assertTrue(is_virtual_camera_name("NVIDIA Broadcast"))
+        self.assertTrue(is_virtual_camera_name("OBS Virtual Camera"))
+        self.assertFalse(is_virtual_camera_name("HP TrueVision HD Camera"))
+
+        # Test normalization of 2D gray and 4ch BGRA to contiguous uint8 BGR
+        gray = np.full((60, 80), 120, dtype=np.uint8)
+        bgr_g = normalize_bgr_frame(gray)
+        self.assertEqual(bgr_g.shape, (60, 80, 3))
+        self.assertTrue(bgr_g.flags["C_CONTIGUOUS"])
+        bgra = np.full((60, 80, 4), 200, dtype=np.uint8)
+        bgr_a = normalize_bgr_frame(bgra)
+        self.assertEqual(bgr_a.shape, (60, 80, 3))
+        self.assertTrue(bgr_a.flags["C_CONTIGUOUS"])
+
+        # idx=1 outputs a completely frozen static graphic; idx=0 outputs live changing frames
+        static_img = np.arange(480 * 640 * 3, dtype=np.uint8).reshape((480, 640, 3))
+
+        class _StaticCap(_FakeCapture):
+            def read(self):
+                self._reads += 1
+                return True, static_img.copy()
+
+        class _LiveCap(_FakeCapture):
+            def read(self):
+                self._reads += 1
+                base = np.arange(640, dtype=np.int16)[None, :, None]
+                return True, np.broadcast_to(((base + (self._reads * 23)) % 256).astype(np.uint8), (480, 640, 3)).copy()
+
+        def factory(idx, backend):
+            if idx == 1 and backend == _FakeCV2.CAP_DSHOW:
+                return _StaticCap(idx, backend, opened=True)
+            if idx == 0 and backend == _FakeCV2.CAP_DSHOW:
+                return _LiveCap(idx, backend, opened=True)
+            return _FakeCapture(idx, backend, opened=False)
+
+        fake = _FakeCV2(factory)
+        mgr = CameraManager(cv2_mod=fake, platform_name="win32", get_index_fn=lambda: 1, warmup_timeout=0.25)
+        try:
+            mgr.acquire("gestures")
+            self.assertTrue(_wait_until(lambda: mgr.state == STATE_ACTIVE, timeout=2.5))
+            info = mgr.get_opened_info()
+            self.assertEqual(info["index"], 0)
+            self.assertEqual(info["backend"], "CAP_DSHOW")
+        finally:
+            mgr.shutdown()
 
 
 if __name__ == "__main__":
