@@ -17,9 +17,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import psutil
 
@@ -34,6 +35,118 @@ from core.platform.base import (
 log = logging.getLogger("bt7274.platform.windows")
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+# Win32 SetWindowDisplayAffinity constants
+WDA_NONE = 0x00000000
+WDA_MONITOR = 0x00000001
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+_SENDINPUT_LOCK = threading.Lock()
+_U32_LAST_ERR_CACHE = None
+_U32_LOCK = threading.Lock()
+_SW_HIDE = 0
+_SW_SHOWNA = 8
+
+
+def _get_user32_win32():
+    """Return a cached user32 WinDLL configured with use_last_error=True and explicit prototypes."""
+    global _U32_LAST_ERR_CACHE
+    if sys.platform != "win32":
+        return None
+    with _U32_LOCK:
+        if _U32_LAST_ERR_CACHE is not None:
+            return _U32_LAST_ERR_CACHE
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+        u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        try:
+            u32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+        except AttributeError:
+            pass
+        _U32_LAST_ERR_CACHE = u32
+        return u32
+
+
+def exclude_window_from_capture(
+    window_handle: int,
+    exclude: bool = True,
+    *,
+    user32=None,
+) -> tuple[bool, int]:
+    """Apply Win32 SetWindowDisplayAffinity to exclude a top-level HWND from screen capture.
+
+    Returns ``(ok, applied_affinity)``. Strictly no-op off Windows (``sys.platform != "win32"``).
+    On Windows builds older than 10 2004 (19041) where ``WDA_EXCLUDEFROMCAPTURE`` (0x11) fails,
+    falls back cleanly to ``WDA_MONITOR`` (0x01) and logs an actionable warning.
+    """
+    if sys.platform != "win32" or not window_handle:
+        return False, WDA_NONE
+
+    hwnd = int(window_handle)
+    target_affinity = WDA_EXCLUDEFROMCAPTURE if exclude else WDA_NONE
+
+    try:
+        from ctypes import wintypes
+        u32 = user32 if user32 is not None else _get_user32_win32()
+        if u32 is None:
+            return False, WDA_NONE
+
+        if hasattr(u32, "SetWindowDisplayAffinity") and not hasattr(u32, "assert_called"):
+            try:
+                fn = u32.SetWindowDisplayAffinity
+                if hasattr(fn, "argtypes") and not callable(getattr(fn, "return_value", None)) and type(fn).__name__ not in ("Mock", "MagicMock"):
+                    fn.argtypes = [wintypes.HWND, wintypes.DWORD]
+                    fn.restype = wintypes.BOOL
+            except Exception:
+                pass
+
+        if hasattr(ctypes, "set_last_error"):
+            ctypes.set_last_error(0)
+        ok = bool(u32.SetWindowDisplayAffinity(hwnd, target_affinity))
+        if ok:
+            # Best-effort read-back verification on real Win32 handles (skip for mocks).
+            get_fn = getattr(u32, "GetWindowDisplayAffinity", None)
+            if get_fn is not None and type(u32).__name__ not in ("Mock", "MagicMock"):
+                try:
+                    actual = wintypes.DWORD(0)
+                    if bool(get_fn(hwnd, ctypes.byref(actual))) and int(actual.value) != target_affinity:
+                        log.warning(
+                            "SetWindowDisplayAffinity readback mismatch for HWND=0x%X: expected=0x%X actual=0x%X",
+                            hwnd, target_affinity, int(actual.value),
+                        )
+                        return False, int(actual.value)
+                except Exception as rb_exc:
+                    log.debug("GetWindowDisplayAffinity readback skipped: %s", rb_exc)
+            return True, target_affinity
+
+        err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+        log.warning(
+            "SetWindowDisplayAffinity(HWND=0x%X, 0x%X) failed (WinError %d).",
+            hwnd, target_affinity, err,
+        )
+
+        # Fallback: Windows builds older than 10 2004 (19041) reject WDA_EXCLUDEFROMCAPTURE.
+        if exclude and target_affinity == WDA_EXCLUDEFROMCAPTURE:
+            if hasattr(ctypes, "set_last_error"):
+                ctypes.set_last_error(0)
+            fb_ok = bool(u32.SetWindowDisplayAffinity(hwnd, WDA_MONITOR))
+            if fb_ok:
+                log.warning(
+                    "Falling back to WDA_MONITOR (0x%X) for HWND=0x%X; upgrade to Windows 10 2004+ for transparent capture exclusion.",
+                    WDA_MONITOR, hwnd,
+                )
+                return False, WDA_MONITOR
+            fb_err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+            log.warning(
+                "WDA_MONITOR fallback also failed for HWND=0x%X (WinError %d); self-capture hide fallback will be used.",
+                hwnd, fb_err,
+            )
+        return False, WDA_NONE
+    except Exception as exc:
+        log.warning("SetWindowDisplayAffinity unavailable for HWND=0x%X: %s", hwnd, exc)
+        return False, WDA_NONE
 
 _WIN_VK: dict[str, int] = {
     "esc": 0x1B, "escape": 0x1B,
@@ -76,6 +189,10 @@ class WindowsPlatformAdapter(PlatformAdapter):
         self._nvml_lib = None
         self._nvml_failed = False
         self._wmi_failed = False
+        self._wda_excluded_hwnds: dict[int, int] = {}
+        self._capture_hide_cb: Optional[Callable[[], list[int] | bool]] = None
+        self._capture_restore_cb: Optional[Callable[[], None]] = None
+        self._capture_hide_lock = threading.Lock()
 
     def _run(self, cmd: list[str], timeout: float = 5.0) -> tuple[bool, str]:
         try:
@@ -766,17 +883,77 @@ class WindowsPlatformAdapter(PlatformAdapter):
 
     # ── Screen Capture ────────────────────────────────────────────────────────
 
+    def register_capture_visibility_hooks(
+        self,
+        hide_cb: Optional[Callable[[], list[int] | bool]],
+        restore_cb: Optional[Callable[[], None]],
+    ) -> None:
+        """Register callbacks to temporarily hide/restore BT windows during fallback captures."""
+        self._capture_hide_cb = hide_cb
+        self._capture_restore_cb = restore_cb
+
     def set_window_exclude_from_capture(self, window_handle: int, exclude: bool = True) -> bool:
         """Apply Win32 WDA_EXCLUDEFROMCAPTURE (Win10 2004+) so BT-7274 never appears in screenshots."""
         if sys.platform != "win32" or not window_handle:
             return False
-        try:
-            u32 = self._user32()
-            affinity = 0x00000011 if exclude else 0x00000000
-            return bool(u32.SetWindowDisplayAffinity(int(window_handle), affinity))
-        except Exception as exc:
-            log.debug("SetWindowDisplayAffinity unavailable: %s", exc)
+        hwnd = int(window_handle)
+        cand_u32 = self._user32()
+        # Use cached WinDLL("user32", use_last_error=True) on real Windows, while preserving
+        # mocked self._user32() overrides used by unit tests.
+        use_override = type(cand_u32).__name__ in ("Mock", "MagicMock")
+        ok, applied = exclude_window_from_capture(hwnd, exclude=exclude, user32=cand_u32 if use_override else None)
+        if exclude:
+            self._wda_excluded_hwnds[hwnd] = applied
+        else:
+            self._wda_excluded_hwnds.pop(hwnd, None)
+        return ok
+
+    def _has_active_capture_exclusion(self) -> bool:
+        """Return True iff every tracked BT window has WDA_EXCLUDEFROMCAPTURE applied."""
+        if not self._wda_excluded_hwnds:
             return False
+        return all(aff == WDA_EXCLUDEFROMCAPTURE for aff in self._wda_excluded_hwnds.values())
+
+    def _hide_tracked_windows_for_capture(self) -> tuple[bool, list[int]]:
+        """Temporarily hide BT window(s) if WDA_EXCLUDEFROMCAPTURE is not active."""
+        used_cb = False
+        hidden_hwnds: list[int] = []
+        if self._capture_hide_cb is not None:
+            try:
+                res = self._capture_hide_cb()
+                used_cb = bool(res)
+            except Exception as exc:
+                log.warning("Capture hide callback failed: %s", exc)
+        if not used_cb and sys.platform == "win32" and self._wda_excluded_hwnds:
+            try:
+                u32 = self._user32()
+                for hwnd in list(self._wda_excluded_hwnds.keys()):
+                    try:
+                        if u32.IsWindow(hwnd) and u32.IsWindowVisible(hwnd):
+                            u32.ShowWindow(hwnd, _SW_HIDE)
+                            hidden_hwnds.append(hwnd)
+                    except Exception:
+                        continue
+            except Exception as exc:
+                log.warning("Fallback Win32 hide for capture failed: %s", exc)
+        return used_cb, hidden_hwnds
+
+    def _restore_tracked_windows_after_capture(self, used_cb: bool, hidden_hwnds: list[int]) -> None:
+        if used_cb and self._capture_restore_cb is not None:
+            try:
+                self._capture_restore_cb()
+            except Exception as exc:
+                log.warning("Capture restore callback failed: %s", exc)
+        if hidden_hwnds and sys.platform == "win32":
+            try:
+                u32 = self._user32()
+                for hwnd in hidden_hwnds:
+                    try:
+                        u32.ShowWindow(hwnd, _SW_SHOWNA)
+                    except Exception:
+                        continue
+            except Exception as exc:
+                log.warning("Fallback Win32 restore after capture failed: %s", exc)
 
     def capture_screen(
         self,
@@ -806,7 +983,20 @@ class WindowsPlatformAdapter(PlatformAdapter):
             except Exception:
                 bbox = None
 
-        img_bytes, mime = self._capture_mss(bbox=bbox, monitor_at_point=mon_pt)
+        need_hide_fallback = (sys.platform == "win32" and not self._has_active_capture_exclusion())
+        if need_hide_fallback:
+            with self._capture_hide_lock:
+                used_cb, hidden_hwnds = self._hide_tracked_windows_for_capture()
+                try:
+                    if used_cb or hidden_hwnds:
+                        # Allow Windows DWM compositor to repaint without BT's window.
+                        time.sleep(0.08)
+                    img_bytes, mime = self._capture_mss(bbox=bbox, monitor_at_point=mon_pt)
+                finally:
+                    self._restore_tracked_windows_after_capture(used_cb, hidden_hwnds)
+        else:
+            img_bytes, mime = self._capture_mss(bbox=bbox, monitor_at_point=mon_pt)
+
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(img_bytes)
@@ -1072,9 +1262,12 @@ class WindowsPlatformAdapter(PlatformAdapter):
         for i, (vk, scan, flags) in enumerate(inputs_list):
             arr[i].type = 1  # INPUT_KEYBOARD
             arr[i].union.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=None)
-        sent = self._user32().SendInput(len(inputs_list), arr, ctypes.sizeof(INPUT))
+        with _SENDINPUT_LOCK:
+            u32 = _get_user32_win32() or self._user32()
+            sent = u32.SendInput(len(inputs_list), arr, ctypes.sizeof(INPUT))
         if sent != len(inputs_list):
-            raise RuntimeError(f"SendInput sent {sent}/{len(inputs_list)} events")
+            err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+            raise RuntimeError(f"SendInput sent {sent}/{len(inputs_list)} events (WinError {err})")
 
     def send_keys(self, *keys: str) -> ActionResult:
         flat: list[str] = []

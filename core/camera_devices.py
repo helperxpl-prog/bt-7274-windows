@@ -21,18 +21,53 @@ PLATFORM SUPPORT
 from __future__ import annotations
 
 import glob
+import logging
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
+
+log = logging.getLogger("bt7274.camera_devices")
 
 _cache: list[dict[str, Any]] | None = None
 _cache_time: float = 0.0
 _cache_lock = threading.Lock()
-_CACHE_TTL = 4.0  # seconds
+_CACHE_TTL = 60.0  # seconds
+_active_cam_provider: Callable[[], set[int]] | None = None
+
+
+def set_active_camera_provider(fn: Callable[[], set[int]] | None) -> None:
+    """Register a callback returning currently-open camera indices so probing never disrupts them."""
+    global _active_cam_provider
+    _active_cam_provider = fn
+
+
+def _get_active_camera_indices() -> set[int]:
+    fn = _active_cam_provider
+    if fn is None:
+        return set()
+    try:
+        return {int(i) for i in (fn() or ())}
+    except Exception:
+        return set()
+
+
+def get_cached_cameras() -> list[dict[str, Any]] | None:
+    """Return cached camera list without blocking, or None if cache is cold."""
+    with _cache_lock:
+        return list(_cache) if _cache is not None else None
+
+
+def prefetch_cameras(force_refresh: bool = False) -> None:
+    """Warm camera cache on a background daemon thread without blocking the UI."""
+    threading.Thread(
+        target=lambda: list_cameras(force_refresh=force_refresh),
+        daemon=True,
+        name="bt-camera-prefetch",
+    ).start()
 
 
 def _get_windows_camera_names() -> list[str]:
@@ -94,13 +129,14 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
     """
     global _cache, _cache_time
 
-    now = time.time()
+    now = time.monotonic()
     with _cache_lock:
         if not force_refresh and _cache is not None and (now - _cache_time < _CACHE_TTL):
             return list(_cache)
 
     cameras: list[dict[str, Any]] = []
     seen_indices: set[int] = set()
+    active_indices = _get_active_camera_indices()
 
     # 1. Linux v4l2-ctl enumeration (most accurate capabilities check)
     if shutil.which("v4l2-ctl"):
@@ -191,6 +227,12 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
 
             if sys.platform == "win32":
                 win_names = _get_windows_camera_names()
+                # Preserve currently-active camera indices without re-opening them!
+                for act_idx in sorted(active_indices):
+                    label = win_names[act_idx] if act_idx < len(win_names) else f"Camera {act_idx} (active)"
+                    cameras.append({"index": act_idx, "name": label, "path": str(act_idx)})
+                    seen_indices.add(act_idx)
+
                 backends: list[int] = []
                 for attr in ("CAP_DSHOW", "CAP_MSMF", "CAP_ANY"):
                     b = getattr(cv2, attr, None)
@@ -198,7 +240,12 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
                         backends.append(b)
                 if not backends:
                     backends = [cv2.CAP_ANY]
-                for i in range(6):
+                max_probe = min(6, max(2, len(win_names) if win_names else 4))
+                consecutive_misses = 0
+                for i in range(max_probe):
+                    if i in seen_indices:
+                        consecutive_misses = 0
+                        continue
                     opened_any = False
                     for b in backends:
                         cap = None
@@ -213,8 +260,8 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
                                     seen_indices.add(i)
                                     opened_any = False
                                     break
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            log.debug("Camera probe failed (index=%d, backend=%s): %s", i, b, exc)
                         finally:
                             if cap is not None:
                                 try:
@@ -225,6 +272,12 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
                         label = win_names[i] if i < len(win_names) else f"Camera {i}"
                         cameras.append({"index": i, "name": label, "path": str(i)})
                         seen_indices.add(i)
+                    if i in seen_indices:
+                        consecutive_misses = 0
+                    else:
+                        consecutive_misses += 1
+                        if not win_names and consecutive_misses >= 2:
+                            break
             else:
                 cap_backend = (
                     getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY)
@@ -232,6 +285,10 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
                     else cv2.CAP_ANY
                 )
                 for i in range(4):
+                    if i in active_indices:
+                        cameras.append({"index": i, "name": f"Camera {i} (active)", "path": str(i)})
+                        seen_indices.add(i)
+                        continue
                     cap = cv2.VideoCapture(i, cap_backend)
                     if cap.isOpened():
                         cameras.append({"index": i, "name": f"Camera {i}", "path": str(i)})
@@ -251,7 +308,7 @@ def list_cameras(force_refresh: bool = False) -> list[dict[str, Any]]:
 
     with _cache_lock:
         _cache = list(cameras)
-        _cache_time = now
+        _cache_time = time.monotonic()
 
     return list(cameras)
 

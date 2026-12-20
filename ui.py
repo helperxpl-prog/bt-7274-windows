@@ -2151,9 +2151,9 @@ class MetricBar(QWidget):
 
 class LogWidget(QTextEdit):
     _sig = pyqtSignal(str)
-    _stream_start_sig = pyqtSignal(str)
-    _stream_chunk_sig = pyqtSignal(str)
-    _stream_end_sig   = pyqtSignal()
+    _stream_start_sig = pyqtSignal(str, int)
+    _stream_chunk_sig = pyqtSignal(str, int)
+    _stream_end_sig   = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2186,6 +2186,8 @@ class LogWidget(QTextEdit):
         self._queue: list[str] = []
         self._typing  = False
         self._streaming_active = False
+        self._stream_seq = 0
+        self._active_stream_id = 0
         self._text    = ""
         self._pos     = 0
         self._tag     = "sys"
@@ -2197,17 +2199,30 @@ class LogWidget(QTextEdit):
         self._stream_chunk_sig.connect(self._on_stream_chunk)
         self._stream_end_sig.connect(self._on_stream_end)
 
-    def start_stream(self, prefix: str = "BT-7274: "):
-        self._stream_start_sig.emit(prefix)
+    def start_stream(self, prefix: str = "BT-7274: ", stream_id: int | None = None) -> int:
+        if stream_id is None:
+            self._stream_seq += 1
+            sid = self._stream_seq
+        else:
+            sid = int(stream_id)
+            if sid > self._stream_seq:
+                self._stream_seq = sid
+        self._stream_start_sig.emit(prefix, sid)
+        return sid
 
-    def append_stream_chunk(self, chunk: str):
+    def append_stream_chunk(self, chunk: str, stream_id: int | None = None):
         if chunk:
-            self._stream_chunk_sig.emit(chunk)
+            sid = self._stream_seq if stream_id is None else int(stream_id)
+            self._stream_chunk_sig.emit(chunk, sid)
 
-    def end_stream(self):
-        self._stream_end_sig.emit()
+    def end_stream(self, stream_id: int | None = None):
+        sid = self._stream_seq if stream_id is None else int(stream_id)
+        self._stream_end_sig.emit(sid)
 
-    def _on_stream_start(self, prefix: str):
+    def _on_stream_start(self, prefix: str, stream_id: int):
+        # Ignore stale starts superseded by a newer stream ID.
+        if stream_id < self._active_stream_id:
+            return
         if self._typing:
             self._tmr.stop()
             cur = self.textCursor()
@@ -2215,6 +2230,12 @@ class LogWidget(QTextEdit):
             cur.insertText(self._text[self._pos:] + "\n")
             self.setTextCursor(cur)
             self._typing = False
+        elif self._streaming_active:
+            cur = self.textCursor()
+            cur.movePosition(cur.MoveOperation.End)
+            cur.insertText("\n")
+            self.setTextCursor(cur)
+        self._active_stream_id = stream_id
         self._streaming_active = True
         cur = self.textCursor()
         cur.movePosition(cur.MoveOperation.End)
@@ -2224,8 +2245,8 @@ class LogWidget(QTextEdit):
         self.setTextCursor(cur)
         self.ensureCursorVisible()
 
-    def _on_stream_chunk(self, chunk: str):
-        if not self._streaming_active:
+    def _on_stream_chunk(self, chunk: str, stream_id: int):
+        if not self._streaming_active or stream_id != self._active_stream_id:
             return
         cur = self.textCursor()
         cur.movePosition(cur.MoveOperation.End)
@@ -2235,8 +2256,8 @@ class LogWidget(QTextEdit):
         self.setTextCursor(cur)
         self.ensureCursorVisible()
 
-    def _on_stream_end(self):
-        if self._streaming_active:
+    def _on_stream_end(self, stream_id: int):
+        if self._streaming_active and stream_id == self._active_stream_id:
             self._streaming_active = False
             cur = self.textCursor()
             cur.movePosition(cur.MoveOperation.End)
@@ -2638,6 +2659,7 @@ class WebcamPIPOverlay(QWidget):
         self.setFixedSize(self._W, self._H)
         self._user_dragged = False
         self._drag_pos = None
+        self._wda_hwnd = 0
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 5, 6, 6)
@@ -2735,6 +2757,28 @@ class WebcamPIPOverlay(QWidget):
                 letter-spacing: 0.5px;
             }
         """)
+
+    def _apply_capture_exclusion(self, force: bool = False) -> None:
+        if sys.platform != "win32" or not self.isVisible():
+            return
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return
+        if not hwnd or (not force and hwnd == getattr(self, "_wda_hwnd", 0)):
+            return
+        try:
+            from core.platform import get_platform_adapter
+            if get_platform_adapter().set_window_exclude_from_capture(hwnd, True):
+                self._wda_hwnd = hwnd
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_capture_exclusion(force=True)
+        if sys.platform == "win32":
+            QTimer.singleShot(0, lambda: self._apply_capture_exclusion(force=False))
 
     def _on_close_clicked(self):
         if callable(self.on_closed):
@@ -2987,12 +3031,17 @@ class SetupOverlay(QWidget):
         self._start_scan()
 
     def _on_provider_changed(self):
-        from memory.config_manager import PROVIDER_DEFAULTS, get_provider_api_key
+        from memory.config_manager import GEMINI_MODEL_PRESETS, PROVIDER_DEFAULTS, get_provider_api_key
         p = self._provider_combo.currentData() or "gemini"
         meta = PROVIDER_DEFAULTS.get(p, PROVIDER_DEFAULTS["gemini"])
         self._url_input.setText(meta.get("base_url", ""))
         self._model_combo.clear()
-        self._model_combo.addItem(meta.get("model", ""))
+        if p == "gemini":
+            for gm in GEMINI_MODEL_PRESETS:
+                self._model_combo.addItem(gm)
+            self._model_combo.setCurrentText(meta.get("model", ""))
+        else:
+            self._model_combo.addItem(meta.get("model", ""))
         for srv in self._scan_results:
             if srv.get("provider") == p and (srv.get("online") or srv.get("reachable")):
                 for m in srv.get("models", []):
@@ -3015,7 +3064,7 @@ class SetupOverlay(QWidget):
         def _worker():
             try:
                 from core.ai_router import scan_local_llm_servers
-                res = scan_local_llm_servers(timeout=1.2)
+                res = scan_local_llm_servers(timeout=0.8)
             except Exception:
                 res = []
             self._scan_done_sig.emit(res)
@@ -3221,6 +3270,7 @@ class CustomizeOverlay(QWidget):
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
     _ai_scan_sig = pyqtSignal(object)
     _ai_test_sig = pyqtSignal(object)
+    _cam_list_sig = pyqtSignal(object)
     _OW, _OH = 660, 620
 
     def __init__(self, assistant_name="BT-7274", user_name="",
@@ -3268,6 +3318,13 @@ class CustomizeOverlay(QWidget):
         self._ptt_enabled = ptt_enabled
         self._autostart_enabled = autostart_enabled
         self._brief_enabled = brief_enabled
+        self._alive = True
+        self._ai_scan_running = False
+        self._cam_scan_running = False
+        self._ai_scanned_once = False
+        self._cam_loaded_once = False
+        self._mem_loaded_once = False
+        self.on_visibility_changed = None
 
         main_lay = QVBoxLayout(self)
         main_lay.setContentsMargins(18, 14, 18, 14)
@@ -3432,6 +3489,68 @@ class CustomizeOverlay(QWidget):
         p.drawLine(QPointF(W - 4, H - 4), QPointF(W - 4, H - 4 - bl))
         p.end()
 
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._alive = True
+        if callable(self.on_visibility_changed):
+            try:
+                self.on_visibility_changed(True)
+            except Exception:
+                pass
+
+    def hideEvent(self, e):
+        if callable(self.on_visibility_changed):
+            try:
+                self.on_visibility_changed(False)
+            except Exception:
+                pass
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        self._alive = False
+        if callable(self.on_visibility_changed):
+            try:
+                self.on_visibility_changed(False)
+            except Exception:
+                pass
+        super().closeEvent(e)
+
+    def refresh_quick_state(
+        self,
+        *,
+        pip_enabled: bool,
+        gestures_enabled: bool,
+        wake_enabled: bool,
+        ptt_enabled: bool,
+        autostart_enabled: bool,
+        brief_enabled: bool,
+    ) -> None:
+        """Refresh lightweight toggle states when reusing the existing Settings overlay."""
+        self._pip_enabled = pip_enabled
+        self._gestures_enabled = gestures_enabled
+        self._wake_enabled = wake_enabled
+        self._ptt_enabled = ptt_enabled
+        self._autostart_enabled = autostart_enabled
+        self._brief_enabled = brief_enabled
+        if hasattr(self, "_pip_chk"):
+            self._pip_chk.setText("📷  FEED: " + ("ON" if pip_enabled else "OFF"))
+            self._update_toggle_btn(self._pip_chk, pip_enabled)
+        if hasattr(self, "_gesture_chk"):
+            self._gesture_chk.setText("🖐  GESTURES: " + ("ON" if gestures_enabled else "OFF"))
+            self._update_toggle_btn(self._gesture_chk, gestures_enabled)
+        if hasattr(self, "_wake_chk"):
+            self._wake_chk.setText("🎙  WAKE WORD: " + ("ON" if wake_enabled else "OFF"))
+            self._update_toggle_btn(self._wake_chk, wake_enabled)
+        if hasattr(self, "_ptt_chk"):
+            self._ptt_chk.setText("🔘  PTT: " + ("ON" if ptt_enabled else "OFF"))
+            self._update_toggle_btn(self._ptt_chk, ptt_enabled)
+        if hasattr(self, "_brief_chk"):
+            self._brief_chk.setText("☀  BRIEF: " + ("ON" if brief_enabled else "OFF"))
+            self._update_toggle_btn(self._brief_chk, brief_enabled)
+        if hasattr(self, "_auto_btn"):
+            self._auto_btn.setText("◉  AUTO-START: " + ("ON" if autostart_enabled else "OFF"))
+            self._update_toggle_btn(self._auto_btn, autostart_enabled)
+
     def _switch_tab(self, idx: int):
         self._stack.setCurrentIndex(idx)
         for i, btn in enumerate(self._tab_btns):
@@ -3452,6 +3571,14 @@ class CustomizeOverlay(QWidget):
                     }
                     QPushButton:hover { color: #00e5ff; border-color: #00e5ff; background: rgba(0, 229, 255, 0.06); }
                 """)
+        # Lazy-load heavy tabs off the initial Settings open path.
+        if idx == 1 and not self._ai_scanned_once:
+            self._ai_start_scan(force=False)
+        elif idx == 4 and not self._cam_loaded_once:
+            self._populate_cam_combo(force=False, async_probe=True)
+        elif idx == 6 and not self._mem_loaded_once:
+            self._mem_loaded_once = True
+            self._refresh_memory_list()
 
     def _lbl(self, txt, fs=8, bold=True, color="#5a8fa8", align=Qt.AlignmentFlag.AlignLeft):
         w = QLabel(txt)
@@ -3583,7 +3710,7 @@ class CustomizeOverlay(QWidget):
         scan_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
         scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         scan_btn.setStyleSheet("QPushButton { background: #011320; color: #00e5ff; border: 1px solid #144460; border-radius: 3px; padding: 0 8px; }")
-        scan_btn.clicked.connect(self._ai_start_scan)
+        scan_btn.clicked.connect(lambda: self._ai_start_scan(force=True))
         scan_hdr.addWidget(scan_btn)
         lay.addLayout(scan_hdr)
 
@@ -3666,15 +3793,20 @@ class CustomizeOverlay(QWidget):
             self._ai_url_input.setText(cur_ai["base_url"])
         if cur_ai.get("api_key"):
             self._ai_key_input.setText(cur_ai["api_key"])
-        self._ai_start_scan()
+        # Defer local LLM network scan until the AI Backend tab is opened (or Scan clicked).
 
     def _ai_on_provider_pick(self):
-        from memory.config_manager import PROVIDER_DEFAULTS, get_provider_api_key
+        from memory.config_manager import GEMINI_MODEL_PRESETS, PROVIDER_DEFAULTS, get_provider_api_key
         p = self._ai_provider_combo.currentData() or "gemini"
         meta = PROVIDER_DEFAULTS.get(p, PROVIDER_DEFAULTS["gemini"])
         self._ai_url_input.setText(meta.get("base_url", ""))
         self._ai_model_combo.clear()
-        self._ai_model_combo.addItem(meta.get("model", ""))
+        if p == "gemini":
+            for gm in GEMINI_MODEL_PRESETS:
+                self._ai_model_combo.addItem(gm)
+            self._ai_model_combo.setCurrentText(meta.get("model", ""))
+        else:
+            self._ai_model_combo.addItem(meta.get("model", ""))
         for srv in self._ai_scan_results:
             if srv.get("provider") == p and (srv.get("online") or srv.get("reachable")):
                 for m in srv.get("models", []):
@@ -3689,16 +3821,28 @@ class CustomizeOverlay(QWidget):
         else:
             self._ai_key_input.clear()
 
-    def _ai_start_scan(self):
+    def _ai_start_scan(self, force: bool = False):
+        if getattr(self, "_ai_scan_running", False):
+            return
+        self._ai_scan_running = True
+        self._ai_scanned_once = True
+        self._ai_scan_lbl.setText("LOCAL LLM DISCOVERY: Checking :11434 / :1234...")
+
         def _w():
             try:
                 from core.ai_router import scan_local_llm_servers
-                self._ai_scan_sig.emit(scan_local_llm_servers(timeout=1.2))
+                res = scan_local_llm_servers(timeout=0.8, force_refresh=force)
             except Exception:
-                self._ai_scan_sig.emit([])
-        threading.Thread(target=_w, daemon=True).start()
+                res = []
+            if getattr(self, "_alive", False):
+                try:
+                    self._ai_scan_sig.emit(res)
+                except RuntimeError:
+                    pass
+        threading.Thread(target=_w, daemon=True, name="bt-settings-llm-scan").start()
 
     def _ai_on_scan_done(self, results: list[dict]):
+        self._ai_scan_running = False
         self._ai_scan_results = results or []
         while self._ai_chips_row.count():
             it = self._ai_chips_row.takeAt(0)
@@ -4162,7 +4306,7 @@ class CustomizeOverlay(QWidget):
                 border: 1px solid #144460; border-radius: 3px; }
             QPushButton:hover { color: #00e5ff; border-color: #00e5ff; }
         """)
-        cam_ref_btn.clicked.connect(lambda: self._populate_cam_combo(force=True))
+        cam_ref_btn.clicked.connect(lambda: self._populate_cam_combo(force=True, async_probe=True))
         cam_hdr.addWidget(cam_ref_btn)
         lay.addLayout(cam_hdr)
 
@@ -4177,7 +4321,9 @@ class CustomizeOverlay(QWidget):
                 selection-background-color: rgba(0, 229, 255, 0.25); border: 1px solid #144460; }
         """)
         lay.addWidget(self._cam_combo)
-        self._populate_cam_combo(force=False)
+        self._cam_list_sig.connect(self._on_cam_list_loaded)
+        # Non-blocking: render saved/cached entry immediately; probe only when tab opens or Refresh is clicked.
+        self._populate_cam_combo(force=False, async_probe=False)
 
         # Vision toggles row
         lay.addSpacing(4)
@@ -4458,7 +4604,7 @@ class CustomizeOverlay(QWidget):
         lay.addLayout(self._mem_list_container)
         lay.addStretch()
         self._stack.addWidget(page)
-        self._refresh_memory_list()
+        # Defer SQLite memory query until the Memory tab is opened.
 
     def _on_add_memory_clicked(self):
         txt = self._mem_add_input.text().strip()
@@ -4702,15 +4848,53 @@ class CustomizeOverlay(QWidget):
             self._set_color(t, update_wheel=True, preview=True)
 
     # ── Camera Combo ──────────────────────────────────────────────────────────
-    def _populate_cam_combo(self, force: bool = False):
+    def _populate_cam_combo(self, force: bool = False, async_probe: bool = True):
         try:
-            from core.camera_devices import list_cameras
+            from core.camera_devices import get_cached_cameras
+            from memory.config_manager import get_camera_index
+            cur_idx = get_camera_index()
+        except Exception:
+            cur_idx = 0
+            get_cached_cameras = lambda: None
+
+        cached = None if force else get_cached_cameras()
+        if cached is not None:
+            self._on_cam_list_loaded(cached)
+            return
+
+        # Populate a fast non-blocking placeholder while probing in the background.
+        self._cam_combo.clear()
+        self._cam_combo.addItem(f"Camera {cur_idx} (saved)", cur_idx)
+        self._cam_combo.setCurrentIndex(0)
+
+        if not async_probe or getattr(self, "_cam_scan_running", False):
+            return
+        self._cam_scan_running = True
+        self._cam_loaded_once = True
+
+        def _worker():
+            cams: list[dict] = []
+            try:
+                from core.camera_devices import list_cameras
+                cams = list_cameras(force_refresh=force)
+            except Exception:
+                cams = []
+            if getattr(self, "_alive", False):
+                try:
+                    self._cam_list_sig.emit(cams)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="bt-settings-cam-scan").start()
+
+    def _on_cam_list_loaded(self, cams: list[dict]):
+        self._cam_scan_running = False
+        try:
             from memory.config_manager import get_camera_index
             cur_idx = get_camera_index()
             self._cam_combo.clear()
-            cams = list_cameras(force_refresh=force)
             found_match = False
-            for c in cams:
+            for c in (cams or []):
                 self._cam_combo.addItem(c["name"], c["index"])
                 if c["index"] == cur_idx:
                     self._cam_combo.setCurrentIndex(self._cam_combo.count() - 1)
@@ -4719,7 +4903,8 @@ class CustomizeOverlay(QWidget):
                 self._cam_combo.addItem(f"Camera {cur_idx} (saved)", cur_idx)
                 self._cam_combo.setCurrentIndex(self._cam_combo.count() - 1)
         except Exception:
-            self._cam_combo.addItem("Default Camera (0)", 0)
+            if self._cam_combo.count() == 0:
+                self._cam_combo.addItem("Default Camera (0)", 0)
 
     def _cancel(self):
         if self.on_preview and self._sel_color != self._initial_color:
@@ -5071,11 +5256,12 @@ class AudioDeviceOverlay(_HudOverlay):
     webcam'."""
 
     picked = pyqtSignal()      # emitted after Apply, when something changed
+    _devices_sig = pyqtSignal(object)
     _OW = 460
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        from core.audio_devices import list_devices, DEFAULT_LABEL
+        from core.audio_devices import DEFAULT_LABEL, get_cached_devices, prefetch
         from memory.config_manager import get_input_device, get_output_device
 
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -5119,18 +5305,17 @@ class AudioDeviceOverlay(_HudOverlay):
             box.setFont(QFont("Courier New", 9))
             box.setFixedHeight(30)
             box.setStyleSheet(_combo_css)
-            # The list is served from a cache warmed on a background thread at
-            # startup, so opening this panel never blocks the Qt thread on the
-            # host audio API.
+            # Never block the Qt thread on sounddevice enumeration. Serve from cache
+            # immediately, and populate asynchronously if the cache is still cold.
             box.addItem(DEFAULT_LABEL, "")
-            for name in list_devices(kind):
-                box.addItem(name, name)
+            cached = get_cached_devices(kind)
+            if cached is not None:
+                for name in cached:
+                    box.addItem(name, name)
             idx = box.findData(current) if current else 0
             box.setCurrentIndex(idx if idx >= 0 else 0)
             if current and idx < 0:
-                # Saved device is not plugged in right now. Show it rather than
-                # silently resetting the user's choice to default.
-                box.addItem(f"{current}  (not connected)", current)
+                box.addItem(f"{current}  (not connected)" if cached is not None else current, current)
                 box.setCurrentIndex(box.count() - 1)
             lay.addWidget(box)
             return box
@@ -5140,6 +5325,9 @@ class AudioDeviceOverlay(_HudOverlay):
         lay.addSpacing(4)
         self._out_box = _row("SPEAKERS — what BT-7274 talks through",
                              "output", get_output_device())
+        self._devices_sig.connect(self._on_devices_loaded)
+        if get_cached_devices("input") is None or get_cached_devices("output") is None:
+            prefetch(on_done=lambda data: self._devices_sig.emit(data))
 
         note = QLabel("Applying reconnects the session. Your conversation is kept.")
         note.setWordWrap(True)
@@ -5174,6 +5362,25 @@ class AudioDeviceOverlay(_HudOverlay):
         row.addWidget(cancel)
         lay.addLayout(row)
 
+    def _on_devices_loaded(self, data: dict):
+        from core.audio_devices import DEFAULT_LABEL
+        from memory.config_manager import get_input_device, get_output_device
+        for box, kind, current in (
+            (self._in_box, "input", get_input_device()),
+            (self._out_box, "output", get_output_device()),
+        ):
+            selected = box.currentData() if box.count() else current
+            box.clear()
+            box.addItem(DEFAULT_LABEL, "")
+            for name in (data or {}).get(kind, []):
+                box.addItem(name, name)
+            target = selected if selected is not None else current
+            idx = box.findData(target) if target else 0
+            box.setCurrentIndex(idx if idx >= 0 else 0)
+            if target and idx < 0:
+                box.addItem(f"{target}  (not connected)", target)
+                box.setCurrentIndex(box.count() - 1)
+
     def _apply(self):
         from memory.config_manager import (
             get_input_device, get_output_device,
@@ -5195,6 +5402,7 @@ class CameraDeviceOverlay(_HudOverlay):
     """Choose which camera BT-7274 uses for vision, PiP feed, and gesture tracking."""
 
     picked = pyqtSignal(int)      # emitted after Apply, when camera changed
+    _cams_sig = pyqtSignal(object)
     _OW = 460
 
     def __init__(self, parent=None):
@@ -5256,6 +5464,8 @@ class CameraDeviceOverlay(_HudOverlay):
         self._cam_box.setStyleSheet(_combo_css)
         lay.addWidget(self._cam_box)
 
+        self._cam_scan_running = False
+        self._cams_sig.connect(self._on_cams_loaded)
         self._refresh_list(False)
 
         note = QLabel("Applying live-switches the active camera feed and gesture tracker.")
@@ -5292,13 +5502,41 @@ class CameraDeviceOverlay(_HudOverlay):
         lay.addLayout(row)
 
     def _refresh_list(self, force: bool = False):
-        from core.camera_devices import list_cameras
+        from core.camera_devices import get_cached_cameras
+        from memory.config_manager import get_camera_index
+        cur_idx = get_camera_index()
+        cached = None if force else get_cached_cameras()
+        if cached is not None:
+            self._on_cams_loaded(cached)
+            return
+        self._cam_box.clear()
+        self._cam_box.addItem(f"Camera {cur_idx} (saved)", cur_idx)
+        self._cam_box.setCurrentIndex(0)
+        if self._cam_scan_running:
+            return
+        self._cam_scan_running = True
+
+        def _worker():
+            cams: list[dict] = []
+            try:
+                from core.camera_devices import list_cameras
+                cams = list_cameras(force_refresh=force)
+            except Exception:
+                cams = []
+            try:
+                self._cams_sig.emit(cams)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="bt-cam-overlay-scan").start()
+
+    def _on_cams_loaded(self, cams: list[dict]):
+        self._cam_scan_running = False
         from memory.config_manager import get_camera_index
         cur_idx = get_camera_index()
         self._cam_box.clear()
-        cams = list_cameras(force_refresh=force)
         found_match = False
-        for c in cams:
+        for c in (cams or []):
             self._cam_box.addItem(c["name"], c["index"])
             if c["index"] == cur_idx:
                 self._cam_box.setCurrentIndex(self._cam_box.count() - 1)
@@ -6592,6 +6830,8 @@ class MainWindow(QMainWindow):
     _external_restore_sig = pyqtSignal()                # thread-safe HUD restore after capture/abort
     _status_toast_sig   = pyqtSignal(str)               # thread-safe non-blocking HUD toast
     _vision_fallback_sig = pyqtSignal(str, object, str, object)  # (cur_model, alt_cfg, retry_text, retry_images)
+    _cap_hide_sig       = pyqtSignal(object)            # (threading.Event) hide windows for Win32 fallback capture
+    _cap_restore_sig    = pyqtSignal()                  # restore windows after Win32 fallback capture
 
 
     def __init__(self, face_path: str):
@@ -6886,6 +7126,27 @@ class MainWindow(QMainWindow):
         self._ctx_cache_tmr = QTimer(self)
         self._ctx_cache_tmr.timeout.connect(self._poll_external_context)
         self._ctx_cache_tmr.start(1500)
+
+        self._wda_hwnd = 0
+        self._cap_hidden_windows: list = []
+        self._cap_hide_sig.connect(self._on_cap_hide_for_fallback)
+        self._cap_restore_sig.connect(self._on_cap_restore_after_fallback)
+        if sys.platform == "win32":
+            try:
+                from core.platform import get_platform_adapter
+                adapter = get_platform_adapter()
+                if hasattr(adapter, "register_capture_visibility_hooks"):
+                    adapter.register_capture_visibility_hooks(
+                        self._request_hide_for_capture_bg,
+                        self._request_restore_after_capture_bg,
+                    )
+            except Exception:
+                pass
+        try:
+            from core.camera_devices import set_active_camera_provider
+            set_active_camera_provider(self._get_active_camera_indices)
+        except Exception:
+            pass
 
         self._init_tray_icon()
         self._init_hotkey_manager()
@@ -7232,7 +7493,9 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._apply_capture_exclusion()
+        self._apply_capture_exclusion(force=True)
+        if sys.platform == "win32":
+            QTimer.singleShot(0, lambda: self._apply_capture_exclusion(force=False))
 
     def closeEvent(self, event):
         self._force_quit = True
@@ -9512,12 +9775,40 @@ class MainWindow(QMainWindow):
 
     # ── Customization ────────────────────────────────────────────────────────────
 
+    def _get_active_camera_indices(self) -> set[int]:
+        active: set[int] = set()
+        try:
+            cam_running = bool(
+                getattr(self, "_cam_thread", None)
+                and self._cam_thread.is_alive()
+                and not self._cam_stop.is_set()
+            )
+            gest_running = bool(
+                getattr(self, "_gesture_tracker", None)
+                and getattr(self._gesture_tracker, "is_running", False)
+            )
+            if cam_running or gest_running:
+                from memory.config_manager import get_camera_index
+                active.add(int(get_camera_index()))
+        except Exception:
+            pass
+        return active
+
+    def _on_settings_visibility_changed(self, visible: bool):
+        """Throttle continuous 60fps HUD animation while Settings modal is open."""
+        hud_tmr = getattr(getattr(self, "hud", None), "_tmr", None)
+        if hud_tmr is None:
+            return
+        try:
+            if visible:
+                hud_tmr.setInterval(120)
+            else:
+                hud_tmr.setInterval(16)
+        except Exception:
+            pass
+
     def _open_customize(self):
         cfg = _read_full_config()
-        if self._customize_overlay:
-            self._customize_overlay.hide()
-            self._customize_overlay.deleteLater()
-            self._customize_overlay = None
         cw = self.centralWidget()
         is_gestures = bool(getattr(self, '_gesture_tracker', None) and self._gesture_tracker.is_running)
         wake_on = self._wake_state().get("enabled", False)
@@ -9525,13 +9816,39 @@ class MainWindow(QMainWindow):
         ptt_on = get_push_to_talk_enabled()
         auto_on = self._check_autostart()
         brief_on = bool(cfg.get("morning_brief_enabled", False))
+        pip_on = bool(getattr(self, '_pip_overlay', None) and self._pip_overlay.isVisible())
+
+        # Reuse existing Settings window instead of tearing down and rebuilding 7 tabs.
+        existing = self._customize_overlay
+        if existing is not None:
+            ow = min(CustomizeOverlay._OW, cw.width() - 16)
+            oh = min(CustomizeOverlay._OH, cw.height() - 16)
+            existing.setFixedSize(ow, oh)
+            existing.setGeometry(
+                (cw.width() - ow) // 2,
+                (cw.height() - oh) // 2,
+                ow, oh,
+            )
+            existing.refresh_quick_state(
+                pip_enabled=pip_on,
+                gestures_enabled=is_gestures,
+                wake_enabled=wake_on,
+                ptt_enabled=ptt_on,
+                autostart_enabled=auto_on,
+                brief_enabled=brief_on,
+            )
+            if not existing.isVisible():
+                existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
 
         ov = CustomizeOverlay(
             assistant_name=cfg.get("assistant_name", "BT-7274") or "BT-7274",
             user_name=cfg.get("user_name", ""),
             ui_color=cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
             voice=cfg.get("voice_name", ""),
-            pip_enabled=bool(getattr(self, '_pip_overlay', None) and self._pip_overlay.isVisible()),
+            pip_enabled=pip_on,
             gestures_enabled=is_gestures,
             wake_enabled=wake_on,
             ptt_enabled=ptt_on,
@@ -9547,6 +9864,7 @@ class MainWindow(QMainWindow):
             (cw.height() - oh) // 2,
             ow, oh,
         )
+        ov.on_visibility_changed = self._on_settings_visibility_changed
         ov.on_preview = self._preview_ui_color
         ov.on_pip_toggled = self._toggle_webcam_pip
         ov.on_gesture_toggled = lambda en: self._toggle_gestures(en)
@@ -9953,6 +10271,7 @@ class MainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+        self._apply_capture_exclusion(force=True)
         self._input.setFocus(Qt.FocusReason.ShortcutFocusReason)
         try:
             from core.sound_cues import play_cue
@@ -9974,14 +10293,64 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _apply_capture_exclusion(self):
-        if getattr(self, "_wda_applied", False):
+    def _request_hide_for_capture_bg(self) -> bool:
+        from PyQt6.QtCore import QThread
+        if QThread.currentThread() == self.thread():
+            ev = threading.Event()
+            self._on_cap_hide_for_fallback(ev)
+            return True
+        ev = threading.Event()
+        self._cap_hide_sig.emit(ev)
+        return ev.wait(timeout=0.35)
+
+    def _request_restore_after_capture_bg(self) -> None:
+        from PyQt6.QtCore import QThread
+        if QThread.currentThread() == self.thread():
+            self._on_cap_restore_after_fallback()
+            return
+        self._cap_restore_sig.emit()
+
+    def _on_cap_hide_for_fallback(self, done_ev: threading.Event):
+        self._cap_hidden_windows = []
+        try:
+            for win in (self, getattr(self, "_pip_overlay", None)):
+                if win is not None and win.isVisible():
+                    win.hide()
+                    self._cap_hidden_windows.append(win)
+        finally:
+            if done_ev is not None:
+                done_ev.set()
+
+    def _on_cap_restore_after_fallback(self):
+        wins = self._cap_hidden_windows
+        self._cap_hidden_windows = []
+        for win in wins:
+            try:
+                win.show()
+            except Exception:
+                pass
+
+    def _apply_capture_exclusion(self, force: bool = False):
+        if sys.platform != "win32" or not self.isVisible():
+            return
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return
+        if not hwnd or (not force and hwnd == getattr(self, "_wda_hwnd", 0)):
             return
         try:
             from core.platform import get_platform_adapter
-            self._wda_applied = bool(get_platform_adapter().set_window_exclude_from_capture(int(self.winId()), True))
+            adapter = get_platform_adapter()
+            if adapter.set_window_exclude_from_capture(hwnd, True):
+                self._wda_hwnd = hwnd
+            else:
+                self._wda_hwnd = 0
         except Exception:
-            self._wda_applied = True
+            self._wda_hwnd = 0
+        pip = getattr(self, "_pip_overlay", None)
+        if pip is not None and pip.isVisible() and hasattr(pip, "_apply_capture_exclusion"):
+            pip._apply_capture_exclusion(force=force)
 
     def _get_capture_settle_s(self) -> float:
         try:
@@ -10591,21 +10960,21 @@ class BTUI:
         except Exception:
             pass
 
-    def stream_log_start(self, prefix: str = "BT-7274: ") -> None:
+    def stream_log_start(self, prefix: str = "BT-7274: ", stream_id: int | None = None) -> int:
         try:
-            self._win._log.start_stream(prefix)
+            return self._win._log.start_stream(prefix, stream_id=stream_id)
+        except Exception:
+            return 0
+
+    def stream_log_chunk(self, chunk: str, stream_id: int | None = None) -> None:
+        try:
+            self._win._log.append_stream_chunk(chunk, stream_id=stream_id)
         except Exception:
             pass
 
-    def stream_log_chunk(self, chunk: str) -> None:
+    def stream_log_end(self, stream_id: int | None = None) -> None:
         try:
-            self._win._log.append_stream_chunk(chunk)
-        except Exception:
-            pass
-
-    def stream_log_end(self) -> None:
-        try:
-            self._win._log.end_stream()
+            self._win._log.end_stream(stream_id=stream_id)
         except Exception:
             pass
 

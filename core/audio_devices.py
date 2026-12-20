@@ -35,7 +35,10 @@ DEFAULT_LABEL = "System default"
 DEFAULT_VALUE = ""
 
 _cache: dict[str, list[str]] | None = None
+_cache_time: float = 0.0
+_CACHE_TTL = 60.0  # seconds
 _cache_lock = threading.Lock()
+_prefetch_running = False
 
 # Which host API each direction settled on, so resolve() opens the same endpoint
 # the picker listed. Filled in by _query().
@@ -319,29 +322,61 @@ def _query() -> dict[str, list[str]]:
     return out
 
 
-def prefetch() -> None:
+def prefetch(on_done=None, force_refresh: bool = False) -> None:
     """Warm the cache on a background thread. Called once at startup so the
     settings drawer never pays for enumeration on the Qt thread."""
+    global _prefetch_running
+    with _cache_lock:
+        if not force_refresh and _cache is not None and (time.monotonic() - _cache_time) < _CACHE_TTL:
+            cached = {"input": list(_cache.get("input", [])), "output": list(_cache.get("output", []))}
+            if callable(on_done):
+                on_done(cached)
+            return
+        if _prefetch_running:
+            return
+        _prefetch_running = True
+
     def _work():
-        global _cache
-        result = _query()
-        with _cache_lock:
-            _cache = result
-        print(f"[Audio] {len(result['input'])} input / "
-              f"{len(result['output'])} output devices found")
+        global _cache, _cache_time, _prefetch_running
+        result: dict[str, list[str]] = {"input": [], "output": []}
+        try:
+            result = _query()
+            with _cache_lock:
+                _cache = result
+                _cache_time = time.monotonic()
+            print(f"[Audio] {len(result['input'])} input / "
+                  f"{len(result['output'])} output devices found")
+        finally:
+            with _cache_lock:
+                _prefetch_running = False
+            if callable(on_done):
+                try:
+                    on_done({"input": list(result.get("input", [])), "output": list(result.get("output", []))})
+                except Exception:
+                    pass
     threading.Thread(target=_work, daemon=True, name="audio-devices").start()
+
+
+def get_cached_devices(kind: str) -> list[str] | None:
+    """Non-blocking cache read for UI panels. Returns None if cache has not warmed yet."""
+    with _cache_lock:
+        if _cache is None:
+            return None
+        return list(_cache.get(kind, []))
 
 
 def list_devices(kind: str, refresh: bool = False) -> list[str]:
     """Device names for 'input' or 'output'. Falls back to a synchronous query
     if the prefetch has not landed yet — correctness over the cache."""
-    global _cache
+    global _cache, _cache_time
     with _cache_lock:
-        cached = None if refresh else _cache
+        expired = _cache is None or (time.monotonic() - _cache_time) >= _CACHE_TTL
+        cached = None if (refresh or expired) else _cache
     if cached is None:
         cached = _query()
         with _cache_lock:
             _cache = cached
+            _cache_time = time.monotonic()
     return list(cached.get(kind, []))
 
 

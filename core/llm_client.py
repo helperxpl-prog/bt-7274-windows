@@ -537,7 +537,10 @@ def call_llm_stream(
     if tools:
         payload["tools"] = tools
 
+    emitted_any = False
+
     def _do_stream() -> Generator[dict, None, None]:
+        nonlocal emitted_any
         with requests.post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
             resp.raise_for_status()
             full_content = ""
@@ -555,6 +558,8 @@ def call_llm_stream(
                 msg   = chunk.get("message", {})
                 delta = msg.get("content") or ""
 
+                if delta:
+                    emitted_any = True
                 full_content += delta
                 buf          += delta
 
@@ -586,6 +591,8 @@ def call_llm_stream(
     try:
         yield from _do_stream()
     except requests.exceptions.ConnectionError as e:
+        if emitted_any:
+            raise RuntimeError(f"Ollama stream disconnected mid-response: {e}")
         print(f"[LLM] Stream ConnectionError — trying to restart Ollama… ({e})")
         if ensure_ollama_running():
             yield from _do_stream()

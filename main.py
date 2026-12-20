@@ -658,6 +658,8 @@ class BTLive:
         self._local_tts_player = None
         self._local_tts_lock = threading.Lock()
         self._router_req_lock = threading.Lock()
+        self._router_seq_lock = threading.Lock()
+        self._router_req_seq = 0
         self._protocols = get_protocol_manager()
 
         # ── Session resumption ─────────────────────────────────────────
@@ -1291,10 +1293,22 @@ class BTLive:
         except Exception:
             pass
 
+    def _next_router_request_id(self) -> int:
+        with self._router_seq_lock:
+            self._router_req_seq += 1
+            return self._router_req_seq
+
+    def _is_router_request_current(self, req_id: int) -> bool:
+        with self._router_seq_lock:
+            return req_id == self._router_req_seq
+
     def _handle_router_request(self, text: str, images: list | None = None, context_info: dict | None = None) -> None:
         """Execute a chat turn (text + optional screenshots) via unified AIRouter with
         persistent SQLite memory, adaptive intent routing, token budgeting, and vision fallback."""
+        req_id = self._next_router_request_id()
         with self._router_req_lock:
+            if not self._is_router_request_current(req_id):
+                return
             self.ui.set_state("THINKING")
             ai_cfg = get_ai_config()
             provider = str(ai_cfg.get("provider") or "gemini")
@@ -1373,10 +1387,13 @@ class BTLive:
             final_text = ""
 
             for _round in range(4):
+                if not self._is_router_request_current(req_id):
+                    return
                 full_parts: list[str] = []
                 tool_calls: list[dict] = []
                 err_msg = ""
                 stream_started = False
+                stream_sid = req_id * 10 + _round
 
                 try:
                     for ev in self._router.stream_chat(
@@ -1385,12 +1402,14 @@ class BTLive:
                         images=pending_images,
                         system_prompt=sys_prompt,
                     ):
+                        if not self._is_router_request_current(req_id):
+                            break
                         if ev.type == "delta" and ev.text:
                             if not stream_started and hasattr(self.ui, "stream_log_start"):
-                                self.ui.stream_log_start(f"{self._asst_name}: ")
+                                self.ui.stream_log_start(f"{self._asst_name}: ", stream_id=stream_sid)
                                 stream_started = True
                             if stream_started and hasattr(self.ui, "stream_log_chunk"):
-                                self.ui.stream_log_chunk(ev.text)
+                                self.ui.stream_log_chunk(ev.text, stream_id=stream_sid)
                             full_parts.append(ev.text)
                         elif ev.type == "done":
                             if ev.content and not full_parts:
@@ -1401,7 +1420,10 @@ class BTLive:
                             break
                 finally:
                     if stream_started and hasattr(self.ui, "stream_log_end"):
-                        self.ui.stream_log_end()
+                        self.ui.stream_log_end(stream_id=stream_sid)
+
+                if not self._is_router_request_current(req_id):
+                    return
 
                 pending_images = None
 

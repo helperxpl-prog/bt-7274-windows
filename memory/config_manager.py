@@ -101,6 +101,20 @@ def get_gemini_key() -> str | None:
     return val or None
 
 
+# Canonical default Gemini model shared across Linux, Windows, and macOS builds.
+DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+GEMINI_MODEL_PRESETS = (
+    DEFAULT_GEMINI_MODEL,
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+)
+LEGACY_GEMINI_DEFAULT_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+    "gemini-flash-latest",
+)
+
 AI_PROVIDERS = (
     "gemini",
     "ollama",
@@ -114,7 +128,7 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "gemini": {
         "label": "Google Gemini",
         "base_url": "",
-        "model": "gemini-2.5-flash",
+        "model": DEFAULT_GEMINI_MODEL,
         "env_var": "GEMINI_API_KEY",
         "secret_key": "gemini_api_key",
     },
@@ -142,7 +156,7 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "openrouter": {
         "label": "OpenRouter",
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "google/gemini-2.5-flash",
+        "model": f"google/{DEFAULT_GEMINI_MODEL}",
         "env_var": "OPENROUTER_API_KEY",
         "secret_key": "openrouter_api_key",
     },
@@ -154,6 +168,37 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
         "secret_key": "openai_api_key",
     },
 }
+
+
+def migrate_default_gemini_model(cfg: dict | None = None) -> tuple[dict, bool]:
+    """Migrate old hardcoded default Gemini model IDs to DEFAULT_GEMINI_MODEL seamlessly.
+
+    Preserves API keys and any custom user model override (e.g. Pro, Ollama, Groq).
+    Returns ``(updated_cfg, changed)``.
+    """
+    data = dict(cfg) if isinstance(cfg, dict) else load_api_keys()
+    if not data:
+        return data, False
+
+    changed = False
+    raw_provider = str(data.get("ai_provider") or "").strip().lower()
+    raw_model = str(data.get("ai_model") or "").strip()
+
+    if raw_provider in ("", "auto", "gemini") and raw_model in LEGACY_GEMINI_DEFAULT_MODELS:
+        data["ai_model"] = DEFAULT_GEMINI_MODEL
+        changed = True
+        print(f"[Config] Migrated legacy default model '{raw_model}' -> '{DEFAULT_GEMINI_MODEL}'.")
+    elif raw_provider == "openrouter" and raw_model == "google/gemini-2.5-flash":
+        data["ai_model"] = f"google/{DEFAULT_GEMINI_MODEL}"
+        changed = True
+        print(f"[Config] Migrated legacy OpenRouter default '{raw_model}' -> 'google/{DEFAULT_GEMINI_MODEL}'.")
+
+    if changed and cfg is None:
+        try:
+            _patch_config(ai_model=data["ai_model"])
+        except Exception as exc:
+            print(f"[Config] Could not persist model migration: {exc}")
+    return data, changed
 
 
 def get_provider_api_key(provider: str) -> str:
@@ -168,6 +213,12 @@ def get_provider_api_key(provider: str) -> str:
 
 def get_ai_config() -> dict:
     cfg = load_api_keys()
+    cfg, migrated = migrate_default_gemini_model(cfg)
+    if migrated:
+        try:
+            _patch_config(ai_model=cfg["ai_model"])
+        except Exception as exc:
+            print(f"[Config] Could not persist model migration: {exc}")
     raw_provider = str(cfg.get("ai_provider") or "").strip().lower()
     if not raw_provider or raw_provider == "auto":
         # Backward compatibility with legacy llm_provider or gemini_api_key

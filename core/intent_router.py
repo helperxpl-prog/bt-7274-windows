@@ -295,14 +295,14 @@ def extract_ocr_fallback(image_bytes: bytes) -> tuple[str, str]:
 def find_configured_vision_fallback(ai_cfg: dict[str, Any]) -> Optional[dict[str, str]]:
     """Suggest a configured vision-capable provider/model for 1-click HUD switching."""
     try:
-        from memory.config_manager import get_provider_api_key, PROVIDER_DEFAULTS
+        from memory.config_manager import DEFAULT_GEMINI_MODEL, get_provider_api_key, PROVIDER_DEFAULTS
         for cand_p in ("gemini", "openrouter", "openai_compatible"):
             key = get_provider_api_key(cand_p)
             if key:
                 meta = PROVIDER_DEFAULTS.get(cand_p, {})
                 return {
                     "provider": cand_p,
-                    "model": meta.get("model", "gemini-2.5-flash"),
+                    "model": meta.get("model", DEFAULT_GEMINI_MODEL),
                     "base_url": meta.get("base_url", ""),
                     "label": meta.get("label", cand_p.title()),
                 }

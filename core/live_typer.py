@@ -20,6 +20,10 @@ from core.platform import get_platform_adapter
 
 log = logging.getLogger("bt7274.live_typer")
 
+# Process-wide typing mutex so two LiveTyper instances (e.g. terminal_agent and
+# cross_app_bridge) can never interleave key-down/key-up events.
+_GLOBAL_TYPING_LOCK = threading.Lock()
+
 
 @dataclass
 class LiveTypeResult:
@@ -66,13 +70,14 @@ class LiveTyper:
         """Called when the user clicks 'Approve / Enter' on the HUD (refocuses terminal first)."""
         self._manual_enter_ev.set()
         adapter = get_platform_adapter()
-        if focus_terminal:
-            try:
-                adapter.focus_terminal(target_title="", preferred=preferred_terminal)
-                time.sleep(0.14)
-            except Exception:
-                pass
-        res = adapter.type_char("\n")
+        with _GLOBAL_TYPING_LOCK:
+            if focus_terminal:
+                try:
+                    adapter.focus_terminal(target_title="", preferred=preferred_terminal)
+                    time.sleep(0.14)
+                except Exception:
+                    pass
+            res = adapter.type_char("\n")
         return bool(res.ok)
 
     def cancel_pending_enter(self) -> None:
@@ -110,66 +115,74 @@ class LiveTyper:
             except Exception:
                 pass
 
-        for idx, ch in enumerate(text):
-            if self._ks.is_triggered():
-                adapter.release_modifiers()
-                reason = self._ks.last_reason or ""
-                msg = (
-                    "Typing stopped (Esc x2)"
-                    if "esc" in reason.lower()
-                    else f"Execution aborted by Pilot after {idx}/{total} characters."
-                )
-                return LiveTypeResult(
-                    ok=False,
-                    status="aborted",
-                    command=text,
-                    chars_typed=idx,
-                    total_chars=total,
-                    enter_sent=False,
-                    message=msg,
-                )
+        with _GLOBAL_TYPING_LOCK:
+            try:
+                for idx, ch in enumerate(text):
+                    if self._ks.is_triggered():
+                        adapter.release_modifiers()
+                        reason = self._ks.last_reason or ""
+                        msg = (
+                            "Typing stopped (Esc x2)"
+                            if "esc" in reason.lower()
+                            else f"Execution aborted by Pilot after {idx}/{total} characters."
+                        )
+                        return LiveTypeResult(
+                            ok=False,
+                            status="aborted",
+                            command=text,
+                            chars_typed=idx,
+                            total_chars=total,
+                            enter_sent=False,
+                            message=msg,
+                        )
 
-            res = adapter.type_char(ch)
-            if not res.ok:
-                adapter.release_modifiers()
-                new_diag = adapter.get_typing_diagnostics() if hasattr(adapter, "get_typing_diagnostics") else {}
-                return LiveTypeResult(
-                    ok=False,
-                    status="fallback_hud",
-                    command=text,
-                    chars_typed=idx,
-                    total_chars=total,
-                    enter_sent=False,
-                    message=res.message or "Keystroke injection blocked mid-stream.",
-                    setup_hint=str(new_diag.get("setup_hint") or diag.get("setup_hint") or ""),
-                )
+                    res = adapter.type_char(ch)
+                    if not res.ok:
+                        adapter.release_modifiers()
+                        new_diag = adapter.get_typing_diagnostics() if hasattr(adapter, "get_typing_diagnostics") else {}
+                        return LiveTypeResult(
+                            ok=False,
+                            status="fallback_hud",
+                            command=text,
+                            chars_typed=idx,
+                            total_chars=total,
+                            enter_sent=False,
+                            message=res.message or "Keystroke injection blocked mid-stream.",
+                            setup_hint=str(new_diag.get("setup_hint") or diag.get("setup_hint") or ""),
+                        )
 
-            typed_buf.append(ch)
-            if on_progress:
+                    typed_buf.append(ch)
+                    if on_progress:
+                        try:
+                            on_progress(idx + 1, total, "".join(typed_buf))
+                        except Exception:
+                            pass
+
+                    if idx < total - 1:
+                        delay_s = random.uniform(lo_ms, hi_ms) / 1000.0
+                        if self._ks.wait_abortable(delay_s):
+                            adapter.release_modifiers()
+                            reason = self._ks.last_reason or ""
+                            msg = (
+                                "Typing stopped (Esc x2)"
+                                if "esc" in reason.lower()
+                                else f"Execution aborted by Pilot after {idx + 1}/{total} characters."
+                            )
+                            return LiveTypeResult(
+                                ok=False,
+                                status="aborted",
+                                command=text,
+                                chars_typed=idx + 1,
+                                total_chars=total,
+                                enter_sent=False,
+                                message=msg,
+                            )
+            finally:
+                # Guarantee no stuck modifiers/keys remain if an exception occurs mid-stream.
                 try:
-                    on_progress(idx + 1, total, "".join(typed_buf))
+                    adapter.release_modifiers()
                 except Exception:
                     pass
-
-            if idx < total - 1:
-                delay_s = random.uniform(lo_ms, hi_ms) / 1000.0
-                if self._ks.wait_abortable(delay_s):
-                    adapter.release_modifiers()
-                    reason = self._ks.last_reason or ""
-                    msg = (
-                        "Typing stopped (Esc x2)"
-                        if "esc" in reason.lower()
-                        else f"Execution aborted by Pilot after {idx + 1}/{total} characters."
-                    )
-                    return LiveTypeResult(
-                        ok=False,
-                        status="aborted",
-                        command=text,
-                        chars_typed=idx + 1,
-                        total_chars=total,
-                        enter_sent=False,
-                        message=msg,
-                    )
 
         return LiveTypeResult(
             ok=True,

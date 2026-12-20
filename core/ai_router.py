@@ -22,13 +22,14 @@ import json
 import logging
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Generator, Optional
 
 import requests
 
-from memory.config_manager import PROVIDER_DEFAULTS, get_ai_config
+from memory.config_manager import DEFAULT_GEMINI_MODEL, PROVIDER_DEFAULTS, get_ai_config
 
 log = logging.getLogger("bt7274.ai_router")
 
@@ -221,12 +222,34 @@ def _probe_lmstudio(url: str = "http://localhost:1234", timeout: float = 1.2) ->
         }
 
 
-def scan_local_llm_servers(timeout: float = 1.2) -> list[dict[str, Any]]:
-    """Scan default Ollama (11434) and LM Studio (1234) ports concurrently."""
+_LOCAL_SCAN_CACHE: list[dict[str, Any]] | None = None
+_LOCAL_SCAN_TIME: float = 0.0
+_LOCAL_SCAN_LOCK = threading.Lock()
+_LOCAL_SCAN_TTL: float = 45.0
+
+
+def scan_local_llm_servers(timeout: float = 0.8, force_refresh: bool = False) -> list[dict[str, Any]]:
+    """Scan default Ollama (11434) and LM Studio (1234) ports concurrently with TTL caching."""
+    global _LOCAL_SCAN_CACHE, _LOCAL_SCAN_TIME
+    eff_timeout = max(0.3, min(float(timeout), 1.0))
+    now = time.monotonic()
+    with _LOCAL_SCAN_LOCK:
+        if (
+            not force_refresh
+            and _LOCAL_SCAN_CACHE is not None
+            and (now - _LOCAL_SCAN_TIME) < _LOCAL_SCAN_TTL
+        ):
+            return [dict(item) for item in _LOCAL_SCAN_CACHE]
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_ol = pool.submit(_probe_ollama, "http://localhost:11434", timeout)
-        f_lm = pool.submit(_probe_lmstudio, "http://localhost:1234", timeout)
-        return [f_ol.result(), f_lm.result()]
+        f_ol = pool.submit(_probe_ollama, "http://localhost:11434", eff_timeout)
+        f_lm = pool.submit(_probe_lmstudio, "http://localhost:1234", eff_timeout)
+        results = [f_ol.result(), f_lm.result()]
+
+    with _LOCAL_SCAN_LOCK:
+        _LOCAL_SCAN_CACHE = [dict(item) for item in results]
+        _LOCAL_SCAN_TIME = time.monotonic()
+    return results
 
 
 # ── Live Connection Diagnostics ──────────────────────────────────────────────
@@ -497,7 +520,7 @@ class AIRouter:
         if not api_key:
             yield StreamEvent(type="error", error="Gemini API key not configured.")
             return
-        model = cfg.get("model") or "gemini-2.5-flash"
+        model = cfg.get("model") or DEFAULT_GEMINI_MODEL
 
         try:
             genai, gtypes = import_google_genai()
@@ -554,6 +577,13 @@ class AIRouter:
                             )
                 delta = getattr(chunk, "text", None) or ""
                 if delta:
+                    # Guard against SDK/proxy variants that emit cumulative text instead of deltas.
+                    # Requires exact prefix match of the entire buffer (>= 4 chars) so legitimate
+                    # repeated characters (e.g. "==", "ll", "000") are never dropped.
+                    if len(full) >= 4 and delta.startswith(full):
+                        delta = delta[len(full):]
+                    if not delta:
+                        continue
                     full += delta
                     buf += delta
                     yield StreamEvent(type="delta", text=delta)
@@ -607,7 +637,10 @@ class AIRouter:
         if oa_tools:
             payload["tools"] = oa_tools
 
+        emitted_any = False
+
         def _execute(pl: dict[str, Any]) -> Generator[StreamEvent, None, None]:
+            nonlocal emitted_any
             with requests.post(endpoint, json=pl, timeout=timeout, stream=True) as resp:
                 resp.raise_for_status()
                 full = ""
@@ -623,6 +656,7 @@ class AIRouter:
                     msg_obj = chunk.get("message", {})
                     delta = msg_obj.get("content") or ""
                     if delta:
+                        emitted_any = True
                         full += delta
                         buf += delta
                         yield StreamEvent(type="delta", text=delta)
@@ -640,8 +674,8 @@ class AIRouter:
         try:
             yield from _execute(payload)
         except requests.exceptions.HTTPError as exc:
-            # Retry without tools if the selected local model does not support tool calling
-            if oa_tools and exc.response is not None and exc.response.status_code in (400, 404, 422):
+            # Retry without tools only before any output delta was yielded so text never duplicates.
+            if not emitted_any and oa_tools and exc.response is not None and exc.response.status_code in (400, 404, 422):
                 payload.pop("tools", None)
                 try:
                     yield from _execute(payload)
@@ -715,7 +749,10 @@ class AIRouter:
             payload["tools"] = oa_tools
             payload["tool_choice"] = "auto"
 
+        emitted_any = False
+
         def _execute(pl: dict[str, Any]) -> Generator[StreamEvent, None, None]:
+            nonlocal emitted_any
             with requests.post(endpoint, headers=headers, json=pl, timeout=timeout, stream=True) as resp:
                 resp.raise_for_status()
                 full = ""
@@ -742,6 +779,7 @@ class AIRouter:
                     delta = choice.get("delta") or {}
                     text = delta.get("content") or ""
                     if text:
+                        emitted_any = True
                         full += text
                         buf += text
                         yield StreamEvent(type="delta", text=text)
@@ -781,7 +819,7 @@ class AIRouter:
         try:
             yield from _execute(payload)
         except requests.exceptions.HTTPError as exc:
-            if oa_tools and exc.response is not None and exc.response.status_code in (400, 422):
+            if not emitted_any and oa_tools and exc.response is not None and exc.response.status_code in (400, 422):
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
                 try:
