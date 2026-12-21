@@ -7560,6 +7560,7 @@ class MainWindow(QMainWindow):
     _sleep_sig          = pyqtSignal(bool)              # low-power standby mode toggle (thread-safe)
     _toggle_gestures_sig = pyqtSignal(object)          # thread-safe gesture toggle (bool | None)
     _hotkey_sig         = pyqtSignal()                  # global HUD toggle hotkey pressed
+    _mute_hotkey_sig    = pyqtSignal()                  # global mute/unmute hotkey (Alt+Shift+M) pressed
     _proto_mode_sig     = pyqtSignal(int, object)       # (mode, ProtocolMeta)
     _pomodoro_sig       = pyqtSignal(object)            # PomodoroState
     _guard_sig          = pyqtSignal(object)            # GuardWarning
@@ -7617,6 +7618,9 @@ class MainWindow(QMainWindow):
         self._pending_image: tuple[bytes, str] | None = None
         self._hotkey_mgr       = None
         self._hotkey_shortcut  = None
+        self._mute_hotkey_mgr  = None
+        self._mute_hotkey_sc   = None
+        self._last_mute_hk     = 0.0
         self._tray_icon        = None
         self._guard_banner     = None
         self._confirm_overlay  = None   # live ConfirmBanner, if one is on screen
@@ -7824,7 +7828,11 @@ class MainWindow(QMainWindow):
             self._show_setup()
 
         sc_mute = QShortcut(QKeySequence("F4"), self)
+        sc_mute.setContext(Qt.ShortcutContext.ApplicationShortcut)
         sc_mute.activated.connect(self._toggle_mute)
+        self._mute_hotkey_sc = QShortcut(QKeySequence("Alt+Shift+M"), self)
+        self._mute_hotkey_sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        self._mute_hotkey_sc.activated.connect(self._on_mute_hotkey_triggered)
         sc_full = QShortcut(QKeySequence("F11"), self)
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
@@ -7835,6 +7843,7 @@ class MainWindow(QMainWindow):
 
         # Wire cross-platform HUD upgrades (hotkey, tray, context cache, protocols)
         self._hotkey_sig.connect(self._on_global_hotkey_triggered)
+        self._mute_hotkey_sig.connect(self._on_mute_hotkey_triggered)
         self._proto_mode_sig.connect(self._on_protocol_mode_update)
         self._pomodoro_sig.connect(self._on_pomodoro_update)
         self._guard_sig.connect(self._on_guard_warning)
@@ -8321,6 +8330,12 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._hotkey_mgr = None
+        if getattr(self, "_mute_hotkey_mgr", None):
+            try:
+                self._mute_hotkey_mgr.stop()
+            except Exception:
+                pass
+            self._mute_hotkey_mgr = None
         try:
             from core.protocols import get_protocol_manager
             get_protocol_manager().stop()
@@ -8959,6 +8974,7 @@ class MainWindow(QMainWindow):
             }
             QPushButton:hover { background: rgba(0, 255, 136, 0.25); }
         """)
+        self._mute_btn.setToolTip("Mute / Unmute microphone (Alt+Shift+M / F4)")
         self._mute_btn.clicked.connect(self._toggle_mute)
         self._style_mute_btn()
         cc_lay.addWidget(self._mute_btn)
@@ -10874,6 +10890,14 @@ class MainWindow(QMainWindow):
         if self.on_interrupt:
             self.on_interrupt()
 
+    def _on_mute_hotkey_triggered(self):
+        # Debounce so a simultaneous global hook + in-app QShortcut never double-toggles
+        now = time.monotonic()
+        if now - getattr(self, "_last_mute_hk", 0.0) < 0.30:
+            return
+        self._last_mute_hk = now
+        self._toggle_mute()
+
     def _toggle_mute(self):
         self._muted = not self._muted
         self.hud.muted = self._muted
@@ -10944,6 +10968,10 @@ class MainWindow(QMainWindow):
                 menu.addAction(pa)
             menu.addSeparator()
 
+            act_mute = QAction("Mute / Unmute Mic (Alt+Shift+M)", self)
+            act_mute.triggered.connect(self._toggle_mute)
+            menu.addAction(act_mute)
+
             act_tts = QAction("Toggle Voice Output (TTS)", self)
             act_tts.triggered.connect(self._toggle_voice_output_quick)
             menu.addAction(act_tts)
@@ -11007,6 +11035,18 @@ class MainWindow(QMainWindow):
                 pass
         except Exception as exc:
             print(f"[Hotkey] Init note: {exc}")
+
+        try:
+            from core.hotkey import DEFAULT_MUTE_HOTKEY, GlobalHotkeyManager
+            mute_mgr = GlobalHotkeyManager(
+                on_trigger=lambda: self._mute_hotkey_sig.emit(),
+                chord=DEFAULT_MUTE_HOTKEY,
+                hotkey_id=0xB775,
+            )
+            mute_mgr.start()
+            self._mute_hotkey_mgr = mute_mgr
+        except Exception as exc:
+            print(f"[MuteHotkey] Init note: {exc}")
 
     def _register_qt_hotkey_fallback(self, chord: str):
         try:
