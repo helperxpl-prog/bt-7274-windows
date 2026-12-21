@@ -1713,44 +1713,6 @@ class MetricIcon(QWidget):
             p.drawLine(QPointF(2, 4), QPointF(6, 8))
             p.drawLine(QPointF(6, 8), QPointF(2, 12))
             p.drawLine(QPointF(8, 12), QPointF(14, 12))
-        elif self.kind == "LIGHTNING":
-            p.setBrush(QBrush(fg))
-            lp = QPainterPath()
-            lp.moveTo(10, 1)
-            lp.lineTo(4, 9)
-            lp.lineTo(9, 9)
-            lp.lineTo(6.5, 17)
-            lp.lineTo(15, 8)
-            lp.lineTo(10.5, 8)
-            lp.closeSubpath()
-            p.drawPath(lp)
-        elif self.kind == "BELL":
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            bp = QPainterPath()
-            bp.moveTo(9, 2)
-            bp.arcTo(QRectF(7.5, 1, 3, 3), 0, 180)
-            bp.moveTo(9, 4)
-            bp.quadTo(9, 7, 4, 13)
-            bp.lineTo(14, 13)
-            bp.quadTo(9, 7, 9, 4)
-            p.drawPath(bp)
-            p.drawLine(QPointF(3, 13), QPointF(15, 13))
-            p.drawEllipse(QRectF(8, 13.5, 2, 2))
-        elif self.kind == "PROTOCOL_DOC":
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            dp = QPainterPath()
-            dp.moveTo(3, 1)
-            dp.lineTo(10, 1)
-            dp.lineTo(15, 6)
-            dp.lineTo(15, 17)
-            dp.lineTo(3, 17)
-            dp.closeSubpath()
-            p.drawPath(dp)
-            p.drawLine(QPointF(10, 1), QPointF(10, 6))
-            p.drawLine(QPointF(10, 6), QPointF(15, 6))
-            p.drawLine(QPointF(6, 9), QPointF(12, 9))
-            p.drawLine(QPointF(6, 12), QPointF(12, 12))
-            p.drawLine(QPointF(6, 15), QPointF(10, 15))
         p.end()
 
 
@@ -1918,77 +1880,832 @@ class SysMonitorCard(QWidget):
         lay.addWidget(os_pill)
 
 
-class StatusStackCard(QWidget):
+def _fmt_media_time(seconds: float) -> str:
+    try:
+        total = max(0, int(seconds))
+    except Exception:
+        return "--:--"
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+class _ElidedLabel(QWidget):
+    """Single-line elided text widget that never overflows narrow layouts."""
+
+    def __init__(self, text: str = "", color: str = "#ffffff", font: QFont | None = None,
+                 height: int = 16, parent=None):
+        super().__init__(parent)
+        self._text = text
+        self._color = QColor(color)
+        self._font = font if font is not None else QFont("Segoe UI", 8)
+        self.setMinimumWidth(0)
+        self.setFixedHeight(height)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setToolTip(text)
+
+    def set_text(self, text: str, color: str | None = None, tooltip: str | None = None) -> None:
+        self._text = text or ""
+        if color is not None:
+            self._color = QColor(color)
+        self.setToolTip(self._text if tooltip is None else tooltip)
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def paintEvent(self, _):
+        if not self._text:
+            return
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setFont(self._font)
+        p.setPen(self._color)
+        fm = p.fontMetrics()
+        elided = fm.elidedText(self._text, Qt.TextElideMode.ElideRight, max(0, self.width()))
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+        p.end()
+
+
+class _AlbumArtWidget(QWidget):
+    """48x48 rounded square showing live artwork or a crisp vector music-note placeholder."""
+
+    def __init__(self, size: int = 48, parent=None):
+        super().__init__(parent)
+        self._size = size
+        self._pixmap: QPixmap | None = None
+        self._art_key: str = ""
+        self._active: bool = False
+        self._playing: bool = False
+        self.setFixedSize(size, size)
+
+    def set_artwork(self, art_bytes: bytes | None, art_key: str, active: bool, playing: bool) -> None:
+        self._active = active
+        self._playing = playing
+        if not art_bytes:
+            self._pixmap = None
+            self._art_key = ""
+            self.update()
+            return
+        if art_key and art_key == self._art_key and self._pixmap is not None:
+            self.update()
+            return
+        img = QImage()
+        if img.loadFromData(art_bytes) and not img.isNull():
+            w, h = img.width(), img.height()
+            side = min(w, h)
+            x = (w - side) // 2
+            y = (h - side) // 2
+            cropped = img.copy(x, y, side, side)
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            target = int(round(self._size * dpr))
+            scaled = cropped.scaled(
+                target, target,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            pix = QPixmap.fromImage(scaled)
+            pix.setDevicePixelRatio(dpr)
+            self._pixmap = pix
+            self._art_key = art_key
+        else:
+            self._pixmap = None
+            self._art_key = ""
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect = QRectF(0.5, 0.5, self._size - 1.0, self._size - 1.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 6.0, 6.0)
+
+        p.save()
+        p.setClipPath(clip)
+        if self._pixmap is not None:
+            p.drawPixmap(QPointF(0.0, 0.0), self._pixmap)
+        else:
+            bg = QLinearGradient(0, 0, self._size, self._size)
+            bg.setColorAt(0.0, QColor(4, 28, 44))
+            bg.setColorAt(1.0, QColor(2, 16, 28))
+            p.fillRect(self.rect(), bg)
+
+            accent = QColor("#00e5ff" if self._playing else ("#4c9bb5" if self._active else "#2f6b82"))
+            wave_col = QColor(0, 229, 255, 48 if self._playing else 26)
+            p.setPen(QPen(wave_col, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            cy = self._size / 2.0
+            for i, bh in enumerate((6.0, 12.0, 8.0, 14.0, 7.0)):
+                bx = 9.0 + i * 7.5
+                p.drawLine(QPointF(bx, cy - bh / 2.0), QPointF(bx, cy + bh / 2.0))
+
+            p.setPen(QPen(accent, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(QBrush(accent))
+            p.drawEllipse(QRectF(13.0, 27.5, 8.0, 6.0))
+            p.drawEllipse(QRectF(26.5, 25.0, 8.0, 6.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            note_path = QPainterPath()
+            note_path.moveTo(20.5, 30.0)
+            note_path.lineTo(20.5, 16.0)
+            note_path.lineTo(34.0, 13.5)
+            note_path.lineTo(34.0, 27.5)
+            p.drawPath(note_path)
+            p.setPen(QPen(accent, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(20.5, 18.8), QPointF(34.0, 16.3))
+        p.restore()
+
+        border_col = QColor(0, 229, 255, 115 if self._playing else 65)
+        p.setPen(QPen(border_col, 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(rect, 6.0, 6.0)
+        p.end()
+
+
+class _EqualizerBars(QWidget):
+    """Lightweight 3-bar cyan equalizer indicator (animates only when playing)."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setFixedSize(12, 10)
+        self._playing = False
+        self._phase = 0
+
+    def set_playing(self, playing: bool) -> None:
+        if self._playing != playing:
+            self._playing = playing
+            self.update()
+
+    def step(self) -> None:
+        if self._playing:
+            self._phase = (self._phase + 1) % 6
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._playing:
+            patterns = (
+                (0.45, 0.95, 0.60),
+                (0.85, 0.50, 0.90),
+                (0.55, 0.80, 0.35),
+                (0.95, 0.65, 0.80),
+                (0.40, 1.00, 0.50),
+                (0.75, 0.40, 0.95),
+            )
+            heights = patterns[self._phase]
+            col = QColor("#00ff88")
+        else:
+            heights = (0.30, 0.30, 0.30)
+            col = QColor(90, 143, 168, 120)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(col))
+        h = self.height()
+        for i, ratio in enumerate(heights):
+            bh = max(2.0, h * ratio)
+            p.drawRoundedRect(QRectF(i * 4.0, h - bh, 2.4, bh), 1.0, 1.0)
+        p.end()
+
+
+class _MediaSeekBar(QWidget):
+    """4px sleek horizontal progress bar with glowing hover thumb and click/drag seek."""
+
+    seek_requested = pyqtSignal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(14)
+        self.setMouseTracking(True)
+        self._ratio: float = 0.0
+        self._duration: float = 0.0
+        self._seekable: bool = False
+        self._hovered: bool = False
+        self._dragging: bool = False
+        self._playing: bool = False
+
+    def set_progress(self, position: float, duration: float, seekable: bool, playing: bool) -> None:
+        self._duration = max(0.0, float(duration))
+        self._seekable = bool(seekable and self._duration > 0.0)
+        self._playing = bool(playing)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self._seekable else Qt.CursorShape.ArrowCursor)
+        if not self._dragging:
+            if self._duration > 0.0:
+                self._ratio = max(0.0, min(1.0, float(position) / self._duration))
+            else:
+                self._ratio = 1.0 if (playing and duration <= 0.0) else 0.0
+            self.update()
+
+    def _x_to_ratio(self, x: float) -> float:
+        pad = 5.0
+        usable = max(1.0, self.width() - pad * 2.0)
+        return max(0.0, min(1.0, (x - pad) / usable))
+
+    def enterEvent(self, e):
+        self._hovered = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if self._seekable and e.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._ratio = self._x_to_ratio(e.position().x())
+            self.update()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._dragging and self._seekable:
+            self._ratio = self._x_to_ratio(e.position().x())
+            self.update()
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._dragging and e.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self._ratio = self._x_to_ratio(e.position().x())
+            self.update()
+            if self._seekable and self._duration > 0.0:
+                self.seek_requested.emit(self._ratio * self._duration)
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pad = 5.0
+        track_h = 4.0
+        w = max(1.0, self.width() - pad * 2.0)
+        y = (self.height() - track_h) / 2.0
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(0, 229, 255, 36)))
+        p.drawRoundedRect(QRectF(pad, y, w, track_h), 2.0, 2.0)
+
+        fill_w = w * self._ratio
+        if fill_w > 0.5:
+            grad = QLinearGradient(pad, 0, pad + w, 0)
+            if self._playing:
+                grad.setColorAt(0.0, QColor("#00b8d4"))
+                grad.setColorAt(1.0, QColor("#00ff88"))
+            else:
+                grad.setColorAt(0.0, QColor(0, 229, 255, 160))
+                grad.setColorAt(1.0, QColor(0, 229, 255, 220))
+            p.setBrush(QBrush(grad))
+            p.drawRoundedRect(QRectF(pad, y, fill_w, track_h), 2.0, 2.0)
+
+        if self._seekable and (self._hovered or self._dragging):
+            cx = pad + fill_w
+            cy = self.height() / 2.0
+            p.setBrush(QBrush(QColor(0, 229, 255, 75)))
+            p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
+            p.setBrush(QBrush(QColor("#ffffff")))
+            p.setPen(QPen(QColor("#00e5ff"), 1.5))
+            p.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
+        p.end()
+
+
+class _MediaIconButton(QPushButton):
+    """Crisp vector media control button with >=32x32 hitbox and cyan/green hover glow."""
+
+    def __init__(self, kind: str, size: int = 32, primary: bool = False, parent=None):
+        super().__init__(parent)
+        self._kind = kind  # "prev" | "next" | "play" | "pause" | "vol" | "muted"
+        self._primary = primary
+        self._playing_glow = False
+        self._hovered = False
+        self._pressed = False
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+
+    def set_kind(self, kind: str, playing_glow: bool = False) -> None:
+        self._kind = kind
+        self._playing_glow = playing_glow
+        self.update()
+
+    def enterEvent(self, e):
+        self._hovered = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        self._pressed = True
+        self.update()
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        enabled = self.isEnabled()
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        r = min(self.width(), self.height()) / 2.0 - 1.5
+
+        if self._primary:
+            if not enabled:
+                bg = QColor(8, 28, 42, 160)
+                border = QColor(0, 229, 255, 50)
+                fg = QColor(90, 143, 168, 125)
+            elif self._playing_glow:
+                bg = QColor(0, 255, 136, 55 if self._hovered else 38)
+                border = QColor("#00ff88" if not self._pressed else "#00e5ff")
+                fg = QColor("#ffffff")
+            else:
+                bg = QColor(0, 229, 255, 62 if self._hovered else 36)
+                border = QColor("#00e5ff")
+                fg = QColor("#ffffff")
+            if enabled and self._hovered:
+                glow = QColor(0, 255, 136, 42) if self._playing_glow else QColor(0, 229, 255, 48)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(glow))
+                p.drawEllipse(QPointF(cx, cy), r + 1.5, r + 1.5)
+            p.setBrush(QBrush(bg))
+            p.setPen(QPen(border, 1.4))
+            p.drawEllipse(QPointF(cx, cy), r - 0.5, r - 0.5)
+        else:
+            if enabled and self._hovered:
+                p.setBrush(QBrush(QColor(0, 229, 255, 38 if self._pressed else 26)))
+                p.setPen(QPen(QColor(0, 229, 255, 95), 1.0))
+                p.drawEllipse(QPointF(cx, cy), r - 1.5, r - 1.5)
+            fg = QColor("#00e5ff" if self._hovered else "#cceff8") if enabled else QColor(90, 143, 168, 100)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(fg))
+
+        if self._kind == "play":
+            tri = QPainterPath()
+            tri.moveTo(cx - 4.0, cy - 6.0)
+            tri.lineTo(cx + 6.5, cy)
+            tri.lineTo(cx - 4.0, cy + 6.0)
+            tri.closeSubpath()
+            p.drawPath(tri)
+        elif self._kind == "pause":
+            p.drawRoundedRect(QRectF(cx - 5.2, cy - 5.8, 3.6, 11.6), 1.2, 1.2)
+            p.drawRoundedRect(QRectF(cx + 1.6, cy - 5.8, 3.6, 11.6), 1.2, 1.2)
+        elif self._kind == "prev":
+            p.drawRoundedRect(QRectF(cx - 6.2, cy - 5.0, 2.0, 10.0), 0.8, 0.8)
+            tri = QPainterPath()
+            tri.moveTo(cx + 5.5, cy - 5.2)
+            tri.lineTo(cx - 2.6, cy)
+            tri.lineTo(cx + 5.5, cy + 5.2)
+            tri.closeSubpath()
+            p.drawPath(tri)
+        elif self._kind == "next":
+            p.drawRoundedRect(QRectF(cx + 4.2, cy - 5.0, 2.0, 10.0), 0.8, 0.8)
+            tri = QPainterPath()
+            tri.moveTo(cx - 5.5, cy - 5.2)
+            tri.lineTo(cx + 2.6, cy)
+            tri.lineTo(cx - 5.5, cy + 5.2)
+            tri.closeSubpath()
+            p.drawPath(tri)
+        elif self._kind in ("vol", "muted"):
+            spk = QPainterPath()
+            spk.moveTo(cx - 6.0, cy - 2.2)
+            spk.lineTo(cx - 3.0, cy - 2.2)
+            spk.lineTo(cx + 0.6, cy - 5.2)
+            spk.lineTo(cx + 0.6, cy + 5.2)
+            spk.lineTo(cx - 3.0, cy + 2.2)
+            spk.lineTo(cx - 6.0, cy + 2.2)
+            spk.closeSubpath()
+            p.drawPath(spk)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if self._kind == "muted":
+                p.setPen(QPen(QColor("#ff6b81" if enabled else fg), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(cx + 2.5, cy - 2.5), QPointF(cx + 6.5, cy + 2.5))
+                p.drawLine(QPointF(cx + 6.5, cy - 2.5), QPointF(cx + 2.5, cy + 2.5))
+            else:
+                p.setPen(QPen(fg, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawArc(QRectF(cx - 0.8, cy - 3.4, 4.4, 6.8), -55 * 16, 110 * 16)
+                p.drawArc(QRectF(cx - 0.5, cy - 5.4, 7.2, 10.8), -55 * 16, 110 * 16)
+        p.end()
+
+
+class MediaPlayerCard(QWidget):
+    """Live cross-platform OS media player HUD card replacing the 4 static status cards."""
+
+    _state_sig = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("MediaPlayerCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet("""
-            QWidget#StatusCard {
+            QWidget#MediaPlayerCard {
                 background: #020d18;
-                border: 1.5px solid #144460;
+                border: 1px solid rgba(0, 229, 255, 0.36);
                 border-radius: 8px;
             }
         """)
-        self.setObjectName("StatusCard")
+        self.setFixedHeight(148)
+
+        self._ctrl = None
+        try:
+            from core.media_controller import get_media_controller
+            self._ctrl = get_media_controller()
+            self._ctrl.set_art_loaded_callback(lambda: self._request_poll(force=True))
+        except Exception:
+            self._ctrl = None
+
+        self._polling_active = False
+        self._poll_inflight = False
+        self._last_state = None
+        self._display_pos = 0.0
+        self._muted = False
+        self._saved_vol = 0.8
+
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setContentsMargins(8, 9, 8, 9)
         lay.setSpacing(5)
 
-        self._rows: dict[str, tuple[QWidget, QLabel, QLabel]] = {}
-        items = [
-            ("ai_backend", "LIGHTNING", "AI CORE", "STARTING", True),
-            ("tts", "BELL", "VOICE / TTS", "AUTO", False),
-            ("protocols", "PROTOCOL_DOC", "MODE", "NORMAL", False),
-            ("gestures", "PROTOCOL_DOC", "SUBSYSTEMS", "NOMINAL", False),
-        ]
-        for key, icon_kind, title, val, is_highlight in items:
-            tile = QWidget()
-            tile.setFixedHeight(32)
-            if is_highlight:
-                tile.setStyleSheet("background: #041c30; border: 1.5px solid #00a8ff; border-radius: 4px;")
-            else:
-                tile.setStyleSheet("background: #031422; border: 1px solid #0f3850; border-radius: 4px;")
-            t_lay = QHBoxLayout(tile)
-            t_lay.setContentsMargins(8, 2, 8, 2)
-            t_lay.setSpacing(8)
+        # ── Top Row: 48x48 album art + track details ────────────────────────
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
 
-            ic_w = MetricIcon(icon_kind, has_box=False)
-            t_lay.addWidget(ic_w)
+        self._art = _AlbumArtWidget(size=48)
+        top.addWidget(self._art, 0, Qt.AlignmentFlag.AlignVCenter)
 
-            txt_col = QVBoxLayout()
-            txt_col.setSpacing(0)
-            t_top = QLabel(title)
-            t_top.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-            t_top.setStyleSheet("color: #ffffff; background: transparent;")
-            txt_col.addWidget(t_top)
+        info_col = QWidget()
+        info_col.setMinimumWidth(0)
+        info_col.setFixedHeight(52)
+        info_col.setStyleSheet("background: transparent; border: none;")
+        ic_lay = QVBoxLayout(info_col)
+        ic_lay.setContentsMargins(0, 0, 0, 0)
+        ic_lay.setSpacing(2)
 
-            t_val = QLabel(val)
-            t_val.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-            t_val.setStyleSheet("color: #00ff88; background: transparent;")
-            txt_col.addWidget(t_val)
-            t_lay.addLayout(txt_col)
-            t_lay.addStretch()
-            lay.addWidget(tile)
-            self._rows[key] = (tile, t_top, t_val)
+        self._title_lbl = _ElidedLabel(
+            "Nothing playing",
+            color="#b8dce8",
+            font=QFont("Segoe UI", 8, QFont.Weight.Bold),
+            height=16,
+        )
+        ic_lay.addWidget(self._title_lbl)
 
-    def update_status(self, key: str, title: str, value: str, state: str = "online"):
-        row = self._rows.get(key)
-        if not row:
+        self._artist_lbl = _ElidedLabel(
+            "",
+            color="#7da8bc",
+            font=QFont("Segoe UI", 7),
+            height=14,
+        )
+        ic_lay.addWidget(self._artist_lbl)
+
+        self._idle_hint = QLabel("Play audio in any app to control it here")
+        self._idle_hint.setWordWrap(True)
+        self._idle_hint.setFont(QFont("Segoe UI", 6))
+        self._idle_hint.setStyleSheet("color: #5a8fa8; background: transparent; border: none;")
+        self._idle_hint.setFixedHeight(28)
+        self._idle_hint.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._idle_hint.setToolTip("Play audio in any app to control it here")
+        ic_lay.addWidget(self._idle_hint)
+
+        self._src_row = QWidget()
+        self._src_row.setStyleSheet("background: transparent; border: none;")
+        self._src_row.setFixedHeight(16)
+        sr_lay = QHBoxLayout(self._src_row)
+        sr_lay.setContentsMargins(0, 0, 0, 0)
+        sr_lay.setSpacing(5)
+
+        self._src_badge = QLabel("")
+        self._src_badge.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+        self._src_badge.setStyleSheet("""
+            QLabel {
+                color: #00e5ff;
+                background: rgba(0, 229, 255, 0.12);
+                border: 1px solid rgba(0, 229, 255, 0.34);
+                border-radius: 6px;
+                padding: 0px 5px;
+            }
+        """)
+        self._src_badge.setFixedHeight(15)
+        self._src_badge.setMaximumWidth(86)
+        sr_lay.addWidget(self._src_badge)
+
+        self._eq = _EqualizerBars()
+        sr_lay.addWidget(self._eq)
+        sr_lay.addStretch()
+        self._src_row.setVisible(False)
+        ic_lay.addWidget(self._src_row)
+
+        ic_lay.addStretch()
+        top.addWidget(info_col, 1)
+        lay.addLayout(top)
+
+        # ── Middle Row: Seekable 4px progress bar + monospace timestamps ────
+        mid = QVBoxLayout()
+        mid.setContentsMargins(0, 0, 0, 0)
+        mid.setSpacing(1)
+
+        self._seek_bar = _MediaSeekBar()
+        self._seek_bar.seek_requested.connect(self._on_seek)
+        mid.addWidget(self._seek_bar)
+
+        ts_row = QHBoxLayout()
+        ts_row.setContentsMargins(2, 0, 2, 0)
+        ts_row.setSpacing(0)
+        self._pos_lbl = QLabel("--:--")
+        self._pos_lbl.setFont(QFont("Courier New", 7))
+        self._pos_lbl.setFixedHeight(14)
+        self._pos_lbl.setStyleSheet("color: #6ba3b8; background: transparent; border: none;")
+        self._dur_lbl = QLabel("--:--")
+        self._dur_lbl.setFont(QFont("Courier New", 7))
+        self._dur_lbl.setFixedHeight(14)
+        self._dur_lbl.setStyleSheet("color: #6ba3b8; background: transparent; border: none;")
+        self._dur_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ts_row.addWidget(self._pos_lbl)
+        ts_row.addStretch()
+        ts_row.addWidget(self._dur_lbl)
+        mid.addLayout(ts_row)
+        lay.addLayout(mid)
+
+        # ── Bottom Row: Centered prev / play-pause / next + mute toggle ─────
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setContentsMargins(0, 0, 0, 0)
+        ctrl_row.setSpacing(4)
+        ctrl_row.addStretch()
+
+        self._prev_btn = _MediaIconButton("prev", size=32)
+        self._prev_btn.setToolTip("Previous track")
+        self._prev_btn.clicked.connect(lambda: self._run_action("prev"))
+        ctrl_row.addWidget(self._prev_btn)
+
+        self._play_btn = _MediaIconButton("play", size=36, primary=True)
+        self._play_btn.setToolTip("Play / Pause")
+        self._play_btn.clicked.connect(lambda: self._run_action("play_pause"))
+        ctrl_row.addWidget(self._play_btn)
+
+        self._next_btn = _MediaIconButton("next", size=32)
+        self._next_btn.setToolTip("Next track")
+        self._next_btn.clicked.connect(lambda: self._run_action("next"))
+        ctrl_row.addWidget(self._next_btn)
+
+        self._vol_btn = _MediaIconButton("vol", size=32)
+        self._vol_btn.setToolTip("Mute / Unmute (scroll to adjust volume)")
+        self._vol_btn.clicked.connect(self._on_toggle_mute)
+        self._vol_btn.installEventFilter(self)
+        ctrl_row.addWidget(self._vol_btn)
+
+        ctrl_row.addStretch()
+        lay.addLayout(ctrl_row)
+
+        # ── Background poll signal & lightweight timers ─────────────────────
+        self._state_sig.connect(self._apply_state)
+
+        self._poll_tmr = QTimer(self)
+        self._poll_tmr.setInterval(2500)
+        self._poll_tmr.timeout.connect(self._request_poll)
+
+        self._tick_tmr = QTimer(self)
+        self._tick_tmr.setInterval(1000)
+        self._tick_tmr.timeout.connect(self._on_local_tick)
+
+        self._eq_tmr = QTimer(self)
+        self._eq_tmr.setInterval(220)
+        self._eq_tmr.timeout.connect(self._eq.step)
+
+        self._apply_idle()
+
+    def eventFilter(self, obj, event):
+        if obj is self._vol_btn and event.type() == event.Type.Wheel:
+            if self._ctrl and self._last_state and self._last_state.active and self._last_state.volume is not None:
+                delta = 0.05 if event.angleDelta().y() > 0 else -0.05
+                new_vol = max(0.0, min(1.0, float(self._last_state.volume) + delta))
+                self._muted = (new_vol <= 0.01)
+                if new_vol > 0.01:
+                    self._saved_vol = new_vol
+                self._last_state.volume = new_vol
+                self._vol_btn.set_kind("muted" if self._muted else "vol")
+                self._vol_btn.setToolTip(f"Volume: {int(round(new_vol * 100))}% (click to mute, scroll to adjust)")
+                threading.Thread(target=self._ctrl.set_volume, args=(new_vol,), daemon=True).start()
+                return True
+        return super().eventFilter(obj, event)
+
+    def start_polling(self) -> None:
+        if self._polling_active:
             return
-        tile, t_top, t_val = row
-        t_top.setText(title[:18])
-        t_val.setText((value or "ONLINE")[:22])
-        color = {
-            "online": "#00ff88",
-            "ok": "#00ff88",
-            "degraded": "#ffaa00",
-            "offline": "#ff4d6d",
-            "error": "#ff4d6d",
-            "disabled": "#5a8fa8",
-            "initializing": "#00e5ff",
-        }.get(state, "#00ff88")
-        border = "#ff4d6d" if state in ("error", "offline") else ("#ffaa00" if state == "degraded" else "#0f3850")
-        tile.setStyleSheet(f"background: #031422; border: 1px solid {border}; border-radius: 4px;")
-        t_val.setStyleSheet(f"color: {color}; background: transparent;")
+        self._polling_active = True
+        self._poll_tmr.start()
+        self._tick_tmr.start()
+        if self._last_state and self._last_state.is_playing:
+            self._eq_tmr.start()
+        self._request_poll()
+
+    def stop_polling(self) -> None:
+        self._polling_active = False
+        self._poll_tmr.stop()
+        self._tick_tmr.stop()
+        self._eq_tmr.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.start_polling()
+
+    def hideEvent(self, event):
+        self.stop_polling()
+        super().hideEvent(event)
+
+    def _request_poll(self, force: bool = False) -> None:
+        if self._ctrl is None or (self._poll_inflight and not force):
+            return
+        self._poll_inflight = True
+
+        def _worker():
+            try:
+                st = self._ctrl.get_state()
+                self._state_sig.emit(st)
+            except Exception:
+                pass
+            finally:
+                self._poll_inflight = False
+
+        threading.Thread(target=_worker, name="bt-media-poll", daemon=True).start()
+
+    def _run_action(self, action: str) -> None:
+        if self._ctrl is None:
+            return
+
+        def _do():
+            try:
+                if action == "play_pause":
+                    self._ctrl.play_pause()
+                elif action == "next":
+                    self._ctrl.next_track()
+                elif action == "prev":
+                    self._ctrl.previous_track()
+                time.sleep(0.18)
+                st = self._ctrl.get_state()
+                self._state_sig.emit(st)
+            except Exception:
+                pass
+
+        threading.Thread(target=_do, name="bt-media-cmd", daemon=True).start()
+
+    def _on_seek(self, pos_sec: float) -> None:
+        if self._ctrl is None:
+            return
+        self._display_pos = max(0.0, float(pos_sec))
+        self._pos_lbl.setText(_fmt_media_time(self._display_pos))
+
+        def _do():
+            try:
+                self._ctrl.seek(pos_sec)
+                time.sleep(0.15)
+                st = self._ctrl.get_state()
+                self._state_sig.emit(st)
+            except Exception:
+                pass
+
+        threading.Thread(target=_do, name="bt-media-seek", daemon=True).start()
+
+    def _on_toggle_mute(self) -> None:
+        if self._ctrl is None or not self._last_state or not self._last_state.active:
+            return
+        if self._muted:
+            target = max(0.1, self._saved_vol)
+            self._muted = False
+        else:
+            cur = self._last_state.volume if self._last_state.volume is not None else 0.8
+            if cur > 0.05:
+                self._saved_vol = cur
+            target = 0.0
+            self._muted = True
+        self._last_state.volume = target
+        self._vol_btn.set_kind("muted" if self._muted else "vol")
+        pct = int(round(target * 100))
+        self._vol_btn.setToolTip(f"Volume: {pct}% (click to {'unmute' if self._muted else 'mute'}, scroll to adjust)")
+        threading.Thread(target=self._ctrl.set_volume, args=(target,), daemon=True).start()
+
+    def _on_local_tick(self) -> None:
+        st = self._last_state
+        if not st or not st.active or not st.is_playing or st.is_live:
+            return
+        if st.duration_sec > 0:
+            self._display_pos = min(st.duration_sec, self._display_pos + 1.0)
+            self._pos_lbl.setText(_fmt_media_time(self._display_pos))
+            self._seek_bar.set_progress(self._display_pos, st.duration_sec, st.can_seek, st.is_playing)
+        else:
+            self._display_pos += 1.0
+            self._pos_lbl.setText(_fmt_media_time(self._display_pos))
+
+    def _apply_idle(self) -> None:
+        self._art.set_artwork(None, "", active=False, playing=False)
+        self._title_lbl.set_text("Nothing playing", color="#b8dce8", tooltip="Nothing playing")
+        self._artist_lbl.setVisible(False)
+        self._src_row.setVisible(False)
+        self._idle_hint.setVisible(True)
+        self._eq.set_playing(False)
+        self._eq_tmr.stop()
+        self._pos_lbl.setText("--:--")
+        self._dur_lbl.setText("--:--")
+        self._dur_lbl.setStyleSheet("color: #6ba3b8; background: transparent; border: none;")
+        self._seek_bar.set_progress(0.0, 0.0, False, False)
+        self._prev_btn.setEnabled(False)
+        self._play_btn.setEnabled(False)
+        self._play_btn.set_kind("play", playing_glow=False)
+        self._next_btn.setEnabled(False)
+        self._vol_btn.setEnabled(False)
+        self._vol_btn.set_kind("vol")
+
+    def apply_state(self, st) -> None:
+        """Public wrapper for updating displayed MediaState (also used by tests)."""
+        self._apply_state(st)
+
+    def _apply_state(self, st) -> None:
+        self._last_state = st
+        if st is None or not getattr(st, "active", False):
+            self._apply_idle()
+            return
+
+        title = (st.title or "Unknown track").strip()
+        artist = (st.artist or "").strip()
+        source = (st.source_app or "Media").strip()
+
+        self._idle_hint.setVisible(False)
+        self._artist_lbl.setVisible(True)
+        self._src_row.setVisible(True)
+
+        self._art.set_artwork(st.art_bytes, st.art_url or "", active=True, playing=st.is_playing)
+        self._title_lbl.set_text(title, color="#ffffff", tooltip=title)
+        artist_display = artist if artist else (st.album or source)
+        self._artist_lbl.set_text(artist_display, color="#7da8bc", tooltip=artist_display)
+
+        fm = self._src_badge.fontMetrics()
+        badge_txt = fm.elidedText(source, Qt.TextElideMode.ElideRight, 72)
+        self._src_badge.setText(badge_txt)
+        self._src_badge.setToolTip(f"Playing via {source}" if st.is_playing else f"Paused in {source}")
+
+        self._eq.set_playing(st.is_playing)
+        if st.is_playing and self._polling_active:
+            if not self._eq_tmr.isActive():
+                self._eq_tmr.start()
+        else:
+            self._eq_tmr.stop()
+
+        self._display_pos = max(0.0, float(st.position_sec or 0.0))
+        if st.is_live or st.duration_sec <= 0:
+            self._pos_lbl.setText(_fmt_media_time(self._display_pos) if self._display_pos > 0 else "--:--")
+            self._dur_lbl.setText("LIVE" if st.is_live else "--:--")
+            self._dur_lbl.setStyleSheet(
+                "color: #00ff88; font-weight: bold; background: transparent; border: none;"
+                if st.is_live else "color: #6ba3b8; background: transparent; border: none;"
+            )
+            self._seek_bar.set_progress(0.0, 0.0, False, st.is_playing)
+        else:
+            self._pos_lbl.setText(_fmt_media_time(self._display_pos))
+            self._dur_lbl.setText(_fmt_media_time(st.duration_sec))
+            self._dur_lbl.setStyleSheet("color: #6ba3b8; background: transparent; border: none;")
+            self._seek_bar.set_progress(self._display_pos, st.duration_sec, st.can_seek, st.is_playing)
+
+        self._prev_btn.setEnabled(bool(st.can_previous))
+        self._play_btn.setEnabled(bool(st.can_play_pause))
+        self._play_btn.set_kind("pause" if st.is_playing else "play", playing_glow=st.is_playing)
+        self._play_btn.setToolTip("Pause" if st.is_playing else "Play")
+        self._next_btn.setEnabled(bool(st.can_next))
+
+        if st.volume is not None:
+            self._vol_btn.setEnabled(True)
+            is_muted = float(st.volume) <= 0.01
+            self._muted = is_muted
+            if not is_muted:
+                self._saved_vol = float(st.volume)
+            self._vol_btn.set_kind("muted" if is_muted else "vol")
+            pct = int(round(float(st.volume) * 100))
+            self._vol_btn.setToolTip(f"Volume: {pct}% (click to {'unmute' if is_muted else 'mute'}, scroll to adjust)")
+        else:
+            self._vol_btn.setEnabled(True)
+            self._vol_btn.set_kind("muted" if self._muted else "vol")
+            self._vol_btn.setToolTip("Mute / Unmute system audio")
 
 
 class CustomTitleBar(QWidget):
@@ -6843,7 +7560,6 @@ class MainWindow(QMainWindow):
     _sleep_sig          = pyqtSignal(bool)              # low-power standby mode toggle (thread-safe)
     _toggle_gestures_sig = pyqtSignal(object)          # thread-safe gesture toggle (bool | None)
     _hotkey_sig         = pyqtSignal()                  # global HUD toggle hotkey pressed
-    _health_sig         = pyqtSignal(object)            # SubsystemHealth dict snapshot
     _proto_mode_sig     = pyqtSignal(int, object)       # (mode, ProtocolMeta)
     _pomodoro_sig       = pyqtSignal(object)            # PomodoroState
     _guard_sig          = pyqtSignal(object)            # GuardWarning
@@ -7117,9 +7833,8 @@ class MainWindow(QMainWindow):
         sc_gest_failsafe.setContext(Qt.ShortcutContext.ApplicationShortcut)
         sc_gest_failsafe.activated.connect(self._emergency_stop_gestures)
 
-        # Wire cross-platform HUD upgrades (hotkey, tray, context cache, protocols, health)
+        # Wire cross-platform HUD upgrades (hotkey, tray, context cache, protocols)
         self._hotkey_sig.connect(self._on_global_hotkey_triggered)
-        self._health_sig.connect(self._on_health_update)
         self._proto_mode_sig.connect(self._on_protocol_mode_update)
         self._pomodoro_sig.connect(self._on_pomodoro_update)
         self._guard_sig.connect(self._on_guard_warning)
@@ -7136,13 +7851,6 @@ class MainWindow(QMainWindow):
         self._kill_shortcut = None
         self._init_terminal_agent_wiring()
         self._init_workspace_card_wiring()
-
-        try:
-            from core.subsystem_health import get_health_tracker
-            get_health_tracker().subscribe(lambda snap: self._health_sig.emit(snap))
-            self._on_health_update(get_health_tracker().snapshot())
-        except Exception:
-            pass
 
         try:
             from core.protocols import PROTOCOL_META, get_protocol_manager
@@ -7556,11 +8264,31 @@ class MainWindow(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         self._apply_capture_exclusion(force=True)
+        if hasattr(self, "media_player"):
+            self.media_player.start_polling()
         if sys.platform == "win32":
             QTimer.singleShot(0, lambda: self._apply_capture_exclusion(force=False))
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange and hasattr(self, "media_player"):
+            if self.isMinimized():
+                self.media_player.stop_polling()
+            elif self.isVisible():
+                self.media_player.start_polling()
+
+    def hideEvent(self, event):
+        if hasattr(self, "media_player"):
+            self.media_player.stop_polling()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
         self._force_quit = True
+        if hasattr(self, "media_player"):
+            try:
+                self.media_player.stop_polling()
+            except Exception:
+                pass
         for tmr_name in ("_clock_tmr", "_metric_tmr", "_ctx_cache_tmr"):
             tmr = getattr(self, tmr_name, None)
             if tmr is not None:
@@ -7965,8 +8693,8 @@ class MainWindow(QMainWindow):
         self.sys_card = SysMonitorCard()
         lay.addWidget(self.sys_card)
 
-        self.status_card = StatusStackCard()
-        lay.addWidget(self.status_card)
+        self.media_player = MediaPlayerCard()
+        lay.addWidget(self.media_player)
         lay.addStretch()
 
         # Backward compatibility aliases
@@ -10609,8 +11337,6 @@ class MainWindow(QMainWindow):
             QPushButton:hover {{ background: {hover}; }}
         """)
         self._pom_btn.setVisible(is_focus)
-        if hasattr(self, "status_card"):
-            self.status_card.update_status("protocols", "MODE", name, "online")
 
     def _on_pomodoro_update(self, st):
         if st.running or st.phase != "IDLE":
@@ -10642,18 +11368,6 @@ class MainWindow(QMainWindow):
         detail = getattr(warning, "message", "")
         self._log.append_log(f"SYS GUARD: [{title}] {detail}")
         self.hud.show_gesture_feedback(f"⚠ {title}: {detail[:46]}")
-
-    def _on_health_update(self, snapshot: dict):
-        if not hasattr(self, "status_card"):
-            return
-        for key, label in [
-            ("ai_backend", "AI CORE"),
-            ("tts", "VOICE / TTS"),
-            ("gestures", "SUBSYSTEMS"),
-        ]:
-            info = snapshot.get(key)
-            if info:
-                self.status_card.update_status(key, label, info.get("summary") or info.get("state", "ok"), info.get("state", "ok"))
 
     def _toggle_voice_output_quick(self):
         from memory.config_manager import get_voice_output_enabled, save_voice_output_enabled

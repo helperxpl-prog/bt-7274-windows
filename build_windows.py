@@ -213,6 +213,7 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.workspace_safety",
         "--hidden-import=core.workspace_engine",
         "--hidden-import=core.cross_app_bridge",
+        "--hidden-import=core.media_controller",
         "--hidden-import=core.memory_engine",
         "--hidden-import=core.intent_router",
         "--hidden-import=sqlite3",
@@ -236,6 +237,24 @@ def build_with_pyinstaller() -> bool:
         "--collect-all=cv2",
         "--collect-all=mediapipe",
     ]
+
+    # Collect Windows SMTC (PyWinRT modular packages, or legacy winsdk fallback) if installed
+    for _winrt_pkg in (
+        "winrt",
+        "winrt.windows.media.control",
+        "winrt.windows.storage.streams",
+        "winrt.windows.foundation",
+        "winrt.windows.foundation.collections",
+        "winsdk",
+    ):
+        try:
+            __import__(_winrt_pkg)
+            if _winrt_pkg in ("winrt", "winsdk"):
+                cmd.append(f"--collect-all={_winrt_pkg}")
+            else:
+                cmd.append(f"--hidden-import={_winrt_pkg}")
+        except Exception:
+            pass
 
     # Collect httpx completely for google-genai fallback HTTP client; only collect
     # aiohttp if cleanly installed with ClientConnectorError, otherwise exclude it

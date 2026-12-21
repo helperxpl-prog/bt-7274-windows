@@ -52,13 +52,18 @@ google-auth-oauthlib
 # ── Plugin extras: Tuya / Smart Life smart light (home_assistant) ─────────────
 tinytuya
 
-# ── Windows native COM / Audio / Notifications ───────────────────────────────
+# ── Windows native COM / Audio / Notifications / SMTC Media Controls ─────────
 comtypes;   sys_platform == "win32"
 pycaw;      sys_platform == "win32"
 win10toast; sys_platform == "win32"
 pywinauto;  sys_platform == "win32"
 pywin32;    sys_platform == "win32"
 wmi;        sys_platform == "win32"
+winrt-runtime;                         sys_platform == "win32"
+winrt-Windows.Foundation;              sys_platform == "win32"
+winrt-Windows.Foundation.Collections;  sys_platform == "win32"
+winrt-Windows.Media.Control;           sys_platform == "win32"
+winrt-Windows.Storage.Streams;         sys_platform == "win32"
 
 # ── Documents, media & hardware readouts ──────────────────────────────────────
 # Every one of these is imported inside a try/except at the point of use, so a
