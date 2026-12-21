@@ -1617,7 +1617,10 @@ class BTLive:
             f"[IDENTITY]\n"
             f"Your name is {self._asst_name}. "
             f"Always refer to yourself as {self._asst_name}.\n"
-            f"{_addr}\n\n"
+            f"{_addr}\n"
+            "CREATOR: This app (BT-7274) was created by helperXpl "
+            "(when speaking aloud, pronounce it as \"helper X P L\" — each letter X, P, L separately). "
+            "Only share the creator's real name (Dhruv Singh Atwal) if a person specifically asks for it.\n\n"
         )
 
         _all_decls = self._all_tool_declarations()
