@@ -452,10 +452,7 @@ class HudCanvas(QWidget):
         bg_path = resource_path("config/chassis_backdrop.png")
         if bg_path.exists():
             self._bg_pix = QPixmap(str(bg_path))
-        self._logo_pix = None
-        logo_path = resource_path("config/srs_delta_logo.png")
-        if logo_path.exists():
-            self._logo_pix = QPixmap(str(logo_path)).scaled(54, 46, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self._logo_pix = None  # Rendered sharply as transparent vector SRS emblem in paintEvent
 
         # Low-Power Standby / Sleep Mode & Eye Dynamics
         self.sleeping: bool = False
@@ -1568,9 +1565,9 @@ class HudCanvas(QWidget):
         p.drawText(QRectF(22, prot_y + 16, 300, 16), Qt.AlignmentFlag.AlignLeft, ">> PROTOCOL 2: UPHOLD THE MISSION")
         p.drawText(QRectF(22, prot_y + 32, 300, 16), Qt.AlignmentFlag.AlignLeft, ">> PROTOCOL 3: PROTECT THE PILOT")
 
-        # 7. Bottom Right SRS Delta Logo
-        if getattr(self, "_logo_pix", None) and not self._logo_pix.isNull():
-            p.drawPixmap(int(W - 75), int(H - 68), self._logo_pix)
+        # 7. Bottom Right Authentic SRS Geometric Triangle-Chevron Emblem (strictly transparent vector)
+        _srs_sz = 66.0
+        _render_srs_emblem(p, QRectF(float(W) - _srs_sz - 18.0, float(H) - _srs_sz - 16.0, _srs_sz, _srs_sz))
 
         p.end()   # end deterministically so the backing store never flushes an active painter
 
@@ -2708,6 +2705,625 @@ class MediaPlayerCard(QWidget):
             self._vol_btn.setToolTip("Mute / Unmute system audio")
 
 
+_SHOW_BT_DEFAULT_PROMPT = "Describe what I'm showing you clearly and concisely."
+_SHOW_BT_HOTKEY = "Ctrl+Shift+B"
+
+
+class _EyeCamIcon(QWidget):
+    """Crisp vector camera/eye icon painted with antialiasing."""
+
+    def __init__(self, size: int = 16, color: str = "#00e5ff", parent=None):
+        super().__init__(parent)
+        self._size = size
+        self._color = QColor(color)
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = float(self._size)
+        p.setPen(QPen(self._color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Eye outline
+        eye = QPainterPath()
+        eye.moveTo(1.5, s / 2.0)
+        eye.quadTo(s / 2.0, 1.8, s - 1.5, s / 2.0)
+        eye.quadTo(s / 2.0, s - 1.8, 1.5, s / 2.0)
+        p.drawPath(eye)
+        # Lens ring + pupil
+        p.drawEllipse(QPointF(s / 2.0, s / 2.0), s * 0.19, s * 0.19)
+        p.setBrush(QBrush(self._color))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(s / 2.0, s / 2.0), s * 0.08, s * 0.08)
+        p.end()
+
+
+class _PillToggle(QPushButton):
+    """Compact sleek ON/OFF pill toggle matching BT-7274's dark-cyan theme."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(38, 20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.isChecked()
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        if on:
+            p.setBrush(QBrush(QColor(0, 255, 136, 48)))
+            p.setPen(QPen(QColor("#00ff88"), 1.2))
+            knob_col = QColor("#00ff88")
+            kx = self.width() - 16.0
+        else:
+            p.setBrush(QBrush(QColor(4, 22, 36, 220)))
+            p.setPen(QPen(QColor(0, 229, 255, 70), 1.0))
+            knob_col = QColor("#6ba3b8")
+            kx = 3.5
+        p.drawRoundedRect(rect, 9.5, 9.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(knob_col))
+        p.drawEllipse(QRectF(kx, 3.5, 13.0, 13.0))
+        p.end()
+
+
+class ShowBTPreviewDialog(QWidget):
+    """Compact dark-cyan confirmation overlay for a single Show BT webcam snapshot."""
+
+    send_requested = pyqtSignal(bytes, str, str)  # (jpg_bytes, mime, prompt)
+    cancelled = pyqtSignal()
+
+    def __init__(self, jpg_bytes: bytes, parent=None):
+        super().__init__(parent)
+        self._jpg_bytes = jpg_bytes
+        self.setObjectName("ShowBTOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("""
+            QWidget#ShowBTOverlay {
+                background: #020d18;
+                border: 1px solid rgba(0, 229, 255, 0.55);
+                border-radius: 10px;
+            }
+        """)
+        self.setFixedSize(296, 304)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        hdr.addWidget(_EyeCamIcon(15, "#00e5ff"))
+        t = QLabel("SHOW BT — SNAPSHOT")
+        t.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        t.setStyleSheet("color: #00e5ff; background: transparent; border: none; letter-spacing: 0.8px;")
+        hdr.addWidget(t)
+        src_badge = QLabel("WEBCAM")
+        src_badge.setFont(QFont("Courier New", 6, QFont.Weight.Bold))
+        src_badge.setFixedHeight(16)
+        src_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        src_badge.setStyleSheet("""
+            QLabel {
+                color: #00ff88;
+                background: rgba(0, 255, 136, 0.14);
+                border: 1px solid rgba(0, 255, 136, 0.48);
+                border-radius: 3px;
+                padding: 0 4px;
+            }
+        """)
+        hdr.addWidget(src_badge)
+        hdr.addStretch()
+        x_btn = QPushButton("✕")
+        x_btn.setFixedSize(20, 20)
+        x_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        x_btn.setStyleSheet("QPushButton { background: transparent; color: #6ba3b8; border: none; font-weight: bold; } QPushButton:hover { color: #ff6b81; }")
+        x_btn.clicked.connect(self._on_cancel)
+        hdr.addWidget(x_btn)
+        lay.addLayout(hdr)
+
+        img_lbl = QLabel()
+        img_lbl.setFixedSize(272, 172)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setStyleSheet("background: #01070e; border: 1px solid rgba(0, 229, 255, 0.28); border-radius: 6px;")
+        img = QImage()
+        if img.loadFromData(jpg_bytes) and not img.isNull():
+            pix = QPixmap.fromImage(img).scaled(
+                270, 170,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            img_lbl.setPixmap(pix)
+        else:
+            img_lbl.setText("Preview unavailable")
+        lay.addWidget(img_lbl)
+
+        self._prompt_in = QLineEdit()
+        self._prompt_in.setPlaceholderText(_SHOW_BT_DEFAULT_PROMPT)
+        self._prompt_in.setFixedHeight(28)
+        self._prompt_in.setFont(QFont("Segoe UI", 8))
+        self._prompt_in.setStyleSheet("""
+            QLineEdit {
+                background: #010a14; color: #e0f7fc;
+                border: 1px solid rgba(0, 229, 255, 0.35); border-radius: 5px;
+                padding: 2px 8px;
+            }
+            QLineEdit:focus { border: 1px solid #00e5ff; }
+        """)
+        self._prompt_in.returnPressed.connect(self._on_send)
+        lay.addWidget(self._prompt_in)
+
+        note = QLabel("Un-mirrored IRL webcam · camera released · Enter to send")
+        note.setFont(QFont("Segoe UI", 6))
+        note.setStyleSheet("color: #5a8fa8; background: transparent; border: none;")
+        lay.addWidget(note)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(6)
+        cancel_btn = QPushButton("CANCEL")
+        cancel_btn.setFixedHeight(28)
+        cancel_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet("""
+            QPushButton { background: transparent; color: #88c0d0; border: 1px solid rgba(0, 229, 255, 0.28); border-radius: 5px; }
+            QPushButton:hover { background: rgba(255, 255, 255, 0.05); color: #ffffff; }
+        """)
+        cancel_btn.clicked.connect(self._on_cancel)
+        btns.addWidget(cancel_btn, 1)
+
+        send_btn = QPushButton("SEND TO BT")
+        send_btn.setFixedHeight(28)
+        send_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        send_btn.setStyleSheet("""
+            QPushButton { background: rgba(0, 229, 255, 0.20); color: #ffffff; border: 1px solid #00e5ff; border-radius: 5px; }
+            QPushButton:hover { background: rgba(0, 229, 255, 0.34); }
+        """)
+        send_btn.clicked.connect(self._on_send)
+        btns.addWidget(send_btn, 2)
+        lay.addLayout(btns)
+
+    def focus_input(self) -> None:
+        self._prompt_in.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._on_cancel()
+            return
+        super().keyPressEvent(event)
+
+    def _on_send(self) -> None:
+        prompt = self._prompt_in.text().strip() or _SHOW_BT_DEFAULT_PROMPT
+        self.send_requested.emit(self._jpg_bytes, "image/jpeg", prompt)
+        self.hide()
+        self.deleteLater()
+
+    def _on_cancel(self) -> None:
+        self.cancelled.emit()
+        self.hide()
+        self.deleteLater()
+
+
+class _LiveHudIcon(QWidget):
+    """Crisp vector video/radar icon painted with antialiasing."""
+
+    def __init__(self, size: int = 15, color: str = "#00e5ff", parent=None):
+        super().__init__(parent)
+        self._size = size
+        self._color = QColor(color)
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = float(self._size)
+        p.setPen(QPen(self._color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(1.2, s * 0.24, s * 0.62, s * 0.52), 2.0, 2.0)
+        lens = QPainterPath()
+        lens.moveTo(s * 0.74, s * 0.40)
+        lens.lineTo(s - 1.2, s * 0.25)
+        lens.lineTo(s - 1.2, s * 0.75)
+        lens.lineTo(s * 0.74, s * 0.60)
+        lens.closeSubpath()
+        p.drawPath(lens)
+        p.end()
+
+
+class VisionControlsCard(QWidget):
+    """Compact dark-cyan VISION CONTROLS card placed directly below the Media Player."""
+
+    show_bt_clicked = pyqtSignal()
+    live_hud_clicked = pyqtSignal()
+    auto_pause_toggled = pyqtSignal(bool)
+    _status_sig = pyqtSignal(str)
+    _live_hud_sig = pyqtSignal(str, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("VisionControlsCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("""
+            QWidget#VisionControlsCard {
+                background: #020d18;
+                border: 1px solid rgba(0, 229, 255, 0.36);
+                border-radius: 8px;
+            }
+        """)
+        self.setFixedHeight(142)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 7, 8, 7)
+        lay.setSpacing(6)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(5)
+        hdr.addWidget(_EyeCamIcon(13, "#00e5ff"))
+        h_lbl = QLabel("VISION CONTROLS")
+        h_lbl.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        h_lbl.setStyleSheet("color: #00e5ff; background: transparent; border: none; letter-spacing: 0.7px;")
+        hdr.addWidget(h_lbl)
+        hdr.addStretch()
+        lay.addLayout(hdr)
+
+        # LIVE HUD toggle button (top of Vision Controls)
+        self._live_hud_btn = QPushButton()
+        self._live_hud_btn.setFixedHeight(30)
+        self._live_hud_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._live_hud_btn.setToolTip("Open / close mirrored Live Camera HUD (shares camera with Gestures, Auto-Pause & Show BT)")
+        self._live_hud_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(4, 22, 36, 190);
+                border: 1px solid rgba(0, 229, 255, 0.32);
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background: rgba(0, 229, 255, 0.16);
+                border-color: #00e5ff;
+            }
+            QPushButton:pressed {
+                background: rgba(0, 255, 136, 0.20);
+                border-color: #00ff88;
+            }
+        """)
+        lh_lay = QHBoxLayout(self._live_hud_btn)
+        lh_lay.setContentsMargins(8, 0, 6, 0)
+        lh_lay.setSpacing(6)
+        lh_icon = _LiveHudIcon(15, "#88c0d0")
+        lh_icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lh_lay.addWidget(lh_icon)
+        lh_txt = QLabel("LIVE HUD")
+        lh_txt.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        lh_txt.setStyleSheet("color: #cceff8; background: transparent; border: none; letter-spacing: 0.6px;")
+        lh_txt.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lh_lay.addWidget(lh_txt)
+        lh_lay.addStretch()
+        self._live_hud_pill = QLabel("OFF")
+        self._live_hud_pill.setFont(QFont("Courier New", 6, QFont.Weight.Bold))
+        self._live_hud_pill.setFixedHeight(18)
+        self._live_hud_pill.setMinimumWidth(36)
+        self._live_hud_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._live_hud_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lh_lay.addWidget(self._live_hud_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._live_hud_btn.clicked.connect(self.live_hud_clicked.emit)
+        lay.addWidget(self._live_hud_btn)
+
+        # Prominent SHOW BT button + hotkey pill (middle)
+        self._show_btn = QPushButton()
+        self._show_btn.setFixedHeight(32)
+        self._show_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._show_btn.setToolTip(f"Snap 1 un-mirrored IRL webcam frame to show BT ({_SHOW_BT_HOTKEY})")
+        self._show_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(0, 229, 255, 0.14);
+                border: 1px solid rgba(0, 229, 255, 0.50);
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background: rgba(0, 229, 255, 0.25);
+                border-color: #00e5ff;
+            }
+            QPushButton:pressed {
+                background: rgba(0, 255, 136, 0.22);
+                border-color: #00ff88;
+            }
+            QPushButton:disabled {
+                background: rgba(4, 22, 36, 180);
+                border-color: rgba(0, 229, 255, 0.18);
+            }
+        """)
+        sb_lay = QHBoxLayout(self._show_btn)
+        sb_lay.setContentsMargins(8, 0, 6, 0)
+        sb_lay.setSpacing(6)
+        sb_lay.addWidget(_EyeCamIcon(15, "#ffffff"))
+        sb_txt = QLabel("SHOW BT")
+        sb_txt.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        sb_txt.setStyleSheet("color: #ffffff; background: transparent; border: none; letter-spacing: 0.6px;")
+        sb_lay.addWidget(sb_txt)
+        sb_lay.addStretch()
+        hk_pill = QLabel("^⇧B")
+        hk_pill.setFont(QFont("Courier New", 6, QFont.Weight.Bold))
+        hk_pill.setStyleSheet("""
+            QLabel {
+                color: #00e5ff;
+                background: rgba(1, 10, 20, 200);
+                border: 1px solid rgba(0, 229, 255, 0.35);
+                border-radius: 4px;
+                padding: 1px 4px;
+            }
+        """)
+        hk_pill.setFixedHeight(18)
+        hk_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hk_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        sb_txt.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        sb_lay.addWidget(hk_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._show_btn.clicked.connect(self.show_bt_clicked.emit)
+        lay.addWidget(self._show_btn)
+
+        # AUTO-PAUSE toggle row
+        ap_row = QHBoxLayout()
+        ap_row.setContentsMargins(1, 0, 0, 0)
+        ap_row.setSpacing(6)
+
+        ap_txt_col = QWidget()
+        ap_txt_col.setMinimumWidth(0)
+        ap_txt_col.setStyleSheet("background: transparent; border: none;")
+        at_lay = QVBoxLayout(ap_txt_col)
+        at_lay.setContentsMargins(0, 0, 0, 0)
+        at_lay.setSpacing(0)
+
+        ap_title = QLabel("AUTO-PAUSE")
+        ap_title.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        ap_title.setStyleSheet("color: #cceff8; background: transparent; border: none;")
+        at_lay.addWidget(ap_title)
+
+        self._ap_status = _ElidedLabel("OFF", color="#5a8fa8", font=QFont("Segoe UI", 6, QFont.Weight.Bold), height=13)
+        at_lay.addWidget(self._ap_status)
+        ap_row.addWidget(ap_txt_col, 1)
+
+        self._ap_toggle = _PillToggle()
+        self._ap_toggle.setToolTip("Auto-pause playing media when you step away (~15s debounce)")
+        self._ap_toggle.toggled.connect(self.auto_pause_toggled.emit)
+        ap_row.addWidget(self._ap_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(ap_row)
+
+        self._status_sig.connect(self._apply_status)
+        self._live_hud_sig.connect(self._apply_live_hud_state)
+        self._apply_live_hud_state("OFF", "")
+
+    def set_busy(self, busy: bool) -> None:
+        self._show_btn.setEnabled(not busy)
+
+    def set_live_hud_state(self, state: str, tooltip: str = "") -> None:
+        self._live_hud_sig.emit(state or "OFF", tooltip or "")
+
+    def _apply_live_hud_state(self, state: str, tooltip: str) -> None:
+        up = (state or "OFF").upper()
+        if up == "ON":
+            self._live_hud_pill.setText("ON")
+            self._live_hud_pill.setStyleSheet("""
+                QLabel {
+                    color: #00ff88;
+                    background: rgba(0, 255, 136, 0.16);
+                    border: 1px solid #00ff88;
+                    border-radius: 4px;
+                    padding: 1px 5px;
+                }
+            """)
+            self._live_hud_btn.setStyleSheet("""
+                QPushButton {
+                    background: rgba(0, 255, 136, 0.12);
+                    border: 1px solid rgba(0, 255, 136, 0.65);
+                    border-radius: 6px;
+                }
+                QPushButton:hover { background: rgba(0, 255, 136, 0.22); border-color: #00ff88; }
+            """)
+        elif up == "NO CAM":
+            self._live_hud_pill.setText("NO CAM")
+            self._live_hud_pill.setStyleSheet("""
+                QLabel {
+                    color: #ff6b81;
+                    background: rgba(255, 77, 109, 0.18);
+                    border: 1px solid rgba(255, 107, 129, 0.70);
+                    border-radius: 4px;
+                    padding: 1px 5px;
+                }
+            """)
+            self._live_hud_btn.setStyleSheet("""
+                QPushButton {
+                    background: rgba(45, 12, 18, 190);
+                    border: 1px solid rgba(255, 107, 129, 0.55);
+                    border-radius: 6px;
+                }
+                QPushButton:hover { background: rgba(65, 16, 24, 210); border-color: #ff6b81; }
+            """)
+        else:
+            self._live_hud_pill.setText("OFF")
+            self._live_hud_pill.setStyleSheet("""
+                QLabel {
+                    color: #6ba3b8;
+                    background: rgba(1, 10, 20, 200);
+                    border: 1px solid rgba(0, 229, 255, 0.28);
+                    border-radius: 4px;
+                    padding: 1px 5px;
+                }
+            """)
+            self._live_hud_btn.setStyleSheet("""
+                QPushButton {
+                    background: rgba(4, 22, 36, 190);
+                    border: 1px solid rgba(0, 229, 255, 0.32);
+                    border-radius: 6px;
+                }
+                QPushButton:hover { background: rgba(0, 229, 255, 0.16); border-color: #00e5ff; }
+            """)
+        if tooltip:
+            self._live_hud_btn.setToolTip(tooltip)
+        else:
+            self._live_hud_btn.setToolTip("Open / close mirrored Live Camera HUD (shares camera with Gestures, Auto-Pause & Show BT)")
+
+    def set_busy(self, busy: bool) -> None:
+        self._show_btn.setEnabled(not busy)
+
+    def set_status(self, text: str) -> None:
+        self._status_sig.emit(text or "OFF")
+
+    def _apply_status(self, text: str) -> None:
+        up = (text or "OFF").upper()
+        if "AWAY" in up:
+            col = "#ffaa00"
+        elif "PRESENT" in up or "WATCHING" in up:
+            col = "#00ff88"
+        elif "NO CAMERA" in up or "ERR" in up:
+            col = "#ff6b81"
+        else:
+            col = "#5a8fa8"
+        self._ap_status.set_text(text or "OFF", color=col, tooltip=text or "OFF")
+        if up in ("OFF", "NO CAMERA") and self._ap_toggle.isChecked():
+            self._ap_toggle.blockSignals(True)
+            self._ap_toggle.setChecked(False)
+            self._ap_toggle.blockSignals(False)
+
+
+
+# ── Authentic Titanfall SRS Geometric Triangle-Chevron Emblem (Transparent Vector) ──
+SRS_EMBLEM_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="srsBlade" x1="28" y1="26" x2="228" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e8fcff"/>
+      <stop offset="32%" stop-color="#00e5ff"/>
+      <stop offset="100%" stop-color="#009bb3"/>
+    </linearGradient>
+    <linearGradient id="srsChevron" x1="128" y1="86" x2="128" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#8bf3ff"/>
+      <stop offset="100%" stop-color="#00d8f5"/>
+    </linearGradient>
+    <linearGradient id="srsBar" x1="60" y1="196" x2="196" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00bcd4"/>
+      <stop offset="50%" stop-color="#00e5ff"/>
+      <stop offset="100%" stop-color="#009bb3"/>
+    </linearGradient>
+  </defs>
+  <polygon points="108,34 10,218 16,218 114,34" fill="#00e5ff" fill-opacity="0.78"/>
+  <polygon points="148,34 246,218 240,218 142,34" fill="#00e5ff" fill-opacity="0.78"/>
+  <polygon points="118,24 125,24 125,84 53,218 24,218" fill="url(#srsBlade)"/>
+  <polygon points="138,24 131,24 131,84 203,218 232,218" fill="url(#srsBlade)"/>
+  <polygon points="73,196 116,196 105,218 61,218" fill="url(#srsBar)"/>
+  <polygon points="183,196 140,196 151,218 195,218" fill="url(#srsBar)"/>
+  <polygon points="128,100 172,182 150,182 128,140 106,182 84,182" fill="url(#srsChevron)"/>
+  <polygon points="128,156 141,182 115,182" fill="#ffffff" fill-opacity="0.96"/>
+  <polygon points="128,192 138,207 128,218 118,207" fill="#e8fcff" fill-opacity="0.94"/>
+</svg>"""
+
+_SRS_SVG_RENDERER = None
+_SRS_SVG_CHECKED = False
+
+
+def _get_srs_svg_renderer():
+    global _SRS_SVG_RENDERER, _SRS_SVG_CHECKED
+    if not _SRS_SVG_CHECKED:
+        _SRS_SVG_CHECKED = True
+        try:
+            from PyQt6.QtCore import QByteArray
+            from PyQt6.QtSvg import QSvgRenderer
+            r = QSvgRenderer(QByteArray(SRS_EMBLEM_SVG.encode("utf-8")))
+            if r.isValid():
+                _SRS_SVG_RENDERER = r
+        except Exception:
+            _SRS_SVG_RENDERER = None
+    return _SRS_SVG_RENDERER
+
+
+def _render_srs_emblem(p: QPainter, rect: QRectF) -> None:
+    """Render the strictly transparent Titanfall SRS geometric triangle-chevron emblem."""
+    renderer = _get_srs_svg_renderer()
+    if renderer is not None:
+        renderer.render(p, rect)
+        return
+    # Pure QPainter vector fallback matching SRS_EMBLEM_SVG exactly (zero QtSvg dependency)
+    from PyQt6.QtGui import QPolygonF
+    sx = rect.width() / 256.0
+    sy = rect.height() / 256.0
+    ox, oy = rect.x(), rect.y()
+
+    def poly(pts):
+        return QPolygonF([QPointF(ox + x * sx, oy + y * sy) for x, y in pts])
+
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+
+    g_blade = QLinearGradient(ox + 28 * sx, oy + 26 * sy, ox + 228 * sx, oy + 218 * sy)
+    g_blade.setColorAt(0.0, QColor("#e8fcff"))
+    g_blade.setColorAt(0.32, QColor("#00e5ff"))
+    g_blade.setColorAt(1.0, QColor("#009bb3"))
+
+    g_chev = QLinearGradient(ox + 128 * sx, oy + 86 * sy, ox + 128 * sx, oy + 218 * sy)
+    g_chev.setColorAt(0.0, QColor("#ffffff"))
+    g_chev.setColorAt(0.55, QColor("#8bf3ff"))
+    g_chev.setColorAt(1.0, QColor("#00d8f5"))
+
+    g_bar = QLinearGradient(ox + 60 * sx, oy + 196 * sy, ox + 196 * sx, oy + 216 * sy)
+    g_bar.setColorAt(0.0, QColor("#00bcd4"))
+    g_bar.setColorAt(0.5, QColor("#00e5ff"))
+    g_bar.setColorAt(1.0, QColor("#009bb3"))
+
+    p.setBrush(QBrush(QColor(0, 229, 255, 199)))
+    p.drawPolygon(poly([(108, 34), (10, 218), (16, 218), (114, 34)]))
+    p.drawPolygon(poly([(148, 34), (246, 218), (240, 218), (142, 34)]))
+
+    p.setBrush(QBrush(g_blade))
+    p.drawPolygon(poly([(118, 24), (125, 24), (125, 84), (53, 218), (24, 218)]))
+    p.drawPolygon(poly([(138, 24), (131, 24), (131, 84), (203, 218), (232, 218)]))
+
+    p.setBrush(QBrush(g_bar))
+    p.drawPolygon(poly([(73, 196), (116, 196), (105, 218), (61, 218)]))
+    p.drawPolygon(poly([(183, 196), (140, 196), (151, 218), (195, 218)]))
+
+    p.setBrush(QBrush(g_chev))
+    p.drawPolygon(poly([(128, 100), (172, 182), (150, 182), (128, 140), (106, 182), (84, 182)]))
+
+    p.setBrush(QBrush(QColor(255, 255, 255, 245)))
+    p.drawPolygon(poly([(128, 156), (141, 182), (115, 182)]))
+
+    p.setBrush(QBrush(QColor(232, 252, 255, 240)))
+    p.drawPolygon(poly([(128, 192), (138, 207), (128, 218), (118, 207)]))
+    p.restore()
+
+
+class _SrsEmblemWidget(QWidget):
+    """Crisp vector SRS triangle-chevron emblem with strictly transparent background."""
+
+    def __init__(self, size: int = 22, parent=None):
+        super().__init__(parent)
+        self._size = int(size)
+        self.setFixedSize(self._size, self._size)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet("background: transparent; border: none;")
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        s = float(min(self.width(), self.height()))
+        _render_srs_emblem(p, QRectF(0.0, 0.0, s, s))
+        p.end()
+
+
 class CustomTitleBar(QWidget):
     def __init__(self, title="SRS // BT-7274 — ONLINE", parent=None):
         super().__init__(parent)
@@ -2721,15 +3337,8 @@ class CustomTitleBar(QWidget):
         lay.setContentsMargins(10, 0, 10, 0)
         lay.setSpacing(8)
 
-        srs_lbl = QLabel()
-        srs_p = resource_path("config/srs_badge.png")
-        if srs_p.exists():
-            pix = QPixmap(str(srs_p)).scaled(24, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            srs_lbl.setPixmap(pix)
-        else:
-            srs_lbl.setText("🔶")
-        srs_lbl.setStyleSheet("background: transparent;")
-        lay.addWidget(srs_lbl)
+        srs_emblem = _SrsEmblemWidget(22)
+        lay.addWidget(srs_emblem)
 
         t_lbl = QLabel(title)
         t_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
@@ -3498,11 +4107,29 @@ class WebcamPIPOverlay(QWidget):
         if sys.platform == "win32":
             QTimer.singleShot(0, lambda: self._apply_capture_exclusion(force=False))
 
+    _LIVE_HUD_MIN_INTERVAL = 1.0 / 22.0  # Cap Live HUD repaints at ~22 FPS (20-24 FPS thermal target)
+
     def _on_close_clicked(self):
         if callable(self.on_closed):
             self.on_closed()
         else:
             self.hide()
+
+    def closeEvent(self, event):
+        if callable(self.on_closed) and not getattr(self, "_suppress_close_cb", False):
+            self._suppress_close_cb = True
+            try:
+                self.on_closed()
+            finally:
+                self._suppress_close_cb = False
+        super().closeEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._on_close_clicked()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -3536,10 +4163,14 @@ class WebcamPIPOverlay(QWidget):
         event.accept()
 
     def update_frame(self, frame_bgr) -> None:
-        """Render a BGR numpy frame into the feed label cleanly (zero stride/static bugs)."""
+        """Render a BGR numpy frame into the feed label cleanly capped at ~22 FPS (zero stride/static bugs)."""
         try:
-            if frame_bgr is None:
+            if frame_bgr is None or not self.isVisible() or self.isMinimized():
                 return
+            now = time.monotonic()
+            if (now - getattr(self, "_last_paint_ts", 0.0)) < self._LIVE_HUD_MIN_INTERVAL:
+                return
+            self._last_paint_ts = now
             import numpy as _np
             try:
                 import cv2 as _cv2
@@ -7553,6 +8184,7 @@ class MainWindow(QMainWindow):
     _finger_pointer_sig = pyqtSignal(float, float, str) # (norm_x, norm_y, action: "move"|"open_2finger"|"release")
     _news_cmd_sig       = pyqtSignal(str, int)          # ("close"|"open", index)
     _pip_np_frame_sig   = pyqtSignal(object)            # BGR numpy frame for pilot PIP overlay
+    _pip_status_sig     = pyqtSignal(str, bool)         # (message, is_error) from Live HUD worker thread
     _gesture_feedback_sig = pyqtSignal(str)           # thread-safe gesture action HUD banner
     _gesture_state_sig  = pyqtSignal(str, str, int)     # (state, detail, generation) from GestureTracker
     _cam_state_sig      = pyqtSignal(str, str)          # kept for compatibility
@@ -7561,6 +8193,8 @@ class MainWindow(QMainWindow):
     _toggle_gestures_sig = pyqtSignal(object)          # thread-safe gesture toggle (bool | None)
     _hotkey_sig         = pyqtSignal()                  # global HUD toggle hotkey pressed
     _mute_hotkey_sig    = pyqtSignal()                  # global mute/unmute hotkey (Alt+Shift+M) pressed
+    _show_bt_sig        = pyqtSignal(object, str)       # (jpg_bytes_or_None, err_msg) from Show BT capture
+    _show_bt_hk_sig     = pyqtSignal()                  # Show BT hotkey triggered from global hook
     _proto_mode_sig     = pyqtSignal(int, object)       # (mode, ProtocolMeta)
     _pomodoro_sig       = pyqtSignal(object)            # PomodoroState
     _guard_sig          = pyqtSignal(object)            # GuardWarning
@@ -7599,8 +8233,8 @@ class MainWindow(QMainWindow):
         if scr_obj is not None:
             screen = scr_obj.availableGeometry()
             self.move(
-                (screen.width()  - _DEFAULT_W) // 2,
-                (screen.height() - _DEFAULT_H) // 2,
+                screen.x() + max(0, (screen.width() - _DEFAULT_W) // 2),
+                screen.y() + 8,
             )
         _metrics.ensure_started()
 
@@ -7621,6 +8255,15 @@ class MainWindow(QMainWindow):
         self._mute_hotkey_mgr  = None
         self._mute_hotkey_sc   = None
         self._last_mute_hk     = 0.0
+        self._show_bt_hk_mgr   = None
+        self._show_bt_sc       = None
+        self._show_bt_overlay  = None
+        self._show_bt_inflight = False
+        self._last_show_bt_hk  = 0.0
+        self._live_hud_active  = False
+        self._live_hud_stop    = threading.Event()
+        self._live_hud_thread  = None
+        self._live_hud_closing = False
         self._tray_icon        = None
         self._guard_banner     = None
         self._confirm_overlay  = None   # live ConfirmBanner, if one is on screen
@@ -7817,6 +8460,7 @@ class MainWindow(QMainWindow):
         self._pip_overlay = WebcamPIPOverlay(None)
         self._pip_overlay.on_closed = lambda: self._toggle_webcam_pip(False)
         self._pip_np_frame_sig.connect(self._on_pip_np_frame)
+        self._pip_status_sig.connect(lambda msg, is_err: self._pip_overlay.show_camera_status(msg, is_error=is_err) if hasattr(self, '_pip_overlay') else None)
         self._gesture_feedback_sig.connect(self._on_gesture_feedback)
 
         # Clipboard popup disabled completely — keeps PROTOCOL 3 lines clean & unobstructed
@@ -7844,6 +8488,11 @@ class MainWindow(QMainWindow):
         # Wire cross-platform HUD upgrades (hotkey, tray, context cache, protocols)
         self._hotkey_sig.connect(self._on_global_hotkey_triggered)
         self._mute_hotkey_sig.connect(self._on_mute_hotkey_triggered)
+        self._show_bt_sig.connect(self._on_show_bt_captured)
+        self._show_bt_hk_sig.connect(self._on_show_bt_hotkey)
+        self._show_bt_sc = QShortcut(QKeySequence(_SHOW_BT_HOTKEY), self)
+        self._show_bt_sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        self._show_bt_sc.activated.connect(self._on_show_bt_hotkey)
         self._proto_mode_sig.connect(self._on_protocol_mode_update)
         self._pomodoro_sig.connect(self._on_pomodoro_update)
         self._guard_sig.connect(self._on_guard_warning)
@@ -7933,7 +8582,7 @@ class MainWindow(QMainWindow):
                 )
 
     def _on_pip_np_frame(self, frame_bgr) -> None:
-        if getattr(self, "_gesture_tracker", None) is None:
+        if getattr(self, "_gesture_tracker", None) is None and not getattr(self, "_live_hud_active", False):
             return
         if hasattr(self, '_pip_overlay') and self._pip_overlay.isVisible():
             self._pip_overlay.update_frame(frame_bgr)
@@ -8336,6 +8985,39 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._mute_hotkey_mgr = None
+        if getattr(self, "_show_bt_hk_mgr", None):
+            try:
+                self._show_bt_hk_mgr.stop()
+            except Exception:
+                pass
+            self._show_bt_hk_mgr = None
+        self._live_hud_closing = True
+        try:
+            self._live_hud_stop.set()
+        except Exception:
+            pass
+        if getattr(self, "_live_hud_active", False):
+            self._live_hud_active = False
+            try:
+                from core.camera_manager import get_camera_manager
+                get_camera_manager().release("live_hud", join_timeout=0.5)
+            except Exception:
+                pass
+        if getattr(self, "_gesture_tracker", None):
+            try:
+                self._gesture_tracker.emergency_release()
+            except Exception:
+                pass
+        try:
+            from core.presence_monitor import get_presence_monitor
+            get_presence_monitor().stop()
+        except Exception:
+            pass
+        try:
+            from core.camera_manager import get_camera_manager
+            get_camera_manager().release_all()
+        except Exception:
+            pass
         try:
             from core.protocols import get_protocol_manager
             get_protocol_manager().stop()
@@ -8710,6 +9392,12 @@ class MainWindow(QMainWindow):
 
         self.media_player = MediaPlayerCard()
         lay.addWidget(self.media_player)
+
+        self.vision_card = VisionControlsCard()
+        self.vision_card.show_bt_clicked.connect(self._trigger_show_bt)
+        self.vision_card.live_hud_clicked.connect(lambda: self._toggle_webcam_pip(None))
+        self.vision_card.auto_pause_toggled.connect(self._on_auto_pause_toggled)
+        lay.addWidget(self.vision_card)
         lay.addStretch()
 
         # Backward compatibility aliases
@@ -8921,33 +9609,21 @@ class MainWindow(QMainWindow):
         cc_lay.addLayout(inp_row)
 
         # Quick-capture action bar
-        cap_row = QHBoxLayout()
-        cap_row.setSpacing(4)
-        _cap_css = """
+        btn_scr = QPushButton("🖥  SCREEN")
+        btn_scr.setFixedHeight(28)
+        btn_scr.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        btn_scr.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_scr.setToolTip("Capture full screenshot behind BT-7274 for vision reasoning")
+        btn_scr.setStyleSheet("""
             QPushButton {
                 background: #010e1a; color: #88c0d0;
-                border: 1px solid #144460; border-radius: 3px; padding: 0 6px;
+                border: 1px solid #144460; border-radius: 4px;
+                padding: 0 8px; letter-spacing: 0.8px;
             }
             QPushButton:hover { color: #00e5ff; border-color: #00e5ff; background: rgba(0,229,255,0.10); }
-        """
-        btn_ctx = QPushButton("📋 ACTIVE CTX")
-        btn_ctx.setFixedHeight(22)
-        btn_ctx.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-        btn_ctx.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_ctx.setToolTip("Attach active window + highlighted/clipboard text")
-        btn_ctx.setStyleSheet(_cap_css)
-        btn_ctx.clicked.connect(self._attach_active_context)
-        cap_row.addWidget(btn_ctx, 1)
-
-        btn_scr = QPushButton("🖥 SCREEN")
-        btn_scr.setFixedHeight(22)
-        btn_scr.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-        btn_scr.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_scr.setToolTip("Attach full screenshot for vision reasoning (hides BT-7274 first)")
-        btn_scr.setStyleSheet(_cap_css)
+        """)
         btn_scr.clicked.connect(self._capture_screen_context)
-        cap_row.addWidget(btn_scr, 1)
-        cc_lay.addLayout(cap_row)
+        cc_lay.addWidget(btn_scr)
 
         self._interrupt_btn = QPushButton("■  INTERRUPT (ESC)")
         self._interrupt_btn.setFixedHeight(28)
@@ -9302,7 +9978,7 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 threading.Thread(target=gt.stop, daemon=True, name="stop-gesture-tracker").start()
-            if hasattr(self, '_pip_overlay'):
+            if hasattr(self, '_pip_overlay') and not getattr(self, "_live_hud_active", False):
                 self._pip_overlay.hide()
             self.hud.show_gesture_feedback("◈ GESTURE TRACKING OFF")
             self._log.append_log("SYS: Gesture Tracking stopped.")
@@ -9332,25 +10008,108 @@ class MainWindow(QMainWindow):
         self._pip_overlay.setGeometry(x, y, pw, ph)
 
     def _toggle_webcam_pip(self, enable: bool = None) -> bool:
-        """Show/hide passive Gesture HUD preview only (standalone Pilot Live Feed removed)."""
+        """Open/close mirrored Live Camera HUD backed by the Shared Camera Hub ('live_hud')."""
         if not hasattr(self, '_pip_overlay'):
             return False
         if enable is None:
-            enable = not self._pip_overlay.isVisible()
+            enable = not (self._pip_overlay.isVisible() or getattr(self, "_live_hud_active", False))
 
         if enable:
-            if not self._gestures_delivering_frames():
-                self._log.append_log("SYS: Standalone Pilot Live Feed removed — turn on Gestures to see the hand-tracking preview.")
-                return False
+            self._live_hud_active = True
             self._gesture_preview_dismissed = False
+            self._live_hud_stop.clear()
             self._reposition_pip(force=not getattr(self._pip_overlay, '_user_dragged', False))
+            self._pip_overlay.show_camera_status("LIVE HUD — OPENING CAMERA...", is_error=False)
             self._pip_overlay.show()
             self._pip_overlay.raise_()
             QTimer.singleShot(40, lambda: self._reposition_pip(force=not getattr(self._pip_overlay, '_user_dragged', False)))
+            if hasattr(self, "vision_card"):
+                self.vision_card.set_live_hud_state("ON", "Live Camera HUD active (mirrored, capped at 22 FPS)")
+
+            if self._live_hud_thread is None or not self._live_hud_thread.is_alive():
+                def _hud_worker():
+                    from core.camera_manager import get_camera_manager, STATE_ERROR, STATE_RECONNECTING
+                    mgr = get_camera_manager()
+                    ok = False
+                    try:
+                        ok = bool(mgr.acquire("live_hud"))
+                        if not ok:
+                            err = "Camera unavailable — permission denied or busy."
+                            if hasattr(self, "vision_card"):
+                                self.vision_card.set_live_hud_state("NO CAM", err)
+                            self._pip_status_sig.emit(err, True)
+                            return
+                        last_fid = 0
+                        min_dt = 1.0 / 22.0
+                        last_emit = 0.0
+                        while not self._live_hud_stop.is_set() and getattr(self, "_live_hud_active", False):
+                            if self._gestures_delivering_frames():
+                                self._live_hud_stop.wait(0.08)
+                                continue
+                            fid, fr, _ts = mgr.get_latest_frame(
+                                last_frame_id=last_fid,
+                                timeout=0.25,
+                                copy=False,
+                                consumer_name="live_hud",
+                            )
+                            if fr is not None:
+                                last_fid = fid
+                                if not self._pip_overlay.isVisible() or self._pip_overlay.isMinimized():
+                                    self._live_hud_stop.wait(0.05)
+                                    continue
+                                now = time.monotonic()
+                                if (now - last_emit) < min_dt:
+                                    continue
+                                last_emit = now
+                                try:
+                                    import cv2 as _cv2
+                                    mirrored = _cv2.flip(fr, 1)
+                                except Exception:
+                                    mirrored = fr[:, ::-1].copy()
+                                self._pip_np_frame_sig.emit(mirrored)
+                                if hasattr(self, "vision_card"):
+                                    self.vision_card.set_live_hud_state("ON", "Live Camera HUD active (mirrored, capped at 22 FPS)")
+                            else:
+                                st, det = mgr.get_state()
+                                if st == STATE_RECONNECTING:
+                                    self._pip_status_sig.emit("Camera disconnected — retrying...", False)
+                                elif st == STATE_ERROR:
+                                    err_txt = det or "Camera unavailable — permission denied or disconnected."
+                                    if hasattr(self, "vision_card"):
+                                        self.vision_card.set_live_hud_state("NO CAM", err_txt)
+                                    self._pip_status_sig.emit(err_txt, True)
+                                    self._live_hud_stop.wait(0.5)
+                    except Exception as exc:
+                        err_txt = f"Camera error: {exc}"
+                        if hasattr(self, "vision_card"):
+                            self.vision_card.set_live_hud_state("NO CAM", err_txt)
+                    finally:
+                        if ok:
+                            try:
+                                mgr.release("live_hud", join_timeout=0.5)
+                            except Exception:
+                                pass
+
+                self._live_hud_thread = threading.Thread(target=_hud_worker, daemon=True, name="bt-live-hud-feed")
+                self._live_hud_thread.start()
             return True
         else:
+            self._live_hud_active = False
             self._gesture_preview_dismissed = True
-            self._pip_overlay.hide()
+            self._live_hud_stop.set()
+            try:
+                from core.camera_manager import get_camera_manager
+                get_camera_manager().release("live_hud", join_timeout=0.5)
+            except Exception:
+                pass
+            if self._pip_overlay.isVisible():
+                self._pip_overlay._suppress_close_cb = True
+                try:
+                    self._pip_overlay.hide()
+                finally:
+                    self._pip_overlay._suppress_close_cb = False
+            if hasattr(self, "vision_card"):
+                self.vision_card.set_live_hud_state("OFF", "")
             return False
 
     def toggle_gestures(self, enable: bool = None) -> bool:
@@ -10950,10 +11709,6 @@ class MainWindow(QMainWindow):
             menu.addAction(act_show)
             menu.addSeparator()
 
-            act_ctx = QAction("Quick Capture: Active Context", self)
-            act_ctx.triggered.connect(lambda: (self._summon_hud(), self._attach_active_context()))
-            menu.addAction(act_ctx)
-
             act_scr = QAction("Quick Capture: Full Screen", self)
             act_scr.triggered.connect(lambda: (self._summon_hud(), self._capture_screen_context()))
             menu.addAction(act_scr)
@@ -11047,6 +11802,141 @@ class MainWindow(QMainWindow):
             self._mute_hotkey_mgr = mute_mgr
         except Exception as exc:
             print(f"[MuteHotkey] Init note: {exc}")
+
+        try:
+            from core.hotkey import GlobalHotkeyManager
+            sbt_mgr = GlobalHotkeyManager(
+                on_trigger=lambda: self._show_bt_hk_sig.emit(),
+                chord=_SHOW_BT_HOTKEY,
+                hotkey_id=0xB776,
+            )
+            sbt_mgr.start()
+            self._show_bt_hk_mgr = sbt_mgr
+        except Exception:
+            pass
+
+    def _on_show_bt_hotkey(self) -> None:
+        now = time.monotonic()
+        if now - getattr(self, "_last_show_bt_hk", 0.0) < 0.4:
+            return
+        self._last_show_bt_hk = now
+        self._trigger_show_bt()
+
+    def _trigger_show_bt(self) -> None:
+        if getattr(self, "_show_bt_inflight", False):
+            return
+        self._show_bt_inflight = True
+        if hasattr(self, "vision_card"):
+            self.vision_card.set_busy(True)
+
+        def _snap():
+            jpg_bytes = None
+            err = ""
+            try:
+                from core.camera_manager import get_camera_manager
+                # Strictly IRL webcam via Shared Camera Hub (un-mirrored, cold-open warm-up 4 frames, NO screen fallback)
+                frame, err = get_camera_manager().capture_snapshot(
+                    consumer_name="show_bt",
+                    warmup_frames=4,
+                    timeout=4.5,
+                )
+                if frame is not None:
+                    import cv2
+                    # Cap max width at 1280px while preserving natural un-mirrored orientation for readable text
+                    h, w = frame.shape[:2]
+                    if w > 1280:
+                        scale = 1280.0 / float(w)
+                        frame = cv2.resize(frame, (1280, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+                    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                    if ok:
+                        jpg_bytes = bytes(buf)
+                    else:
+                        err = "Camera unavailable — could not encode webcam frame."
+                elif not err:
+                    err = "Camera unavailable — could not capture webcam frame."
+            except Exception as exc:
+                err = f"Camera unavailable — could not capture webcam frame ({exc})."
+            self._show_bt_sig.emit(jpg_bytes, err)
+
+        threading.Thread(target=_snap, name="bt-show-bt-snap", daemon=True).start()
+
+    def _on_show_bt_captured(self, jpg_bytes, err: str) -> None:
+        self._show_bt_inflight = False
+        if hasattr(self, "vision_card"):
+            self.vision_card.set_busy(False)
+        if not jpg_bytes:
+            self._log.append_log(f"WRN: Camera unavailable — could not capture webcam frame. ({err or 'no frame'})")
+            return
+
+        if not self.isVisible():
+            self._summon_hud()
+        if getattr(self, "_show_bt_overlay", None) is not None:
+            try:
+                self._show_bt_overlay.hide()
+                self._show_bt_overlay.deleteLater()
+            except Exception:
+                pass
+            self._show_bt_overlay = None
+
+        cw = self.centralWidget()
+        if cw is None:
+            return
+        ov = ShowBTPreviewDialog(bytes(jpg_bytes), parent=cw)
+        ov.move(max(0, (cw.width() - ov.width()) // 2), max(0, (cw.height() - ov.height()) // 2))
+        ov.send_requested.connect(self._send_show_bt_image)
+        ov.cancelled.connect(lambda: setattr(self, "_show_bt_overlay", None))
+        ov.show()
+        ov.raise_()
+        ov.focus_input()
+        self._show_bt_overlay = ov
+
+    def _send_show_bt_image(self, jpg_bytes: bytes, mime: str, prompt: str) -> None:
+        self._show_bt_overlay = None
+        self._log.append_log(f"YOU [SHOW BT]: {prompt}")
+        if self.on_rich_command:
+            payload = {
+                "text": prompt,
+                "image_bytes": jpg_bytes,
+                "image_mime": mime or "image/jpeg",
+                "source": "webcam",
+            }
+            threading.Thread(target=self.on_rich_command, args=(payload,), daemon=True).start()
+            return
+        # Direct one-off Gemini 3 Flash fallback if UI rich-command hook isn't attached
+        def _fallback():
+            try:
+                from core.ai_router import AIRouter
+                from memory.config_manager import DEFAULT_GEMINI_MODEL, get_gemini_key
+                g_key = get_gemini_key()
+                if not g_key:
+                    self._log_sig.emit("WRN: Configure a Gemini API key to analyze Show BT images.")
+                    return
+                r = AIRouter(config_override={"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "api_key": g_key})
+                reply = r.generate_text(prompt, images=[(jpg_bytes, mime or "image/jpeg")])
+                if reply:
+                    self._log_sig.emit(f"{self._assistant_name}: {reply}")
+            except Exception as exc:
+                self._log_sig.emit(f"ERR: Show BT failed — {exc}")
+
+        threading.Thread(target=_fallback, name="bt-show-bt-send", daemon=True).start()
+
+    def _on_auto_pause_toggled(self, enabled: bool) -> None:
+        try:
+            from core.presence_monitor import get_presence_monitor
+            mon = get_presence_monitor()
+            if hasattr(self, "vision_card"):
+                mon.set_status_callback(self.vision_card.set_status)
+            if enabled:
+                def _start():
+                    ok = mon.start()
+                    if not ok and hasattr(self, "vision_card"):
+                        self.vision_card.set_status("NO CAMERA")
+                threading.Thread(target=_start, name="bt-auto-pause-start", daemon=True).start()
+            else:
+                threading.Thread(target=mon.stop, name="bt-auto-pause-stop", daemon=True).start()
+        except Exception:
+            if hasattr(self, "vision_card"):
+                self.vision_card.set_status("NO CAMERA")
 
     def _register_qt_hotkey_fallback(self, chord: str):
         try:
@@ -11182,37 +12072,6 @@ class MainWindow(QMainWindow):
             return max(0.08, min(1.0, float(get_terminal_config().get("capture_settle_ms", 220)) / 1000.0))
         except Exception:
             return 0.22
-
-    def _attach_active_context(self):
-        try:
-            from core.context_router import get_last_external_context, update_external_context_cache
-            if not self.isActiveWindow():
-                update_external_context_cache()
-            ext = get_last_external_context() or {}
-        except Exception:
-            ext = {}
-
-        settle_s = self._get_capture_settle_s()
-        self.hide()
-
-        def _worker():
-            try:
-                from core.platform import get_platform_adapter
-                from core.context_router import snapshot_external_context
-                target = str(ext.get("app_name") or ext.get("title") or "").strip()
-                if target:
-                    try:
-                        get_platform_adapter().window_action("focus", target)
-                    except Exception:
-                        pass
-                time.sleep(settle_s)
-                ctx = snapshot_external_context()
-                self._ctx_cap_sig.emit(ctx)
-            except Exception as exc:
-                self._log_sig.emit(f"ERR: Context attach failed: {exc}")
-                self._external_restore_sig.emit()
-
-        threading.Thread(target=_worker, daemon=True, name="bt-ctx-cap").start()
 
     def _set_captured_context(self, ctx: dict):
         self._pending_context = ctx
@@ -11629,6 +12488,7 @@ class MainWindow(QMainWindow):
                 "context": ctx,
                 "image_bytes": img[0] if img else None,
                 "image_mime": img[1] if img else "image/jpeg",
+                "source": "screen" if img else "",
             }
             threading.Thread(target=self.on_rich_command, args=(payload,), daemon=True).start()
         elif self.on_text_command and txt:

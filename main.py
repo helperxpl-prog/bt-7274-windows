@@ -115,6 +115,16 @@ def _bt_clean_exit():
     except Exception:
         pass
     try:
+        from core.presence_monitor import get_presence_monitor
+        get_presence_monitor().stop()
+    except Exception:
+        pass
+    try:
+        from core.camera_manager import get_camera_manager
+        get_camera_manager().release_all()
+    except Exception:
+        pass
+    try:
         flush_logs()
     except Exception:
         pass
@@ -1084,6 +1094,8 @@ class BTLive:
         context_info = (payload or {}).get("context")
         img_bytes = (payload or {}).get("image_bytes")
         img_mime = str((payload or {}).get("image_mime") or "image/jpeg")
+        raw_src = str((payload or {}).get("source") or "screen").strip().lower()
+        img_source = "webcam" if raw_src in ("webcam", "show_bt", "camera") else "screen"
 
         if not text and not img_bytes and not context_info:
             return
@@ -1209,7 +1221,8 @@ class BTLive:
                         "data": _b64.b64encode(img_bytes).decode("ascii"),
                     }
                 })
-                parts.append({"text": f"[IMAGE SOURCE: SCREEN CAPTURE]\n\n{enriched_text}"})
+                src_tag = "[IMAGE SOURCE: WEBCAM]" if img_source == "webcam" else "[IMAGE SOURCE: SCREEN CAPTURE]"
+                parts.append({"text": f"{src_tag}\n\n{enriched_text}"})
             else:
                 parts.append({"text": enriched_text})
             asyncio.run_coroutine_threadsafe(
@@ -1225,7 +1238,7 @@ class BTLive:
         images = [(img_bytes, img_mime)] if img_bytes else None
         threading.Thread(
             target=self._handle_router_request,
-            args=(enriched_text, images, context_info),
+            args=(enriched_text, images, context_info, img_source),
             daemon=True,
             name="bt-ai-router-turn",
         ).start()
@@ -1305,8 +1318,8 @@ class BTLive:
         with self._router_seq_lock:
             return req_id == self._router_req_seq
 
-    def _handle_router_request(self, text: str, images: list | None = None, context_info: dict | None = None) -> None:
-        """Execute a chat turn (text + optional screenshots) via unified AIRouter with
+    def _handle_router_request(self, text: str, images: list | None = None, context_info: dict | None = None, image_source: str = "screen") -> None:
+        """Execute a chat turn (text + optional webcam/screen images) via unified AIRouter with
         persistent SQLite memory, adaptive intent routing, token budgeting, and vision fallback."""
         req_id = self._next_router_request_id()
         with self._router_req_lock:
@@ -1318,7 +1331,10 @@ class BTLive:
             model = str(ai_cfg.get("model") or "")
 
             pending_images = list(images) if images else None
+            is_webcam_src = str(image_source or "screen").strip().lower() in ("webcam", "show_bt", "camera")
             effective_text = text
+            if pending_images and is_webcam_src and "[IMAGE SOURCE:" not in effective_text:
+                effective_text = f"[IMAGE SOURCE: WEBCAM]\n\n{effective_text}"
             if pending_images:
                 try:
                     from core.intent_router import (
@@ -1327,6 +1343,23 @@ class BTLive:
                         model_supports_vision,
                     )
                     if not model_supports_vision(provider, model):
+                        if is_webcam_src:
+                            from memory.config_manager import DEFAULT_GEMINI_MODEL, get_gemini_key
+                            g_key = get_gemini_key()
+                            if g_key:
+                                from core.ai_router import AIRouter
+                                self.ui.write_log(f"SYS: '{model}' is text-only — routing webcam snapshot to Gemini 3 Flash ({DEFAULT_GEMINI_MODEL}).")
+                                one_off = AIRouter(config_override={"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "api_key": g_key})
+                                reply = one_off.generate_text(effective_text, images=pending_images)
+                                if reply:
+                                    self.ui.write_log(f"{self._asst_name}: {reply}")
+                                if not self.ui.muted and not self._sleep_mode:
+                                    self.ui.set_state("LISTENING")
+                                return
+                            self.ui.write_log(f"WRN: Model '{model}' is text-only and no Gemini key is configured for webcam vision.")
+                            if not self.ui.muted and not self._sleep_mode:
+                                self.ui.set_state("LISTENING")
+                            return
                         ocr_txt, ocr_err = extract_ocr_fallback(pending_images[0][0])
                         pending_images = None
                         if ocr_txt:
@@ -1433,6 +1466,22 @@ class BTLive:
                 if err_msg:
                     self._health.set_status("ai_backend", "degraded", err_msg[:80], err_msg)
                     self.ui.write_log(f"ERR: {err_msg}")
+                    if "402:" in err_msg and provider.lower() == "openrouter":
+                        try:
+                            from memory.config_manager import DEFAULT_GEMINI_MODEL, get_gemini_key
+                            g_key = get_gemini_key()
+                            if g_key and hasattr(self.ui, "show_vision_fallback_banner"):
+                                alt = {
+                                    "provider": "gemini",
+                                    "model": DEFAULT_GEMINI_MODEL,
+                                    "label": f"Gemini 3 Flash ({DEFAULT_GEMINI_MODEL})",
+                                    "api_key": g_key,
+                                }
+                                self.ui.write_log(
+                                    f"SYS: Gemini key detected — fallback available: {alt['label']}."
+                                )
+                        except Exception:
+                            pass
                     if not self.ui.muted and not self._sleep_mode:
                         self.ui.set_state("LISTENING")
                     return

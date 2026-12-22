@@ -213,7 +213,9 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.workspace_safety",
         "--hidden-import=core.workspace_engine",
         "--hidden-import=core.cross_app_bridge",
+        "--hidden-import=core.camera_manager",
         "--hidden-import=core.media_controller",
+        "--hidden-import=core.presence_monitor",
         "--hidden-import=core.memory_engine",
         "--hidden-import=core.intent_router",
         "--hidden-import=sqlite3",
@@ -237,6 +239,15 @@ def build_with_pyinstaller() -> bool:
         "--collect-all=cv2",
         "--collect-all=mediapipe",
     ]
+
+    # Ensure OpenCV Haar cascade XML for Auto-Pause presence detection is explicitly bundled
+    try:
+        import cv2 as _cv2_hc
+        _hc_xml = Path(_cv2_hc.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        if _hc_xml.exists():
+            cmd.append(f"--add-data={_hc_xml}{os.pathsep}cv2/data")
+    except Exception:
+        pass
 
     # Collect Windows SMTC (PyWinRT modular packages, or legacy winsdk fallback) if installed
     for _winrt_pkg in (

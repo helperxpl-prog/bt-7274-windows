@@ -622,6 +622,55 @@ class CameraManager:
                 self._switch_event.set()
                 self._cond.notify_all()
 
+    def release_all(self, join_timeout: float = 2.0) -> None:
+        """Alias for ``shutdown()`` — release all subscribers and close camera hardware."""
+        self.shutdown(join_timeout=join_timeout)
+
+    def capture_snapshot(
+        self,
+        consumer_name: str = "show_bt",
+        warmup_frames: int = 4,
+        timeout: float = 4.5,
+    ) -> tuple[Any, str]:
+        """Grab 1 fresh, UN-MIRRORED BGR webcam frame and release immediately.
+
+        If no other consumer is holding the camera open, discards the first
+        ``warmup_frames`` frames (default 4) so auto-exposure settles, then
+        releases ``consumer_name`` in a ``finally`` block so the LED turns off.
+        Never falls back to screen capture.
+        """
+        was_active = bool(self.get_active_consumers())
+        if not self.acquire(consumer_name):
+            return None, "Camera unavailable — could not acquire webcam."
+        try:
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            need = max(1, int(warmup_frames)) if not was_active else 1
+            cur_id = int(self.get_opened_info().get("frame_id", 0) or 0) if was_active else 0
+            last_frame = None
+            for _ in range(need):
+                rem = max(0.1, deadline - time.monotonic())
+                fid, fr, _ts = self.get_latest_frame(
+                    last_frame_id=cur_id,
+                    timeout=rem,
+                    copy=True,
+                    consumer_name=consumer_name,
+                )
+                if fr is None:
+                    break
+                cur_id = fid
+                last_frame = fr
+            if last_frame is not None and is_valid_frame(last_frame):
+                return last_frame, ""
+            state, detail = self.get_state()
+            return None, detail or f"Camera unavailable — could not capture webcam frame (state={state})."
+        except Exception as exc:
+            return None, f"Camera unavailable — could not capture webcam frame ({exc})."
+        finally:
+            try:
+                self.release(consumer_name, join_timeout=1.5)
+            except Exception:
+                pass
+
     def shutdown(self, join_timeout: float = 2.0) -> None:
         """Force-unsubscribe all consumers and release the camera on app exit."""
         thread_to_join: Optional[threading.Thread] = None

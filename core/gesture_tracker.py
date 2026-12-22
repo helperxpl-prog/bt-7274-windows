@@ -10,7 +10,7 @@ Gestures:
 2. Closed Fist (held 1.8s): Disable gesture tracking.
 3. Thumbs Up (held 0.45s): Play / Pause media (YouTube / system via MPRIS + key K).
 4. 4 Fingers Extended (Thumb Folded): Switch tabs (Ctrl+Tab).
-5. Pinky Only Extended: Switch tabs (Ctrl+Tab).
+5. Pinky Only Extended (held 0.25s): Switch tabs (Ctrl+Tab).
 6. Open Palm (held 0.40s): Left click.
 7. 2 Fingers Extended (Peace Sign): Vertical mouse scroll (up/down).
 8. Pinch (Thumb + 1st Finger): Left click (Hold pinch = Hold Left Mouse Button Down / Drag).
@@ -21,6 +21,7 @@ Gestures:
 
 from __future__ import annotations
 
+import collections
 import itertools
 import logging
 import math
@@ -236,6 +237,30 @@ class GestureTracker:
         self._is_pinching: bool = False
         self._is_mouse_down: bool = False
         self._pinch_consec_frames: int = 0
+        self._pinch_exit_frames: int = 0
+        self._live_hud_state: str = "IDLE"
+        self._live_d48_raw: float = 0.0
+        self._live_d48: float = 0.0
+        self._d48_ema: Optional[float] = None
+        self._no_hand_frames: int = 0
+        self._mouse_backend_err: str = ""
+        self._kwin_window_move: bool = False
+        self._alt_drag_active: bool = False
+        self._win_drag_hwnd: int = 0
+        self._win_drag_origin: Optional[tuple[int, int]] = None
+        self._win_drag_anchor: Optional[tuple[float, float]] = None
+        # Normalized pinch vs. fist/open-palm thresholds (relative to hand_scale = dist(wrist #0, middle_mcp #9))
+        self.PINCH_EMA_ALPHA: float = 0.45
+        self.PINCH_ENTER_THRESHOLD: float = 0.36
+        self.PINCH_EXIT_THRESHOLD: float = 0.50
+        self.PINCH_FAST_EXIT_THRESHOLD: float = 0.64
+        self.PINCH_ENTER_FRAMES: int = 2
+        self.PINCH_EXIT_FRAMES: int = 3
+        self.PINCH_DROP_GRACE_FRAMES: int = 4
+        self.PINCH_STALL_TIMEOUT_S: float = 0.35
+        self.POST_PINCH_TAB_COOLDOWN: float = 0.35
+        self._pinch_tab_cooldown_until: float = 0.0
+        self._last_hand_frame_t: float = 0.0
         self._open_palm_start_time: Optional[float] = None
         self._open_palm_hold_duration = 0.40
 
@@ -256,11 +281,8 @@ class GestureTracker:
         self._prev_scroll_y: Optional[float] = None
         self._last_scroll_time = 0.0
         self._2f_pts: list[tuple[float, float, float]] = []
-        self._pinky_pts: list[tuple[float, float, float]] = []
         self._last_swipe_time: float = 0.0
         self._2f_grace_frames: int = 0
-        self._pinky_grace_frames: int = 0
-        self._pinky_hold_start: Optional[float] = None
 
         # Relative mouse cursor tracking state with 1-Euro adaptive low-pass filter
         self._filter_x: Optional[OneEuroFilter] = None
@@ -286,7 +308,10 @@ class GestureTracker:
         self._tab_start_time: Optional[float] = None
         self._tab_hold_duration = 0.35
         self._last_ctrl_tab_time = 0.0
-        self._ctrl_tab_cooldown = 0.50
+        self._ctrl_tab_cooldown = 0.60
+        self._pinky_hold_start: Optional[float] = None
+        self._pinky_hold_duration: float = 0.25
+        self._pinky_grace_frames: int = 0
         self._fist_start_time: Optional[float] = None
         self._fist_hold_duration = 1.80
         self._fist_grace_frames: int = 0
@@ -600,14 +625,15 @@ class GestureTracker:
                     pass
             return
 
-        # 1. Wayland ydotool
+        # 1. Wayland ydotool (--next-delay 0 eliminates internal 25ms sleep)
         try:
             res = subprocess.run(
-                ["ydotool", "click", "0x40"],
+                ["ydotool", "click", "--next-delay", "0", "0x40"],
                 capture_output=True,
                 timeout=0.15,
             )
             if res.returncode == 0:
+                self._mouse_backend_err = ""
                 return
         except Exception:
             pass
@@ -617,6 +643,7 @@ class GestureTracker:
             try:
                 res = subprocess.run(["xdotool", "mousedown", "1"], capture_output=True, timeout=0.15)
                 if res.returncode == 0:
+                    self._mouse_backend_err = ""
                     return
             except Exception:
                 pass
@@ -625,8 +652,11 @@ class GestureTracker:
         if _HAVE_PYAUTOGUI:
             try:
                 pyautogui.mouseDown(button="left", _pause=False)
+                self._mouse_backend_err = ""
+                return
             except Exception:
                 pass
+        self._mouse_backend_err = "Mouse drag backend unavailable (check ydotoold/uinput)"
 
     def _send_mouse_up(self) -> None:
         """Release Left Mouse Button (Windows native Win32 + macOS CoreGraphics + Wayland ydotool + X11 xdotool + PyAutoGUI fallback)."""
@@ -658,10 +688,10 @@ class GestureTracker:
                     pass
             return
 
-        # 1. Wayland ydotool
+        # 1. Wayland ydotool (--next-delay 0 eliminates internal 25ms sleep)
         try:
             res = subprocess.run(
-                ["ydotool", "click", "0x80"],
+                ["ydotool", "click", "--next-delay", "0", "0x80"],
                 capture_output=True,
                 timeout=0.15,
             )
@@ -685,22 +715,166 @@ class GestureTracker:
                 pyautogui.mouseUp(button="left", _pause=False)
             except Exception:
                 pass
+
+    @staticmethod
+    def _ydotool_env() -> Optional[dict]:
+        if sys.platform in ("win32", "darwin"):
+            return None
+        if os.environ.get("YDOTOOL_SOCKET"):
+            return None
+        try:
+            sock = f"/run/user/{os.getuid()}/.ydotool_socket"
+            if os.path.exists(sock):
+                env = dict(os.environ)
+                env["YDOTOOL_SOCKET"] = sock
+                return env
+        except Exception:
+            pass
+        return None
+
+    def _start_window_drag(self, anchor_x: float, anchor_y: float) -> None:
+        """Start dragging the currently focused window (not just clicking under the cursor)."""
+        if sys.platform == "win32":
             try:
-                pyautogui.mouseUp(button="left", _pause=False)
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                hwnd = int(user32.GetForegroundWindow() or 0)
+                if hwnd:
+                    cls_buf = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(hwnd, cls_buf, 128)
+                    if cls_buf.value not in ("Shell_TrayWnd", "Progman", "WorkerW", "NotifyIconOverflowWindow"):
+                        rect = wintypes.RECT()
+                        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                            self._win_drag_hwnd = hwnd
+                            self._win_drag_origin = (int(rect.left), int(rect.top))
+                            self._win_drag_anchor = (float(anchor_x), float(anchor_y))
+                            self._mouse_backend_err = ""
+                            return
+            except Exception:
+                pass
+            self._send_mouse_down()
+            return
+
+        if sys.platform == "darwin":
+            self._send_mouse_down()
+            return
+
+        if shutil.which("qdbus6"):
+            try:
+                res = subprocess.run(
+                    ["qdbus6", "org.kde.kglobalaccel", "/component/kwin", "invokeShortcut", "Window Move"],
+                    capture_output=True,
+                    timeout=0.20,
+                )
+                if res.returncode == 0:
+                    self._kwin_window_move = True
+                    self._mouse_backend_err = ""
+                    return
             except Exception:
                 pass
 
-    def _release_pinch(self) -> None:
-        """Release pinch state and release held left mouse button."""
-        self._is_pinching = False
-        self._pinch_consec_frames = 0
-        if self._is_mouse_down:
-            self._is_mouse_down = False
+        try:
+            subprocess.run(
+                ["ydotool", "key", "56:1"],
+                capture_output=True,
+                timeout=0.15,
+                env=self._ydotool_env(),
+            )
+            res = subprocess.run(
+                ["ydotool", "click", "--next-delay", "0", "0x40"],
+                capture_output=True,
+                timeout=0.15,
+                env=self._ydotool_env(),
+            )
+            if res.returncode == 0:
+                self._alt_drag_active = True
+                self._mouse_backend_err = ""
+                return
+        except Exception:
+            pass
+        self._send_mouse_down()
+
+    def _update_window_drag(self, now: float, anchor_x: float, anchor_y: float) -> None:
+        """Move the currently active window smoothly while pinching."""
+        if sys.platform == "win32" and getattr(self, "_win_drag_hwnd", 0) and self._win_drag_origin and self._win_drag_anchor:
             try:
-                self._send_mouse_up()
+                import ctypes
+                prof = GESTURE_PROFILES.get(getattr(self, "_current_profile", "balanced"), GESTURE_PROFILES["balanced"])
+                sens = float(prof.get("sens_base", 1.65)) * 1.15
+                dx = int((anchor_x - self._win_drag_anchor[0]) * sens * self._screen_w)
+                dy = int((anchor_y - self._win_drag_anchor[1]) * sens * self._screen_h)
+                ox, oy = self._win_drag_origin
+                ctypes.windll.user32.SetWindowPos(self._win_drag_hwnd, None, ox + dx, oy + dy, 0, 0, 0x0015)
+                return
             except Exception:
                 pass
-            self._trigger_feedback("◈ GESTURE: PINCH RELEASE (MOUSE UP) 🖐")
+        self._update_relative_cursor(now, anchor_x, anchor_y)
+
+    def _end_window_drag(self) -> None:
+        """Cleanly drop/confirm active window drag on release or emergency stop."""
+        if getattr(self, "_win_drag_hwnd", 0):
+            self._win_drag_hwnd = 0
+            self._win_drag_origin = None
+            self._win_drag_anchor = None
+            return
+        if getattr(self, "_kwin_window_move", False):
+            self._kwin_window_move = False
+            try:
+                subprocess.run(
+                    ["ydotool", "click", "--next-delay", "0", "0xC0"],
+                    capture_output=True,
+                    timeout=0.15,
+                    env=self._ydotool_env(),
+                )
+            except Exception:
+                pass
+            return
+        if getattr(self, "_alt_drag_active", False):
+            self._alt_drag_active = False
+            self._send_mouse_up()
+            try:
+                subprocess.run(
+                    ["ydotool", "key", "56:0"],
+                    capture_output=True,
+                    timeout=0.15,
+                    env=self._ydotool_env(),
+                )
+            except Exception:
+                pass
+            return
+        self._send_mouse_up()
+
+    def _release_pinch(self) -> None:
+        """Release pinch state and guarantee held window drag / left mouse button is released instantaneously."""
+        was_down = bool(self._is_mouse_down)
+        was_pinching = bool(self._is_pinching)
+        self._is_pinching = False
+        self._pinch_consec_frames = 0
+        self._pinch_exit_frames = 0
+        if was_down:
+            self._is_mouse_down = False
+            self._filter_x = None
+            self._filter_y = None
+            self._prev_filt_x = None
+            self._prev_filt_y = None
+            self._sub_px_x = 0.0
+            self._sub_px_y = 0.0
+            self._smooth_dx = 0.0
+            self._smooth_dy = 0.0
+            try:
+                self._end_window_drag()
+            except Exception:
+                pass
+        if was_pinching or was_down:
+            # Post-pinch suppression strictly on tab switching & open-palm so finger un-curl never misfires
+            self._pinch_tab_cooldown_until = time.monotonic() + self.POST_PINCH_TAB_COOLDOWN
+            self._tab_start_time = None
+            self._pinky_hold_start = None
+            self._pinky_grace_frames = 0
+            self._open_palm_start_time = None
+        if was_pinching or was_down or "PINCH" in getattr(self, "_live_hud_state", ""):
+            self._live_hud_state = "OPEN" if self._live_d48 > self.PINCH_EXIT_THRESHOLD else "IDLE"
 
     def _send_alt_tab(self) -> None:
         """Trigger Alt+Tab application/window switch (Windows native + macOS Command+Tab + KDE Plasma 6 KWin DBus + Wayland ydotool + PyAutoGUI fallback)."""
@@ -1445,6 +1619,8 @@ class GestureTracker:
         self._fist_seen_frames = 0
         self._thumbs_start_time = None
         self._tab_start_time = None
+        self._pinky_hold_start = None
+        self._pinky_grace_frames = 0
         self._open_palm_start_time = None
         self._hold_progress = 0.0
         self._hold_label = ""
@@ -1544,8 +1720,8 @@ class GestureTracker:
             base_options=base_options,
             running_mode=vision.RunningMode.IMAGE,
             num_hands=1,
-            min_hand_detection_confidence=0.70,
-            min_tracking_confidence=0.70,
+            min_hand_detection_confidence=0.50,
+            min_tracking_confidence=0.50,
         )
         try:
             detector = vision.HandLandmarker.create_from_options(options)
@@ -1563,12 +1739,20 @@ class GestureTracker:
         logged_first_frame = False
         try:
             while self._running:
-                frame = self._next_frame(timeout=0.25)
+                frame = self._next_frame(timeout=0.08 if (self._is_mouse_down or self._is_pinching) else 0.25)
                 if frame is None:
+                    if self._is_mouse_down or self._is_pinching:
+                        self._no_hand_frames += 1
+                        if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                            self._on_no_hand()
                     continue
 
                 frame = normalize_bgr_frame(frame, cv2)
                 if frame is None:
+                    if self._is_mouse_down or self._is_pinching:
+                        self._no_hand_frames += 1
+                        if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                            self._on_no_hand()
                     continue
                 if not logged_first_frame:
                     logged_first_frame = True
@@ -1596,7 +1780,12 @@ class GestureTracker:
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
                     else:
-                        self._on_no_hand()
+                        if self._is_mouse_down or self._is_pinching:
+                            self._no_hand_frames += 1
+                            if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                                self._on_no_hand()
+                        else:
+                            self._on_no_hand()
                         annotated = self._render_annotated_frame(frame, None, "SEARCHING FOR HAND...", 0.0, "")
 
                     if self.on_frame:
@@ -1623,8 +1812,8 @@ class GestureTracker:
             hands = _MP_HANDS_LEGACY.Hands(
                 static_image_mode=False,
                 max_num_hands=1,
-                min_detection_confidence=0.70,
-                min_tracking_confidence=0.70,
+                min_detection_confidence=0.50,
+                min_tracking_confidence=0.50,
             )
         except Exception as e:
             msg = f"Failed to initialize MediaPipe Hands: {e}"
@@ -1636,8 +1825,12 @@ class GestureTracker:
         detect_errors = 0
         try:
             while self._running:
-                frame = self._next_frame(timeout=0.25)
+                frame = self._next_frame(timeout=0.08 if (self._is_mouse_down or self._is_pinching) else 0.25)
                 if frame is None:
+                    if self._is_mouse_down or self._is_pinching:
+                        self._no_hand_frames += 1
+                        if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                            self._on_no_hand()
                     continue
 
                 # cv2.flip returns a new writable buffer — never mutates shared CameraManager frame
@@ -1655,7 +1848,12 @@ class GestureTracker:
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
                     else:
-                        self._on_no_hand()
+                        if self._is_mouse_down or self._is_pinching:
+                            self._no_hand_frames += 1
+                            if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                                self._on_no_hand()
+                        else:
+                            self._on_no_hand()
                         annotated = self._render_annotated_frame(frame, None, "SEARCHING FOR HAND...", 0.0, "")
 
                     if self.on_frame:
@@ -1710,12 +1908,13 @@ class GestureTracker:
             if self._is_pinching and len(pts) > 8:
                 mx = (pts[4][0] + pts[8][0]) // 2
                 my = (pts[4][1] + pts[8][1]) // 2
-                reticle_col = (0, 165, 255) if self._is_mouse_down else (0, 255, 255)
+                reticle_col = (0, 255, 136) if self._is_mouse_down else (0, 255, 255)
+                cv2.line(annotated, pts[4], pts[8], reticle_col, 2, cv2.LINE_AA)
                 cv2.circle(annotated, (mx, my), 11, reticle_col, 2, cv2.LINE_AA)
                 cv2.circle(annotated, (mx, my), 4, reticle_col, -1, cv2.LINE_AA)
-                reticle_lbl = "HOLD DOWN" if self._is_mouse_down else "CLICK"
-                cv2.putText(annotated, reticle_lbl, (mx + 16, my + 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, reticle_col, 1, cv2.LINE_AA)
+                reticle_lbl = "PINCH [DRAG]" if self._is_mouse_down else "PINCH"
+                cv2.putText(annotated, reticle_lbl, (mx + 15, my + 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.44, reticle_col, 1, cv2.LINE_AA)
 
         # Tactical HUD Header Banner (semi-transparent dark bar)
         banner_h = 28
@@ -1739,6 +1938,35 @@ class GestureTracker:
             txt = f"AI: [{tag} | {prof_name}] {gesture_text}"
             cv2.putText(annotated, txt, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.44, color, 1, cv2.LINE_AA)
 
+        # Compact state + raw/smooth d48 + MOUSE: DOWN/UP + pinch exit counter + tab-cooldown pill on Live HUD overlay ONLY
+        mouse_down = bool(getattr(self, "_is_mouse_down", False))
+        mouse_lbl = "DOWN" if mouse_down else "UP"
+        exit_cnt = int(getattr(self, "_pinch_exit_frames", 0))
+        drop_cnt = int(getattr(self, "_no_hand_frames", 0))
+        cd_rem = max(0.0, float(getattr(self, "_pinch_tab_cooldown_until", 0.0)) - time.monotonic())
+        cd_sfx = f"  CD:{cd_rem:.2f}s" if cd_rem > 0.01 else ""
+        if landmarks is not None:
+            hud_st = getattr(self, "_live_hud_state", "IDLE")
+            d48_raw_val = float(getattr(self, "_live_d48_raw", 0.0))
+            d48_val = float(getattr(self, "_live_d48", 0.0))
+            pill_txt = (
+                f"{hud_st}  raw={d48_raw_val:.2f} smooth={d48_val:.2f}  "
+                f"MOUSE: {mouse_lbl}  exit={exit_cnt}/{self.PINCH_EXIT_FRAMES}{cd_sfx}"
+            )
+            st_col = (0, 255, 136) if mouse_down else ((0, 140, 255) if hud_st in ("FIST", "TAB") else (255, 230, 0))
+        else:
+            drop_sfx = f" ({drop_cnt}/{self.PINCH_DROP_GRACE_FRAMES})" if mouse_down else ""
+            pill_txt = f"NO HAND{drop_sfx}  MOUSE: {mouse_lbl}  exit={exit_cnt}/{self.PINCH_EXIT_FRAMES}{cd_sfx}"
+            st_col = (0, 255, 136) if mouse_down else (140, 160, 180)
+        (tw, _th), _bl = cv2.getTextSize(pill_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.37, 1)
+        pill_x2 = min(w - 6, 16 + tw + 6)
+        cv2.rectangle(annotated, (6, h - 24), (pill_x2, h - 6), (8, 14, 20), -1)
+        cv2.rectangle(annotated, (6, h - 24), (pill_x2, h - 6), st_col, 1)
+        cv2.putText(annotated, pill_txt, (11, h - 11), cv2.FONT_HERSHEY_SIMPLEX, 0.37, st_col, 1, cv2.LINE_AA)
+        m_err = getattr(self, "_mouse_backend_err", "")
+        if m_err:
+            cv2.putText(annotated, m_err[:44], (8, h - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (80, 90, 255), 1, cv2.LINE_AA)
+
         return annotated
 
     def _on_no_hand(self) -> None:
@@ -1754,8 +1982,18 @@ class GestureTracker:
         self._prev_point_x = None
         self._prev_point_y = None
         self._release_pinch()
+        self._no_hand_frames = 0
+        self._d48_ema = None
+        self._live_hud_state = "IDLE"
+        self._live_d48_raw = 0.0
+        self._live_d48 = 0.0
         self._open_palm_start_time = None
         self._tab_start_time = None
+        self._pinky_hold_start = None
+        self._pinky_grace_frames = 0
+        self._2f_grace_frames = 0
+        self._3f_grace_frames = 0
+        self._thumbs_grace_frames = 0
         self._palm_hold_start = 0.0
         self._prev_scroll_y = None
         self._last_3f_x = None
@@ -1816,45 +2054,99 @@ class GestureTracker:
         palm_size_px = dist_px(wrist, mid_mcp)
         palm_size = dist(wrist, mid_mcp)
         if palm_size_px < 12.0 or palm_size < 0.03:
-            self._on_no_hand()
-            self._detected_gesture_name = "SEARCHING"
-            return
-
-        # True 2D pixel-space pinch ratio
-        pinch_dist_px = dist_px(thumb_tip, idx_tip)
-        pinch_ratio = pinch_dist_px / max(palm_size_px, 1.0)
-
-        # Finger extension guard: middle (12 vs 10) and ring (16 vs 14) must be extended
-        # ("OK" / precision pinch posture) so fists & relaxed curled hands never trigger pinch.
-        mid_pinch_ext = (px_pt(mid_tip)[1] < px_pt(mid_pip)[1]) or (dist_px(wrist, mid_tip) > dist_px(wrist, mid_pip))
-        rng_pinch_ext = (px_pt(rng_tip)[1] < px_pt(rng_pip)[1]) or (dist_px(wrist, rng_tip) > dist_px(wrist, rng_pip))
-        pinch_fingers_extended = mid_pinch_ext and rng_pinch_ext
-
-        # ── PRIORITY 1: PINCH = PURE LEFT-CLICK HOLD & DRAG ───────────────────
-        # Engage ONLY when pinch_ratio < 0.22 AND middle/ring extended for 3 consecutive frames.
-        # Release immediately when pinch_ratio > 0.30 OR middle/ring fingers curl.
-        if not pinch_fingers_extended:
-            self._pinch_consec_frames = 0
-            if self._is_pinching or self._is_mouse_down:
-                self._release_pinch()
-            is_pinched = False
-        elif self._is_pinching:
-            if pinch_ratio > 0.30:
-                self._release_pinch()
-                is_pinched = False
+            if self._is_mouse_down or self._is_pinching:
+                self._no_hand_frames += 1
+                if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                    self._on_no_hand()
+                    self._detected_gesture_name = "SEARCHING"
+                else:
+                    self._live_hud_state = f"NO HAND ({self._no_hand_frames}/{self.PINCH_DROP_GRACE_FRAMES})"
+                    self._detected_gesture_name = "PINCH: HOLD (GRACE)"
             else:
+                self._on_no_hand()
+                self._detected_gesture_name = "SEARCHING"
+            return
+        self._no_hand_frames = 0
+
+        self._last_hand_frame_t = now
+
+        # Hand-scale normalization (wrist #0 -> middle_mcp #9) in true 2D pixel space
+        # Fast EMA (0.45 * raw + 0.55 * prev) eliminates single-frame MediaPipe jitter; reset only when hand is lost.
+        hand_scale_px = max(palm_size_px, 1.0)
+        pinch_dist_px = dist_px(thumb_tip, idx_tip)
+        d48_raw = pinch_dist_px / hand_scale_px
+        alpha = self.PINCH_EMA_ALPHA
+        if self._d48_ema is None:
+            self._d48_ema = d48_raw
+        else:
+            self._d48_ema = alpha * d48_raw + (1.0 - alpha) * self._d48_ema
+        d48 = self._d48_ema
+        self._live_d48_raw = d48_raw
+        self._live_d48 = d48
+
+        # Remaining fingers (middle #12, ring #16, pinky #20) extension check relative to wrist.
+        # Pure rotation-invariant radial distance (NO raw Y-comparison, which falsely marks curled
+        # closed-fist fingertips as extended under slight camera tilt/foreshortening!).
+        mid_not_curled = dist_px(wrist, mid_tip) > dist_px(wrist, mid_pip) * 1.05
+        rng_not_curled = dist_px(wrist, rng_tip) > dist_px(wrist, rng_pip) * 1.05
+        pnk_not_curled = dist_px(wrist, pnk_tip) > dist_px(wrist, pnk_pip) * 1.05
+        other_extended_count = int(mid_not_curled) + int(rng_not_curled) + int(pnk_not_curled)
+
+        # Allow both classic open-hand/OK-sign pinch (>=2 other fingers relaxed) AND
+        # pointer-mode pinch (index extended past PIP/MCP while mid/ring/pinky curled).
+        # Both closed fists and Thumbs Up fail cleanly because the index tip is curled inside palm.
+        open_pinch_ok = other_extended_count >= 2
+        pointer_pinch_ok = (
+            (not open_pinch_ok)
+            and (dist_px(wrist, idx_tip) > dist_px(wrist, idx_pip) * 1.08)
+            and (dist_px(idx_tip, idx_mcp) > palm_size_px * 0.68)
+        )
+        pinch_fingers_ok = open_pinch_ok or pointer_pinch_ok
+
+        # ── PRIORITY 1: PINCH (LEFT-CLICK HOLD & DRAG) — EVALUATED BEFORE FIST ─
+        # Enter: smooth_d48 < PINCH_ENTER_THRESHOLD (0.32) AND >=2 of middle/ring/pinky not curled for 2 frames.
+        # Exit:  smooth_d48 > PINCH_EXIT_THRESHOLD (0.45) for PINCH_EXIT_FRAMES (3) consecutive frames
+        #        (~0.10-0.13s at 30 FPS). No 1-frame bypass so jitter spikes never drop a drag.
+        # While is_pinching == True, cursor keeps updating every frame and ALL other gestures are blocked.
+        pinch_edge_waiting = False
+        if self._is_pinching:
+            if d48 > self.PINCH_EXIT_THRESHOLD:
+                self._pinch_exit_frames += 1
+                if self._pinch_exit_frames >= self.PINCH_EXIT_FRAMES:
+                    self._release_pinch()
+                    is_pinched = False
+                else:
+                    pinch_edge_waiting = True
+                    is_pinched = True
+            else:
+                self._pinch_exit_frames = 0
                 is_pinched = True
         else:
-            if pinch_ratio < 0.22:
+            if pinch_fingers_ok and d48 < self.PINCH_ENTER_THRESHOLD:
                 self._pinch_consec_frames += 1
+                if self._pinch_consec_frames >= self.PINCH_ENTER_FRAMES:
+                    is_pinched = True
+                else:
+                    # Prevent lower-priority handlers (e.g. pointing) from wiping pinch counter on frame 1
+                    self._live_hud_state = "PINCH?"
+                    self._detected_gesture_name = "PINCH: DETECTING"
+                    return
             else:
                 self._pinch_consec_frames = 0
-            is_pinched = self._pinch_consec_frames >= 3
+                is_pinched = False
 
         if is_pinched:
-            self._detected_gesture_name = "PINCH: ACTIVE"
+            self._live_hud_state = "PINCH?" if pinch_edge_waiting else "PINCH [DRAG]"
+            self._detected_gesture_name = "PINCH: RELEASING" if pinch_edge_waiting else "PINCH [DRAG]"
             self._prev_scroll_y = None
             self._2f_grace_frames = 0
+            self._tab_start_time = None
+            self._pinky_hold_start = None
+            self._pinky_grace_frames = 0
+            self._thumbs_start_time = None
+            self._thumbs_grace_frames = 0
+            self._3f_grace_frames = 0
+            self._open_palm_start_time = None
             self._fist_start_time = None
             self._fist_grace_frames = 0
             self._fist_seen_frames = 0
@@ -1865,17 +2157,26 @@ class GestureTracker:
 
             if not self._is_pinching:
                 self._is_pinching = True
+                self._pinch_exit_frames = 0
                 self._last_click_time = now
+                # Reset relative cursor filter on enter so drag starts smoothly with zero jump
+                self._filter_x = None
+                self._filter_y = None
+                self._prev_filt_x = None
+                self._prev_filt_y = None
+                self._sub_px_x = 0.0
+                self._sub_px_y = 0.0
+                self._smooth_dx = 0.0
+                self._smooth_dy = 0.0
                 if not self._is_mouse_down:
                     self._is_mouse_down = True
                     try:
-                        self._send_mouse_down()
+                        self._start_window_drag(mid_mcp.x, mid_mcp.y)
                     except Exception:
                         pass
-                    self._trigger_feedback("◈ PINCH: ACTIVE (HOLD / DRAG) 🎯")
 
-            # Continuously update cursor using stable palm anchor (landmark 9 / middle MCP)
-            self._update_relative_cursor(now, mid_mcp.x, mid_mcp.y)
+            # Drag the currently active window smoothly while pinching
+            self._update_window_drag(now, mid_mcp.x, mid_mcp.y)
 
             if self.on_finger_pointer:
                 try:
@@ -1884,8 +2185,11 @@ class GestureTracker:
                     pass
             return
 
-        # Block DESKTOP_SHOW and scroll whenever reaching to pinch with extended middle/ring
-        near_pinch = pinch_fingers_extended and (pinch_ratio < 0.55)
+        # Reset HUD state for non-pinch branches so stale labels (e.g. PINCH?/FIST/TAB) never persist
+        self._live_hud_state = "IDLE"
+
+        # Block CLOSED_HAND / FIST and scroll whenever reaching for a pinch with relaxed/open fingers
+        near_pinch = open_pinch_ok and (d48 < self.PINCH_FAST_EXIT_THRESHOLD)
 
         # Scale- and rotation-invariant curling & extension tests
         # A finger is curled if its tip is tucked close to MCP/palm and its radial distance from wrist is <= PIP
@@ -1927,26 +2231,52 @@ class GestureTracker:
         # must be small relative to hand scale (palm_size), AND thumb is not pointing up, AND thumb is not extended
         thumb_fist_closed = (
             not thumb_is_up and not thumb_ext and (
-                dist(thumb_tip, idx_mcp) < palm_size * 0.50 or
-                dist(thumb_tip, mid_mcp) < palm_size * 0.55 or
-                dist(thumb_tip, idx_pip) < palm_size * 0.50
+                dist(thumb_tip, idx_mcp) < palm_size * 0.55 or
+                dist(thumb_tip, mid_mcp) < palm_size * 0.60 or
+                dist(thumb_tip, idx_pip) < palm_size * 0.55
             )
         )
 
         # ── GESTURE 0A: CLOSED FIST -> ARM SHOW DESKTOP (WIN+D) / HOLD TO DISABLE ──
         # Strict: ALL 4 fingers curled + no fingers extended + thumb strictly closed against knuckles/palm
         # Disabled whenever reaching to pinch with extended middle/ring.
-        is_closed_fist = (not near_pinch) and no_fingers_ext and (curled_count == 4) and thumb_fist_closed
-        if near_pinch:
+        # Strict CLOSED_HAND / FIST: ALL 4 fingers (index #8, middle #12, ring #16, pinky #20)
+        # must be curled into the palm (tips closer to wrist/palm than PIP joints).
+        # Suppressed whenever pinching or near_pinch with >=2 relaxed/open fingers.
+        all_four_curled_strict = (
+            dist_px(wrist, idx_tip) < dist_px(wrist, idx_pip) * 1.05
+            and dist_px(wrist, mid_tip) < dist_px(wrist, mid_pip) * 1.05
+            and dist_px(wrist, rng_tip) < dist_px(wrist, rng_pip) * 1.05
+            and dist_px(wrist, pnk_tip) < dist_px(wrist, pnk_pip) * 1.05
+        )
+        is_closed_fist = (
+            (not self._is_pinching)
+            and (not near_pinch)
+            and (other_extended_count < 2)
+            and all_four_curled_strict
+            and no_fingers_ext
+            and (curled_count == 4)
+            and thumb_fist_closed
+        )
+        if near_pinch or self._is_pinching:
             self._fist_start_time = None
             self._fist_grace_frames = 0
             self._fist_seen_frames = 0
             self._fist_armed = False
 
         if is_closed_fist:
+            self._live_hud_state = "FIST"
             self._detected_gesture_name = "CLOSED FIST"
             self._fist_grace_frames = 5  # Allow up to 5 frames (~160ms) of camera/landmark noise
             self._prev_scroll_y = None
+            self._2f_grace_frames = 0
+            self._3f_grace_frames = 0
+            self._thumbs_start_time = None
+            self._thumbs_grace_frames = 0
+            self._tab_start_time = None
+            self._pinky_hold_start = None
+            self._pinky_grace_frames = 0
+            self._open_palm_start_time = None
             self._last_3f_x = None
             self._last_3f_y = None
             self._last_shaka_y = None
@@ -2039,11 +2369,18 @@ class GestureTracker:
         # ── GESTURE 0B: THUMBS UP -> PAUSE / UNPAUSE MEDIA (ROBUST & ADAPTIVE) ──
         # Index, Middle, Ring, Pinky are curled/not extended into a fist,
         # Thumb is extended UP!
-        four_fingers_fist = no_fingers_ext and (curled_count >= 3)
-        is_thumbs_up = four_fingers_fist and thumb_is_up and not thumb_fist_closed
+        four_fingers_fist = no_fingers_ext and (curled_count >= 3) and pnk_curled
+        is_thumbs_up = (not near_pinch) and four_fingers_fist and thumb_is_up and not thumb_fist_closed
 
         if is_thumbs_up:
+            self._live_hud_state = "THUMBS"
             self._thumbs_grace_frames = 4  # Allow 4 frames of tracking jitter
+            self._2f_grace_frames = 0
+            self._3f_grace_frames = 0
+            self._tab_start_time = None
+            self._pinky_hold_start = None
+            self._pinky_grace_frames = 0
+            self._open_palm_start_time = None
             self._prev_scroll_y = None
             self._last_3f_x = None
             self._last_3f_y = None
@@ -2099,12 +2436,27 @@ class GestureTracker:
             dist(thumb_tip, wrist) > palm_size * 0.80
         )
 
+        # Hard mutual exclusion: block CHANGE TAB / tab switching while pinching, thumb+index touching
+        # (unless index+middle+ring are tightly curled into a genuine pinky-only pose),
+        # OR during the 300ms post-pinch cooldown so natural finger un-curl never switches tabs.
+        pinch_pose_guard = (d48 < self.PINCH_EXIT_THRESHOLD) and ((not idx_curled) or (other_extended_count >= 2))
+        suppress_tab = (
+            self._is_pinching
+            or pinch_pose_guard
+            or (now < getattr(self, "_pinch_tab_cooldown_until", 0.0))
+        )
+
         # ── GESTURE 1A: 4 FINGERS EXTENDED (THUMB TUCKED) -> CTRL+TAB SWITCH TABS ─
         # All 4 fingers open EXCEPT thumb (Index, Middle, Ring, Pinky extended, Thumb curled against palm)
-        is_4fingers_switch = four_main_ext and thumb_is_tucked and not thumb_is_spread
+        is_4fingers_switch = (not suppress_tab) and four_main_ext and thumb_is_tucked and not thumb_is_spread
         if is_4fingers_switch:
+            self._live_hud_state = "TAB"
             self._detected_gesture_name = "4 FINGERS (SWITCH TABS) 📑"
             self._prev_scroll_y = None
+            self._2f_grace_frames = 0
+            self._3f_grace_frames = 0
+            self._pinky_hold_start = None
+            self._pinky_grace_frames = 0
             self._last_3f_x = None
             self._last_3f_y = None
             self._last_shaka_y = None
@@ -2129,11 +2481,25 @@ class GestureTracker:
         else:
             self._tab_start_time = None
 
-        # ── GESTURE 1B: PINKY ONLY -> SWITCH WINDOWS (ALT+TAB / ALT+SHIFT+TAB) ────
-        # Pinky extended, other 4 fingers curled/folded (Index, Middle, Ring, Thumb curled)
-        is_pinky_only_raw = pnk_ext and not idx_ext and not mid_ext and not rng_ext and not thumb_ext
-        if is_pinky_only_raw:
-            self._pinky_grace_frames = 3
+        # ── GESTURE 1B: PINKY ONLY -> CHANGE TAB (Ctrl+Tab) ─────────────────
+        # Strictly requires pinky extended while index, middle, ring are ALL curled AND
+        # thumb is NOT extended (hard-isolated from Shaka volume), AND hard-blocked while
+        # pinching, near pinch-exit, or during post-pinch cooldown.
+        thumb_not_extended_pinky = (not thumb_ext) and (dist(thumb_tip, mid_mcp) < palm_size * 0.58)
+        is_pinky_only_raw = (
+            (not suppress_tab)
+            and pnk_ext
+            and idx_curled
+            and mid_curled
+            and rng_curled
+            and thumb_not_extended_pinky
+        )
+        if suppress_tab:
+            self._pinky_grace_frames = 0
+            self._pinky_hold_start = None
+            is_pinky_only = False
+        elif is_pinky_only_raw:
+            self._pinky_grace_frames = 2
             is_pinky_only = True
         elif getattr(self, "_pinky_grace_frames", 0) > 0:
             self._pinky_grace_frames -= 1
@@ -2142,66 +2508,49 @@ class GestureTracker:
             is_pinky_only = False
 
         if is_pinky_only:
-            self._detected_gesture_name = "PINKY (SWITCH WINDOWS)"
+            self._live_hud_state = "TAB"
+            self._detected_gesture_name = "PINKY (CHANGE TAB) 📑"
             self._prev_scroll_y = None
+            self._2f_grace_frames = 0
+            self._3f_grace_frames = 0
             self._last_3f_x = None
             self._last_3f_y = None
             self._last_shaka_y = None
-            self._release_pinch()
             self._tab_start_time = None
             self._open_palm_start_time = None
 
-            curr_x = pnk_tip.x
-            curr_y = pnk_tip.y
-            if not hasattr(self, "_pinky_pts"):
-                self._pinky_pts = []
-            self._pinky_pts.append((now, curr_x, curr_y))
-            self._pinky_pts = [(t, x, y) for (t, x, y) in self._pinky_pts if now - t <= 0.40]
+            if self._pinky_hold_start is None:
+                self._pinky_hold_start = now
+            elapsed = now - self._pinky_hold_start
+            self._hold_progress = min(1.0, elapsed / self._pinky_hold_duration)
+            self._hold_label = "HOLD PINKY (CHANGE TAB)"
 
-            # Horizontal swipe tracking with pinky over history window
-            if (now - self._last_track_time) > self._track_cooldown and len(self._pinky_pts) >= 2:
-                for (pt_t, pt_x, pt_y) in self._pinky_pts:
-                    if (now - pt_t) < 0.05:
-                        continue
-                    p_dx = curr_x - pt_x
-                    p_dy = curr_y - pt_y
-                    if abs(p_dx) >= 0.06 and abs(p_dx) > abs(p_dy) * 1.15:
-                        if p_dx > 0.0:
-                            self._last_track_time = now
-                            self._send_alt_tab()
-                            self._trigger_feedback("◈ GESTURE: PINKY SWIPE -> SWITCH WINDOW (Alt+Tab) 🪟")
-                            self._pinky_pts.clear()
-                            self._pinky_hold_start = None
-                            return
-                        else:
-                            self._last_track_time = now
-                            self._send_alt_shift_tab()
-                            self._trigger_feedback("◈ GESTURE: PINKY SWIPE -> PREV WINDOW (Alt+Shift+Tab) 🪟")
-                            self._pinky_pts.clear()
-                            self._pinky_hold_start = None
-                            return
-
-            # If raised / held without swiping, trigger Alt+Tab with cooldown
-            if (now - self._last_track_time) > self._track_cooldown:
-                if getattr(self, "_pinky_hold_start", None) is None:
-                    self._pinky_hold_start = now
-                elif (now - self._pinky_hold_start) >= 0.20:
-                    self._last_track_time = now
-                    self._send_alt_tab()
-                    self._trigger_feedback("◈ GESTURE: PINKY -> SWITCH WINDOW (Alt+Tab) 🪟")
-                    self._pinky_hold_start = None
-                    self._pinky_pts.clear()
+            if 0.08 <= elapsed < self._pinky_hold_duration:
+                self._trigger_feedback("◈ HOLD PINKY TO CHANGE TAB...")
+            elif elapsed >= self._pinky_hold_duration:
+                if (now - self._last_ctrl_tab_time) > self._ctrl_tab_cooldown:
+                    self._last_ctrl_tab_time = now
+                    self._send_ctrl_tab()
+                    self._trigger_feedback("◈ GESTURE: PINKY -> CHANGE TAB (Ctrl+Tab) 📑")
+                self._pinky_hold_start = None
+                self._pinky_grace_frames = 0
             return
         else:
-            self._pinky_grace_frames = 0
-            if hasattr(self, "_pinky_pts"):
-                self._pinky_pts.clear()
             self._pinky_hold_start = None
 
-        # ── GESTURE 1C: FULLY OPEN PALM (HELD 0.35s) -> CONTEXT-ADAPTIVE ────
-        # All 5 fingers extended. In media context: toggles Play/Pause. In desktop: Left Click.
-        is_fully_open = four_main_ext and thumb_is_spread and not thumb_is_tucked
+        # ── GESTURE 1C: FULLY OPEN PALM (HELD 0.40s) -> CONTEXT-ADAPTIVE ────
+        # All 5 fingers extended AND thumb clearly far from index tip.
+        # Hard-blocked while pinching, near pinch (d48 < 0.62), or during post-pinch cooldown
+        # so pinching or releasing a drag can NEVER falsely trigger Open Palm Click.
+        suppress_open_palm = (
+            self._is_pinching
+            or near_pinch
+            or (d48 < self.PINCH_FAST_EXIT_THRESHOLD)
+            or (now < getattr(self, "_pinch_tab_cooldown_until", 0.0))
+        )
+        is_fully_open = (not suppress_open_palm) and four_main_ext and thumb_is_spread and not thumb_is_tucked
         if is_fully_open:
+            self._live_hud_state = "OPEN"
             ctx = self._get_active_context()
             is_media_mode = ctx.get("is_media", False)
             act_label = "PLAY/PAUSE" if is_media_mode else "CLICK"
@@ -2257,7 +2606,11 @@ class GestureTracker:
             self._prev_scroll_y = None
             is_2fingers = False
         else:
-            is_2fingers_raw = idx_ext and mid_ext and not rng_ext and not pnk_ext
+            is_2fingers_raw = (
+                idx_ext and mid_ext
+                and not rng_ext and not pnk_ext
+                and (rng_curled or dist(rng_tip, rng_mcp) < palm_size * 0.85)
+            )
             if is_2fingers_raw:
                 self._2f_grace_frames = 3
                 is_2fingers = True
@@ -2268,7 +2621,9 @@ class GestureTracker:
                 is_2fingers = False
 
         if is_2fingers:
+            self._live_hud_state = "SCROLL"
             self._detected_gesture_name = "TWO FINGERS (SCROLL)"
+            self._3f_grace_frames = 0
             self._last_3f_x = None
             self._last_3f_y = None
             self._last_shaka_y = None
@@ -2306,8 +2661,9 @@ class GestureTracker:
 
         # ── GESTURE 3: POINTER MODE (RELATIVE MOUSE MOVEMENT) ───────────────
         # Index finger extended, Middle + Ring + Pinky curled
-        is_pointing = (idx_ext or dist(idx_tip, idx_mcp) > palm_size * 0.70) and mid_curled and rng_curled and pnk_curled
+        is_pointing = (not near_pinch) and idx_ext and mid_curled and rng_curled and pnk_curled
         if is_pointing:
+            self._live_hud_state = "POINTER"
             self._release_pinch()
             self._pointer_lost_frames = 0
             self._prev_scroll_y = None
@@ -2354,6 +2710,7 @@ class GestureTracker:
         is_3fingers = is_3fingers_raw or (getattr(self, "_3f_grace_frames", 0) > 0 and self._last_3f_x is not None)
 
         if is_3fingers:
+            self._live_hud_state = "3F SWIPE"
             ctx = self._get_active_context()
             tag = ctx.get("tag", "WIN")
             self._detected_gesture_name = f"3 FINGERS [{tag}] (SWIPE)"
@@ -2423,8 +2780,9 @@ class GestureTracker:
 
         # ── GESTURE 5: SHAKA / HANG LOOSE (PIPEWIRE VOLUME UP / DOWN) ────────
         # Thumb + Pinky extended, Index + Middle + Ring curled
-        is_shaka = thumb_ext and pnk_ext and idx_curled and mid_curled and rng_curled
+        is_shaka = (not near_pinch) and thumb_ext and pnk_ext and idx_curled and mid_curled and rng_curled
         if is_shaka:
+            self._live_hud_state = "SHAKA"
             self._detected_gesture_name = "SHAKA (VOLUME)"
             self._release_pinch()
             curr_y = mid_mcp.y
@@ -2475,4 +2833,5 @@ class GestureTracker:
         else:
             self._last_shaka_y = None
 
+        self._live_hud_state = "IDLE"
         self._detected_gesture_name = "HAND DETECTED"

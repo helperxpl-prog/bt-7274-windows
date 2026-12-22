@@ -254,17 +254,47 @@ def scan_local_llm_servers(timeout: float = 0.8, force_refresh: bool = False) ->
 
 # ── Live Connection Diagnostics ──────────────────────────────────────────────
 
+def _extract_error_message(body: str) -> str:
+    """Extract clean human-readable message from JSON API error bodies."""
+    raw = (body or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "").strip()
+                if msg:
+                    return msg[:220]
+            elif isinstance(err, str) and err.strip():
+                return err.strip()[:220]
+            msg = str(parsed.get("message") or "").strip()
+            if msg:
+                return msg[:220]
+    except Exception:
+        pass
+    return raw[:180]
+
+
 def _format_http_diag(status: int, body: str, provider: str) -> str:
     low = (body or "").lower()
+    detail = _extract_error_message(body)
+    if status == 402:
+        suffix = f" ({detail})" if detail else ""
+        return (
+            f"{provider} 402: Insufficient credits or key limit reached{suffix}. "
+            "Switch to a :free model, top up credits, or use Gemini 3 Flash."
+        )
     if status in (401, 403):
         return f"Authentication failed (HTTP {status}). Verify your {provider} API key and permissions."
     if status == 404:
-        return f"Endpoint not found (HTTP 404). Check the base URL and model identifier."
+        return "Endpoint not found (HTTP 404). Check the base URL and model identifier."
     if status == 429:
         return f"Rate limit / quota exceeded (HTTP 429) on {provider}."
     if "api key" in low or "invalid" in low:
-        return f"{provider} rejected the API key: {body[:160]}"
-    return f"HTTP {status} from {provider}: {body[:160]}"
+        return f"{provider} rejected the API key: {detail or body[:160]}"
+    return f"HTTP {status} from {provider}: {detail or body[:160]}"
 
 
 def test_provider_connection(
@@ -701,9 +731,22 @@ class AIRouter:
         provider = cfg.get("provider", "openai_compatible")
         defaults = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai_compatible"])
         v1 = _normalize_openai_v1(cfg.get("base_url") or defaults["base_url"])
-        model = cfg.get("model") or defaults["model"]
+        # Preserve exact model identifier including any ':free' suffix
+        model = str(cfg.get("model") or defaults["model"]).strip()
         api_key = cfg.get("api_key") or ""
         endpoint = f"{v1}/chat/completions"
+
+        # Sensible max_tokens cap so low/free OpenRouter credit balances aren't rejected
+        eff_max_tokens = max(64, min(int(max_tokens or 1024), 4096))
+        if provider == "openrouter":
+            try:
+                user_mt = cfg.get("max_tokens")
+                if user_mt is not None and int(user_mt) > 0:
+                    eff_max_tokens = max(64, min(int(user_mt), 4096))
+                else:
+                    eff_max_tokens = min(eff_max_tokens, 1024)
+            except Exception:
+                eff_max_tokens = 1024
 
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -743,7 +786,7 @@ class AIRouter:
             "model": model,
             "messages": formatted,
             "stream": True,
-            "max_tokens": max_tokens,
+            "max_tokens": eff_max_tokens,
         }
         if oa_tools:
             payload["tools"] = oa_tools
@@ -819,7 +862,13 @@ class AIRouter:
         try:
             yield from _execute(payload)
         except requests.exceptions.HTTPError as exc:
-            if not emitted_any and oa_tools and exc.response is not None and exc.response.status_code in (400, 422):
+            status = exc.response.status_code if exc.response is not None else 0
+            body = exc.response.text if exc.response is not None else str(exc)
+            # Fail fast on HTTP 402 (never retry insufficient-credit errors)
+            if status == 402:
+                yield StreamEvent(type="error", error=_format_http_diag(402, body, defaults["label"]))
+                return
+            if not emitted_any and oa_tools and status in (400, 422):
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
                 try:
@@ -828,8 +877,6 @@ class AIRouter:
                 except Exception as retry_exc:
                     yield StreamEvent(type="error", error=f"{defaults['label']} error: {retry_exc}")
                     return
-            status = exc.response.status_code if exc.response is not None else 0
-            body = exc.response.text if exc.response is not None else str(exc)
             yield StreamEvent(type="error", error=_format_http_diag(status, body, defaults["label"]))
         except Exception as exc:
             yield StreamEvent(type="error", error=f"{defaults['label']} connection error: {exc}")
