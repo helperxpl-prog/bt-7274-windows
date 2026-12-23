@@ -91,6 +91,12 @@ jobs:
             Write-Error "CRITICAL: Gesture tracking model missing: dist\BT-7274\config\hand_landmarker.task"
             exit 1
           }
+          foreach ($pilotModel in @("face_detection_yunet_2023mar.onnx", "face_recognition_sface_2021dec.onnx")) {
+            if (-not (Test-Path "dist\BT-7274\config\$pilotModel")) {
+              Write-Error "CRITICAL: Pilot Lock model missing: dist\BT-7274\config\$pilotModel"
+              exit 1
+            }
+          }
           $videoio = Get-ChildItem -Path "dist\BT-7274\_internal\cv2" -Filter "opencv_videoio_*.dll" -ErrorAction SilentlyContinue
           if ($videoio.Count -gt 0) {
             Write-Host "OpenCV video I/O DLLs: $(($videoio | Select-Object -ExpandProperty Name) -join ', ')"

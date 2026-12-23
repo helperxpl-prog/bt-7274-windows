@@ -2945,6 +2945,7 @@ class VisionControlsCard(QWidget):
     show_bt_clicked = pyqtSignal()
     live_hud_clicked = pyqtSignal()
     auto_pause_toggled = pyqtSignal(bool)
+    pilot_lock_toggled = pyqtSignal(bool)
     _status_sig = pyqtSignal(str)
     _live_hud_sig = pyqtSignal(str, str)
 
@@ -2959,7 +2960,7 @@ class VisionControlsCard(QWidget):
                 border-radius: 8px;
             }
         """)
-        self.setFixedHeight(142)
+        self.setFixedHeight(178)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 7, 8, 7)
@@ -3098,12 +3099,70 @@ class VisionControlsCard(QWidget):
         ap_row.addWidget(self._ap_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addLayout(ap_row)
 
+        # PILOT LOCK toggle row
+        pl_row = QHBoxLayout()
+        pl_row.setContentsMargins(1, 0, 0, 0)
+        pl_row.setSpacing(6)
+
+        pl_txt_col = QWidget()
+        pl_txt_col.setMinimumWidth(0)
+        pl_txt_col.setStyleSheet("background: transparent; border: none;")
+        pt_lay = QVBoxLayout(pl_txt_col)
+        pt_lay.setContentsMargins(0, 0, 0, 0)
+        pt_lay.setSpacing(0)
+
+        pl_title = QLabel("PILOT LOCK")
+        pl_title.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        pl_title.setStyleSheet("color: #cceff8; background: transparent; border: none;")
+        pt_lay.addWidget(pl_title)
+
+        self._pl_status = QLabel("ON")
+        self._pl_status.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+        self._pl_status.setStyleSheet("color: #00ff88; background: transparent; border: none;")
+        pt_lay.addWidget(self._pl_status)
+        pl_row.addWidget(pl_txt_col, 1)
+
+        self._pl_toggle = _PillToggle()
+        self._pl_toggle.setToolTip(
+            "Pilot Lock: only the first locked face can use hand gestures.\n"
+            "Turn off to let any hand control gestures."
+        )
+        self._pl_toggle.setChecked(True)
+        self._pl_toggle.toggled.connect(self._on_pilot_lock_toggle)
+        pl_row.addWidget(self._pl_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(pl_row)
+
         self._status_sig.connect(self._apply_status)
         self._live_hud_sig.connect(self._apply_live_hud_state)
         self._apply_live_hud_state("OFF", "")
 
     def set_busy(self, busy: bool) -> None:
         self._show_btn.setEnabled(not busy)
+
+    def _on_pilot_lock_toggle(self, checked: bool) -> None:
+        self._apply_pilot_lock_label(bool(checked))
+        self.pilot_lock_toggled.emit(bool(checked))
+
+    def _apply_pilot_lock_label(self, enabled: bool) -> None:
+        if enabled:
+            self._pl_status.setText("ON")
+            self._pl_status.setStyleSheet("color: #00ff88; background: transparent; border: none;")
+        else:
+            self._pl_status.setText("OFF")
+            self._pl_status.setStyleSheet("color: #5a8fa8; background: transparent; border: none;")
+
+    def set_pilot_lock_state(self, enabled: bool, emit: bool = False) -> None:
+        """Update the Pilot Lock toggle without feedback loops."""
+        enabled = bool(enabled)
+        self._pl_toggle.blockSignals(True)
+        self._pl_toggle.setChecked(enabled)
+        self._pl_toggle.blockSignals(False)
+        self._apply_pilot_lock_label(enabled)
+        if emit:
+            self.pilot_lock_toggled.emit(enabled)
+
+    def pilot_lock_enabled(self) -> bool:
+        return bool(self._pl_toggle.isChecked())
 
     def set_live_hud_state(self, state: str, tooltip: str = "") -> None:
         self._live_hud_sig.emit(state or "OFF", tooltip or "")
@@ -8484,6 +8543,11 @@ class MainWindow(QMainWindow):
         sc_gest_failsafe = QShortcut(QKeySequence("F8"), self)
         sc_gest_failsafe.setContext(Qt.ShortcutContext.ApplicationShortcut)
         sc_gest_failsafe.activated.connect(self._emergency_stop_gestures)
+        sc_pilot_reset = QShortcut(QKeySequence("Alt+Shift+P"), self)
+        sc_pilot_reset.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        sc_pilot_reset.activated.connect(self.reset_pilot)
+        self._pilot_reset_sc = sc_pilot_reset
+        self._pilot_reset_pending = "--reset-pilot" in sys.argv
 
         # Wire cross-platform HUD upgrades (hotkey, tray, context cache, protocols)
         self._hotkey_sig.connect(self._on_global_hotkey_triggered)
@@ -9393,10 +9457,18 @@ class MainWindow(QMainWindow):
         self.media_player = MediaPlayerCard()
         lay.addWidget(self.media_player)
 
+        try:
+            from memory.config_manager import get_pilot_lock_enabled
+            self._pilot_lock_enabled = bool(get_pilot_lock_enabled())
+        except Exception:
+            self._pilot_lock_enabled = True
+
         self.vision_card = VisionControlsCard()
         self.vision_card.show_bt_clicked.connect(self._trigger_show_bt)
         self.vision_card.live_hud_clicked.connect(lambda: self._toggle_webcam_pip(None))
         self.vision_card.auto_pause_toggled.connect(self._on_auto_pause_toggled)
+        self.vision_card.pilot_lock_toggled.connect(self._on_pilot_lock_toggled)
+        self.vision_card.set_pilot_lock_state(self._pilot_lock_enabled, emit=False)
         lay.addWidget(self.vision_card)
         lay.addStretch()
 
@@ -9937,10 +10009,17 @@ class MainWindow(QMainWindow):
                     on_log=lambda txt, _g=cur_gen: self._log.append_log(txt) if _g == self._gesture_gen else None,
                     on_disable=lambda _g=cur_gen: self._disable_gestures_sig.emit() if _g == self._gesture_gen else None,
                     on_state=lambda st, det, _g=cur_gen: self._gesture_state_sig.emit(st, det, _g),
+                    pilot_lock=bool(getattr(self, "_pilot_lock_enabled", True)),
                 )
                 self._gesture_tracker = gt
                 if hasattr(self, "_current_gesture_profile"):
                     gt.set_profile(self._current_gesture_profile)
+                if getattr(self, "_pilot_reset_pending", False):
+                    self._pilot_reset_pending = False
+                    try:
+                        gt.reset_pilot()
+                    except Exception:
+                        pass
                 started = bool(gt.start())
             except Exception as exc:
                 started = False
@@ -10509,6 +10588,43 @@ class MainWindow(QMainWindow):
         """Keyboard failsafe (F8 / ESC): immediately release mouse button and stop gestures."""
         if getattr(self, "_gesture_tracker", None):
             self._toggle_gestures(False)
+
+    def _on_pilot_lock_toggled(self, enabled: bool) -> None:
+        """Persist the Pilot Lock setting and apply it to the running gesture tracker."""
+        self._pilot_lock_enabled = bool(enabled)
+        try:
+            from memory.config_manager import save_pilot_lock_enabled
+            save_pilot_lock_enabled(self._pilot_lock_enabled)
+        except Exception:
+            pass
+        gt = getattr(self, "_gesture_tracker", None)
+        if gt is not None and hasattr(gt, "set_pilot_lock"):
+            try:
+                gt.set_pilot_lock(self._pilot_lock_enabled)
+            except Exception:
+                pass
+        if hasattr(self, "vision_card"):
+            self.vision_card.set_pilot_lock_state(self._pilot_lock_enabled, emit=False)
+        if hasattr(self, "hud"):
+            self.hud.show_gesture_feedback(
+                "◈ PILOT LOCK: ON — LOOK AT CAMERA" if self._pilot_lock_enabled else "◈ PILOT LOCK: OFF"
+            )
+
+    def set_pilot_lock(self, enabled: bool) -> None:
+        """Set Pilot Lock on or off from any thread (updates the toggle and tracker)."""
+        if hasattr(self, "vision_card"):
+            self.vision_card.set_pilot_lock_state(bool(enabled), emit=False)
+        self._on_pilot_lock_toggled(bool(enabled))
+
+    def reset_pilot(self) -> None:
+        """Pilot Lock: forget the locked Pilot so the next clear steady face locks again."""
+        gt = getattr(self, "_gesture_tracker", None)
+        if gt is not None and hasattr(gt, "reset_pilot"):
+            gt.reset_pilot()
+            return
+        self._pilot_reset_pending = True
+        if hasattr(self, "hud"):
+            self.hud.show_gesture_feedback("◈ PILOT LOCK RESET — LOOK AT CAMERA")
 
     def _on_escape_pressed(self):
         try:
@@ -12907,6 +13023,20 @@ class BTUI:
             return self._win.toggle_gestures(enable)
         except Exception:
             return False
+
+    def reset_pilot(self) -> None:
+        """Thread-safe: reset Pilot Lock so the next clear steady face locks."""
+        try:
+            self._win.reset_pilot()
+        except Exception:
+            pass
+
+    def set_pilot_lock(self, enabled: bool) -> None:
+        """Thread-safe: turn Pilot Lock on or off."""
+        try:
+            self._win.set_pilot_lock(bool(enabled))
+        except Exception:
+            pass
 
     def set_sleep_mode(self, sleeping: bool) -> None:
         """Thread-safe: toggle low-power standby / sleep mode."""

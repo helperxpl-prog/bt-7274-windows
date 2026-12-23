@@ -657,6 +657,19 @@ def save_camera_index(index: int | None) -> None:
         _CAMERA_USER_SELECTED = True
 
 
+def get_pilot_lock_enabled() -> bool:
+    """Whether Pilot Lock restricts gestures to the first locked face (default: on)."""
+    val = load_api_keys().get("pilot_lock_enabled", True)
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "off", "no", "")
+    return bool(val)
+
+
+def save_pilot_lock_enabled(enabled: bool) -> None:
+    """Persist the Pilot Lock on/off setting to api_keys.json."""
+    _patch_config(pilot_lock_enabled=bool(enabled))
+
+
 def get_plugin_enabled(plugin_name: str) -> bool:
     """Plugins are enabled by default the moment they're discovered (opt-out model)."""
     return load_api_keys().get("plugins_enabled", {}).get(plugin_name, True)

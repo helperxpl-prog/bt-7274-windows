@@ -214,6 +214,7 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.workspace_engine",
         "--hidden-import=core.cross_app_bridge",
         "--hidden-import=core.camera_manager",
+        "--hidden-import=core.pilot_verifier",
         "--hidden-import=core.media_controller",
         "--hidden-import=core.presence_monitor",
         "--hidden-import=core.memory_engine",
@@ -239,6 +240,17 @@ def build_with_pyinstaller() -> bool:
         "--collect-all=cv2",
         "--collect-all=mediapipe",
     ]
+
+    # Bundle Pilot Lock ONNX models (YuNet face detector + SFace recognizer) for both --onefile and --onedir
+    for _model_name in (
+        "face_detection_yunet_2023mar.onnx",
+        "face_recognition_sface_2021dec.onnx",
+    ):
+        _model_file = ROOT_DIR / "config" / _model_name
+        if _model_file.exists():
+            cmd.append(f"--add-data={_model_file}{os.pathsep}config")
+        else:
+            log(f"WARNING: Pilot Lock model missing: {_model_file}")
 
     # Ensure OpenCV Haar cascade XML for Auto-Pause presence detection is explicitly bundled
     try:
@@ -353,6 +365,16 @@ def sanitize_distribution():
     landmarker_model = APP_DIST / "config" / "hand_landmarker.task"
     if not landmarker_model.exists():
         log(f"WARNING: Gesture tracking model missing from dist: {landmarker_model}")
+
+    for pilot_model_name in (
+        "face_detection_yunet_2023mar.onnx",
+        "face_recognition_sface_2021dec.onnx",
+    ):
+        pilot_model = APP_DIST / "config" / pilot_model_name
+        if pilot_model.exists():
+            log(f"Verified Pilot Lock model: {pilot_model_name}")
+        else:
+            log(f"WARNING: Pilot Lock model missing from dist: {pilot_model}")
 
     for secret_name in ("api_keys.json", "secrets.enc", ".keystore", "long_term.json"):
         for leaked in APP_DIST.rglob(secret_name):

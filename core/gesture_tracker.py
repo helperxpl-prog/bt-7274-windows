@@ -122,19 +122,27 @@ except Exception:
 
 
 def _find_model_path() -> Optional[str]:
-    import tempfile
+    """Find the local bundled hand_landmarker.task. No downloads, no temp-dir guesswork."""
     from core.paths import resource_path
-    # Look for hand_landmarker.task via resource_path (_MEIPASS / exe dir / repo root) or temp dir
     candidates = [
         resource_path("config/hand_landmarker.task"),
         resource_path("core/hand_landmarker.task"),
         Path(__file__).resolve().parent.parent / "config" / "hand_landmarker.task",
         Path(__file__).resolve().parent / "hand_landmarker.task",
-        Path(tempfile.gettempdir()) / "hand_landmarker.task",
     ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "config" / "hand_landmarker.task")
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "config" / "hand_landmarker.task")
+        candidates.append(exe_dir / "_internal" / "config" / "hand_landmarker.task")
     for p in candidates:
-        if p.exists() and p.stat().st_size > 1000000:
-            return str(p)
+        try:
+            if p.exists() and p.stat().st_size > 1000000:
+                return str(p)
+        except OSError:
+            continue
     return None
 
 
@@ -192,9 +200,13 @@ class GestureTracker:
         on_state: Optional[Callable[[str, str], None]] = None,
         camera_manager=None,
         strict_index: bool = False,
+        pilot_lock: bool = True,
     ):
         self.camera_index = camera_index
         self._strict_index = bool(strict_index)
+        # Pilot Lock: only the first verified face can trigger gestures (RAM-only embedding).
+        self._pilot_enabled: bool = bool(pilot_lock)
+        self._pilot = None
         self._current_profile: str = "balanced"
         self.on_feedback = on_feedback
         self.on_swipe = on_swipe
@@ -335,6 +347,96 @@ class GestureTracker:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def pilot_lock_enabled(self) -> bool:
+        return bool(self._pilot_enabled)
+
+    def set_pilot_lock(self, enabled: bool) -> None:
+        """Turn Pilot Lock on or off while gestures run. Off lets any hand control gestures."""
+        enabled = bool(enabled)
+        if enabled == self._pilot_enabled:
+            return
+        self._pilot_enabled = enabled
+        if not enabled:
+            self._stop_pilot()
+            self._pilot = None
+            self._trigger_feedback("◈ PILOT LOCK: OFF")
+        else:
+            # Created on the gesture thread on the next frame (no UI-thread model load).
+            self._trigger_feedback("◈ PILOT LOCK: ON — LOOK AT CAMERA")
+
+    def reset_pilot(self) -> None:
+        """Forget the locked Pilot. The next clear, steady face locks again."""
+        pv = self._pilot
+        if pv is not None:
+            try:
+                pv.reset_pilot()
+            except Exception:
+                pass
+            self._trigger_feedback("◈ PILOT LOCK RESET — LOOK AT CAMERA")
+            self._on_no_hand()
+
+    def _stop_pilot(self) -> None:
+        """Stop the Pilot Lock face worker thread (used on gesture tracker stop)."""
+        pv = self._pilot
+        if pv is not None:
+            try:
+                pv.stop()
+            except Exception:
+                pass
+
+    def _ensure_pilot(self) -> None:
+        if not self._pilot_enabled or self._pilot is not None:
+            return
+        try:
+            from core.pilot_verifier import PilotVerifier
+            self._pilot = PilotVerifier(on_event=self._trigger_feedback)
+            # The verifier prints one console warning itself when it cannot start.
+        except Exception as exc:
+            self._pilot = None
+            print(f"[PilotLock] Disabled: {exc}", flush=True)
+
+    def _pilot_gate(self, frame: np.ndarray, landmarks) -> bool:
+        """Verify the Pilot and bind the hand to the Pilot. True when a gesture may fire.
+
+        `frame` is the already-mirrored frame (cv2.flip done once, before both face
+        detection and hand tracking). Face box and hand points are both in pixels
+        of this same frame.
+        """
+        if not self._pilot_enabled:
+            return True
+        if self._pilot is None:
+            self._ensure_pilot()
+        pv = self._pilot
+        if pv is None or not getattr(pv, "available", False):
+            return True
+        points = None
+        if landmarks is not None:
+            try:
+                fh, fw = frame.shape[:2]
+                points = []
+                for idx in (0, 9):  # wrist and middle knuckle (palm)
+                    if idx < len(landmarks):
+                        lm = landmarks[idx]
+                        points.append((float(lm.x) * fw, float(lm.y) * fh))
+                if not points:
+                    points = None
+            except Exception:
+                points = None
+        try:
+            return bool(pv.process(frame, hand_points=points))
+        except Exception:
+            return True
+
+    def _pilot_blocked_text(self) -> str:
+        pv = self._pilot
+        if pv is None:
+            return "PILOT LOCK"
+        try:
+            return pv.gesture_blocked_reason() or "PILOT LOCK"
+        except Exception:
+            return "PILOT LOCK"
 
     @property
     def camera_state(self) -> str:
@@ -1602,6 +1704,7 @@ class GestureTracker:
             except Exception:
                 pass
         self._thread = None
+        self._stop_pilot()
         self._emit_state("idle", "")
         self._smooth_x = None
         self._smooth_y = None
@@ -1665,6 +1768,7 @@ class GestureTracker:
 
     def _worker_loop(self) -> None:
         mgr = self._get_cam_manager()
+        self._ensure_pilot()
         try:
             if _USE_TASKS_API:
                 self._run_tasks_loop()
@@ -1692,6 +1796,7 @@ class GestureTracker:
             except Exception:
                 pass
             self._release_pinch()
+            self._stop_pilot()
             self._thread = None
 
     def _run_tasks_loop(self) -> None:
@@ -1772,13 +1877,18 @@ class GestureTracker:
                 try:
                     detection_result = detector.detect(mp_image)
                     detect_errors = 0
-                    if detection_result.hand_landmarks:
-                        landmarks = detection_result.hand_landmarks[0]
+                    landmarks = detection_result.hand_landmarks[0] if detection_result.hand_landmarks else None
+                    allowed = self._pilot_gate(frame, landmarks)
+                    if landmarks is not None and allowed:
                         fh, fw = frame.shape[:2]
                         self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh)
                         annotated = self._render_annotated_frame(
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
+                    elif landmarks is not None and not allowed:
+                        # Hand belongs to someone else or Pilot is not verified: block and release safely.
+                        self._on_no_hand()
+                        annotated = self._render_annotated_frame(frame, None, self._pilot_blocked_text(), 0.0, "")
                     else:
                         if self._is_mouse_down or self._is_pinching:
                             self._no_hand_frames += 1
@@ -1787,6 +1897,12 @@ class GestureTracker:
                         else:
                             self._on_no_hand()
                         annotated = self._render_annotated_frame(frame, None, "SEARCHING FOR HAND...", 0.0, "")
+
+                    if self._pilot is not None:
+                        try:
+                            self._pilot.draw_overlay(annotated)
+                        except Exception:
+                            pass
 
                     if self.on_frame:
                         try:
@@ -1840,13 +1956,18 @@ class GestureTracker:
                 try:
                     res = hands.process(rgb)
                     detect_errors = 0
-                    if res.multi_hand_landmarks:
-                        landmarks = res.multi_hand_landmarks[0].landmark
+                    landmarks = res.multi_hand_landmarks[0].landmark if res.multi_hand_landmarks else None
+                    allowed = self._pilot_gate(frame, landmarks)
+                    if landmarks is not None and allowed:
                         fh, fw = frame.shape[:2]
                         self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh)
                         annotated = self._render_annotated_frame(
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
+                    elif landmarks is not None and not allowed:
+                        # Hand belongs to someone else or Pilot is not verified: block and release safely.
+                        self._on_no_hand()
+                        annotated = self._render_annotated_frame(frame, None, self._pilot_blocked_text(), 0.0, "")
                     else:
                         if self._is_mouse_down or self._is_pinching:
                             self._no_hand_frames += 1
@@ -1855,6 +1976,12 @@ class GestureTracker:
                         else:
                             self._on_no_hand()
                         annotated = self._render_annotated_frame(frame, None, "SEARCHING FOR HAND...", 0.0, "")
+
+                    if self._pilot is not None:
+                        try:
+                            self._pilot.draw_overlay(annotated)
+                        except Exception:
+                            pass
 
                     if self.on_frame:
                         try:
