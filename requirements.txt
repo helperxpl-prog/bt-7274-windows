@@ -38,12 +38,9 @@ python-pptx
 openpyxl
 tqdm
 
-# ── Remote dashboard (control from your phone) ────────────────────────────────
-fastapi>=0.110,<1
-uvicorn[standard]>=0.27,<1
+# ── Local secret encryption (used by core/secrets_store.py) ───────────────────
 cryptography>=42,<50
-python-multipart>=0.0.9,<1
-qrcode[pil]>=7,<9
+# Note: Remote dashboard (fastapi/uvicorn/python-multipart/qrcode, port 8001) removed.
 
 # ── Plugin extras: Gmail / Google Calendar (OAuth) ────────────────────────────
 google-api-python-client

@@ -229,4 +229,33 @@ def handle_local_command(text: str, ui=None, bt=None) -> Optional[Tuple[str, str
         except Exception:
             pass
 
+    # ── 10. CPU Boost / Turbo Toggle (Linux sysfs & Windows powercfg) ─────────
+    if low in (
+        "cpu boost on", "enable cpu boost", "turn on cpu boost", "turbo boost on", "enable turbo boost", "turn on turbo boost",
+    ):
+        from core.qol.cpu_boost import toggle_cpu_boost
+        res = toggle_cpu_boost("on")
+        return res["message"], ("SYS: " if res["ok"] else "ERR: ") + res["message"]
+
+    if low in (
+        "cpu boost off", "disable cpu boost", "turn off cpu boost", "turbo boost off", "disable turbo boost", "turn off turbo boost",
+    ):
+        from core.qol.cpu_boost import toggle_cpu_boost
+        res = toggle_cpu_boost("off")
+        return res["message"], ("SYS: " if res["ok"] else "ERR: ") + res["message"]
+
+    if low in (
+        "toggle cpu boost", "cpu boost toggle", "switch cpu boost", "cpu boost", "toggle turbo boost", "turbo boost",
+    ):
+        from core.qol.cpu_boost import toggle_cpu_boost
+        res = toggle_cpu_boost("toggle")
+        return res["message"], ("SYS: " if res["ok"] else "ERR: ") + res["message"]
+
+    if low in (
+        "cpu boost status", "is cpu boost on", "check cpu boost", "turbo boost status",
+    ):
+        from core.qol.cpu_boost import toggle_cpu_boost
+        res = toggle_cpu_boost("status")
+        return res["message"], ("SYS: " if res["ok"] else "ERR: ") + res["message"]
+
     return None

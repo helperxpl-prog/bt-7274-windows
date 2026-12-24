@@ -49,7 +49,6 @@ class SubsystemHealthTracker:
         ("tts", "VOICE / TTS", "initializing", "Checking TTS pipeline"),
         ("gestures", "OPTICS / GESTURES", "disabled", "Standby (off)"),
         ("hotkey", "GLOBAL HOTKEY", "initializing", "Registering HUD hotkey"),
-        ("dashboard", "REMOTE LINK", "disabled", "Starting dashboard"),
     )
 
     def __init__(self) -> None:

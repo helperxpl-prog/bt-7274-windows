@@ -37,6 +37,7 @@ for _stream in ("stdout", "stderr"):
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
+import logging
 import re
 import threading
 import time
@@ -651,7 +652,6 @@ class BTLive:
         self.ui.ptt_hold          = self._on_ptt
         self.ui.on_text_command   = self._on_text_command
         self.ui.on_rich_command   = self._on_rich_command
-        self.ui.on_remote_clicked = self._make_remote_key
         self.ui.on_interrupt      = self.interrupt
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_audio_device_change = self._on_audio_device_change
@@ -688,7 +688,6 @@ class BTLive:
         # "yesterday we talked about…" line silently disappears.
         self._resume_handle: str | None = None
         self._turn_done_event: asyncio.Event | None = None
-        self._dashboard     = None
         self._briefing_sent    = False          # morning briefing fires once per process
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
         self._proactive        = ProactiveEngine()
@@ -821,16 +820,6 @@ class BTLive:
             except Exception:
                 pass
 
-        if getattr(self, "_dashboard", None):
-            try:
-                loop = getattr(self, "_loop", None)
-                if loop and loop.is_running():
-                    asyncio.run_coroutine_threadsafe(
-                        self._dashboard.broadcast({"type": "sleep_state", "sleeping": True}),
-                        loop
-                    )
-            except Exception:
-                pass
 
     def exit_sleep_mode(self, reason: str = "pilot command") -> None:
         """Wake up from low-power standby mode."""
@@ -841,19 +830,9 @@ class BTLive:
         self.ui.set_sleep_mode(False)
         if not self.ui.muted and not self._sleep_mode:
             self.ui.set_state("LISTENING")
-        self.ui.write_log(f"SYS: BT-7274 awakened from standby ({reason}). Neural link active.")
+        logging.getLogger("bt7274.session").debug("BT-7274 awakened from standby (%s).", reason)
         # When starting / waking up after standby mode, remain completely silent as requested.
 
-        if getattr(self, "_dashboard", None):
-            try:
-                loop = getattr(self, "_loop", None)
-                if loop and loop.is_running():
-                    asyncio.run_coroutine_threadsafe(
-                        self._dashboard.broadcast({"type": "sleep_state", "sleeping": False}),
-                        loop
-                    )
-            except Exception:
-                pass
 
     def toggle_sleep_mode(self) -> bool:
         if self._sleep_mode:
@@ -1071,19 +1050,6 @@ class BTLive:
             + ("..." if keep else " (starting a fresh conversation)...")
         )
         raise _ReconnectSignal(keep_context=keep)
-
-    def _make_remote_key(self):
-        """Called from Qt main thread when user presses Remote Control."""
-        if self._dashboard is None:
-            self.ui.write_log(
-                "SYS: Dashboard unavailable. "
-                "Run: pip install fastapi \"uvicorn[standard]\" cryptography"
-            )
-            return None
-        key    = self._dashboard.new_key()
-        url    = self._dashboard.get_url()
-        manual = self._dashboard.get_manual_url()
-        return url, key, f"{url}/auto-login?key={key}", manual
 
     def _on_text_command(self, text: str):
         self._on_rich_command({"text": text})
@@ -1559,16 +1525,6 @@ class BTLive:
                         mem_eng.consolidate_turn_async(text, final_text, active_ctx=active_ctx_label)
                     except Exception:
                         pass
-                if self._dashboard and self._loop:
-                    asyncio.run_coroutine_threadsafe(
-                        self._dashboard.broadcast({
-                            "type": "log",
-                            "speaker": "bt",
-                            "text": final_text,
-                            "ts": datetime.now().isoformat(),
-                        }),
-                        self._loop,
-                    )
                 ai_cfg = get_ai_config()
                 self._health.set_status("ai_backend", "online", f"{ai_cfg['provider']} ({ai_cfg['model']})")
                 self._speak_router_tts(final_text)
@@ -2289,12 +2245,6 @@ class BTLive:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
-                                if self._dashboard:
-                                    asyncio.create_task(self._dashboard.broadcast({
-                                        "type": "log", "speaker": "user",
-                                        "text": full_in,
-                                        "ts": datetime.now().isoformat(),
-                                    }))
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
@@ -2308,12 +2258,6 @@ class BTLive:
                                 self._last_out_logged = full_out
                                 self.ui.write_log(f"{self._asst_name}: {full_out}")
                                 self._session_log.append(f"{self._asst_name}: {full_out}")
-                                if self._dashboard:
-                                    asyncio.create_task(self._dashboard.broadcast({
-                                        "type": "log", "speaker": "bt",
-                                        "text": full_out,
-                                        "ts": datetime.now().isoformat(),
-                                    }))
                                 from memory.config_manager import get_tts_engine
                                 if get_tts_engine() in ("fish_audio", "elevenlabs"):
                                     self._speak_external_tts(full_out)
@@ -2749,83 +2693,6 @@ class BTLive:
             except Exception as e:
                 print(f"[Proactive] ⚠️ {e}")
 
-    # ── Phone audio relay ────────────────────────────────────────────────────────
-
-    async def _relay_phone_audio(self) -> None:
-        """Forward phone mic PCM chunks from dashboard queue into the Gemini Live session."""
-        q = self._dashboard._phone_audio_queue
-        while True:
-            try:
-                chunk = await asyncio.wait_for(q.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                # No audio for 1 s → phone mic inactive, give PC mic back
-                self._phone_active = False
-                continue
-            self._phone_active = True   # phone is streaming — silence PC mic
-            with self._speaking_lock:
-                speaking = self._is_speaking
-            if not speaking and not self.ui.muted:
-                try:
-                    self.out_queue.put_nowait(chunk)
-                except asyncio.QueueFull:
-                    pass
-
-    def _on_phone_connected(self) -> None:
-        self.ui.write_log("SYS: Phone connected via Remote Dashboard.")
-        self.ui.notify_phone_connected()
-
-    # ── dashboard command relay ─────────────────────────────────────────────
-
-    async def _process_dashboard_commands(self) -> None:
-        while True:
-            try:
-                text = await asyncio.wait_for(
-                    self._dashboard._command_queue.get(), timeout=0.5
-                )
-                if not text:
-                    continue
-                # Wait up to 8s for Live session or AIRouter to become ready
-                for _ in range(80):
-                    if self.session or self._router_active:
-                        break
-                    await asyncio.sleep(0.1)
-                if self.session or self._router_active:
-                    # A remote command is deliberate control and the phone user
-                    # has no desktop WAKE button — so it wakes BT-7274 if asleep.
-                    if self._wake_enabled and not self._awake:
-                        self.wake(reason="remote command")
-
-                    # Check zero-token local quick commands first
-                    try:
-                        from actions.local_commands import handle_local_command
-                        res = handle_local_command(text, ui=self.ui, bt=self)
-                        if res:
-                            spoken, log_msg = res
-                            if log_msg:
-                                self.ui.write_log(log_msg)
-                            if spoken:
-                                self.speak(spoken)
-                            self.ui.write_log(f"[Web]: {text}")
-                            continue
-                    except Exception:
-                        pass
-
-                    if self.session:
-                        await self.session.send_client_content(
-                            turns={"role": "user", "parts": [{"text": text}]},
-                            turn_complete=True,
-                        )
-                    else:
-                        await asyncio.to_thread(self._handle_router_request, text, None)
-                    self.ui.write_log(f"[Web]: {text}")
-                else:
-                    print(f"[Dashboard] Dropped command (no session): {text}")
-            except asyncio.TimeoutError:
-                pass
-            except Exception as e:
-                print(f"[Dashboard] Command error: {e}")
-                await asyncio.sleep(0.5)
-
     # ── main loop ───────────────────────────────────────────────────────────
 
     async def run(self):
@@ -2851,20 +2718,6 @@ class BTLive:
         # Enumerate audio devices off-thread. The settings drawer must never pay
         # for host-API enumeration on the Qt thread.
         audio_devices.prefetch()
-
-        # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
-        try:
-            from dashboard.server import DashboardServer
-            self._dashboard = DashboardServer()
-            self._dashboard.set_connect_callback(self._on_phone_connected)
-            asyncio.create_task(self._dashboard.serve())
-            # Runs for the whole lifetime, not just inside an active session
-            asyncio.create_task(self._process_dashboard_commands())
-            self._health.set_status("dashboard", "online", "Dashboard listening")
-        except Exception as e:
-            print(f"[Dashboard] Disabled: {e}")
-            self._dashboard = None
-            self._health.set_status("dashboard", "disabled", str(e)[:60])
 
         # Register platform adapter + TTS + audio + protocol manager health
         try:
@@ -2959,14 +2812,14 @@ class BTLive:
                         self._ensure_wake_detector()
                         self._awake = False
                         self.ui.set_state("SLEEPING")
-                        self.ui.write_log("SYS: BT-7274 NEURAL LINK ESTABLISHED — Standby mode active.")
+                        if not emit_startup_banner(self.ui):
+                            logging.getLogger("bt7274.session").debug("Gemini Live session ready (standby).")
                     else:
                         self._awake = True
                         self.ui.set_state("LISTENING")
-                        self.ui.write_log("SYS: BT-7274 NEURAL LINK ESTABLISHED.")
+                        if not emit_startup_banner(self.ui):
+                            logging.getLogger("bt7274.session").debug("Gemini Live session ready (listening).")
 
-                    if self._dashboard:
-                        await self._dashboard.broadcast({"type": "status", "state": "active"})
 
                     self._reconnect_event.clear()  # ignore requests from before this session
                     tg.create_task(self._watch_reconnect())
@@ -2978,8 +2831,6 @@ class BTLive:
                     tg.create_task(self._run_background_monitor())
                     tg.create_task(self._run_proactive_mode())
                     tg.create_task(self._run_sleep_watch())
-                    if self._dashboard:
-                        tg.create_task(self._relay_phone_audio())
 
                     # Morning briefing — fires once per process launch (if enabled).
                     # Skipped in wake-word mode: it comes up asleep, and a briefing
@@ -3125,8 +2976,6 @@ class BTLive:
             if not self._sleep_mode:
                 self.ui.set_state("CONNECTING")
 
-            if self._dashboard:
-                await self._dashboard.broadcast({"type": "status", "state": "sleeping"})
 
             delay = getattr(self, "_conn_backoff", 3)
             print(f"[BT-7274] Reconnecting in {delay}s...")
@@ -3153,11 +3002,6 @@ class BTLive:
                 self.ui.set_state("LISTENING")
             self.ui.write_log(f"SYS: AI ROUTER ACTIVE — {label}. Type or press hotkey to interact.")
 
-        if self._dashboard:
-            try:
-                await self._dashboard.broadcast({"type": "status", "state": "active"})
-            except Exception:
-                pass
 
         self._reconnect_event.clear()
         try:
@@ -3174,10 +3018,53 @@ class BTLive:
         finally:
             self._router_active = False
 
+_STARTUP_BANNER_LOCK = threading.Lock()
+_startup_banner_emitted = False
+
+
+def emit_startup_banner(ui, message: str = "SYS: BT-7274 NEURAL LINK ESTABLISHED.") -> bool:
+    """Emit the cold-boot neural link banner strictly once per process lifetime."""
+    global _startup_banner_emitted
+    with _STARTUP_BANNER_LOCK:
+        if _startup_banner_emitted:
+            return False
+        _startup_banner_emitted = True
+    try:
+        ui.write_log(message)
+    except Exception:
+        pass
+    return True
+
+
+def _reset_startup_banner_for_tests() -> None:
+    global _startup_banner_emitted
+    with _STARTUP_BANNER_LOCK:
+        _startup_banner_emitted = False
+
+
 # Backward-compatible alias
 BTApp = BTLive  # Live controller alias
 
 def main():
+    if "--copilot-trigger" in sys.argv:
+        from core.qol.clipboard_copilot import ClipboardCopilot
+        copilot = ClipboardCopilot()
+        res = copilot.analyze_clipboard()
+        if res.ok:
+            print(f"[{res.kind}] {res.response}")
+            return
+        print(f"Clipboard Copilot error: {res.error}", file=sys.stderr)
+        sys.exit(1)
+    if "--point-to-ask" in sys.argv and "--point-to-ask-debug" not in sys.argv:
+        from core.vision.point_to_ask import PointToAskController
+        ctrl = PointToAskController(debug=False)
+        ctrl.arm()
+        print(f"[Point-to-Ask] Armed (state={ctrl.state.value}).")
+        return
+
+    if "--point-to-ask-debug" in sys.argv:
+        print("[P2A] Debug mode enabled — launching BT-7274 with live gesture diagnostics.", flush=True)
+
     ensure_user_config_initialized()
     check_optional_integrations()
     ui = BTUI("face.png")

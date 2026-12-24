@@ -95,15 +95,6 @@ def stage_non_secret_assets(target_dir: Path):
     if face_png.exists():
         shutil.copy2(face_png, target_dir / "face.png")
 
-    # 3. Dashboard static assets
-    src_dash = ROOT_DIR / "dashboard" / "static"
-    if src_dash.exists():
-        dist_dash = target_dir / "dashboard" / "static"
-        dist_dash.mkdir(parents=True, exist_ok=True)
-        for sfile in src_dash.iterdir():
-            if sfile.is_file():
-                shutil.copy2(sfile, dist_dash / sfile.name)
-
     # 4. Memory baseline
     dist_mem = target_dir / "memory"
     dist_mem.mkdir(parents=True, exist_ok=True)
@@ -181,8 +172,6 @@ def build_with_pyinstaller() -> bool:
         "--collect-all=plugins",
         "--collect-all=memory",
         "--collect-all=google.genai",
-        "--collect-submodules=fastapi",
-        "--collect-submodules=uvicorn",
         "--hidden-import=PyQt6.QtCore",
         "--hidden-import=PyQt6.QtGui",
         "--hidden-import=PyQt6.QtWidgets",
@@ -198,6 +187,29 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.platform",
         "--hidden-import=core.platform.base",
         "--hidden-import=core.platform.windows",
+        "--hidden-import=core.platform_adapter",
+        "--hidden-import=core.undo",
+        "--hidden-import=core.undo.ledger",
+        "--hidden-import=core.context",
+        "--hidden-import=core.context.persona_router",
+        "--hidden-import=core.audio",
+        "--hidden-import=core.audio.ducking_guard",
+        "--hidden-import=core.tasks",
+        "--hidden-import=core.tasks.mission_control",
+        "--hidden-import=core.tools",
+        "--hidden-import=core.tools.schemas",
+        "--hidden-import=core.tools.router",
+        "--hidden-import=core.tools.arduino_tool",
+        "--hidden-import=core.tools.arduino_sanity",
+        "--hidden-import=core.tools.retry_loop",
+        "--hidden-import=core.vision",
+        "--hidden-import=core.vision.screen_capture",
+        "--hidden-import=core.vision.point_to_ask",
+        "--hidden-import=core.vision.selection_overlay",
+        "--hidden-import=core.qol",
+        "--hidden-import=core.qol.clipboard_copilot",
+        "--hidden-import=core.qol.cpu_boost",
+        "--hidden-import=core.qol.gaming_mode",
         "--hidden-import=core.ai_router",
         "--hidden-import=core.camera_manager",
         "--hidden-import=core.secrets_store",

@@ -1833,29 +1833,37 @@ class SysMonitorCard(QWidget):
         self.temp_row.set_value(77, "77°C")
         lay.addWidget(self.temp_row)
 
-        # UPTIME
+        # UPTIME (clean dedicated row)
         up_box = QHBoxLayout()
+        up_box.setSpacing(6)
         up_ic = MetricIcon("UPTIME")
         up_box.addWidget(up_ic)
 
-        up_right = QVBoxLayout()
-        up_right.setSpacing(0)
         u_lbl = QLabel("UPTIME")
-        u_lbl.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+        u_lbl.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
         u_lbl.setStyleSheet("color: #4a788c; background: transparent;")
-        up_right.addWidget(u_lbl)
+        up_box.addWidget(u_lbl)
+        up_box.addStretch()
 
-        self.uptime_clock = QLabel("00:29")
-        self.uptime_clock.setFont(QFont("Courier New", 12, QFont.Weight.Bold))
-        self.uptime_clock.setStyleSheet("color: #00e5ff; background: transparent;")
-        up_right.addWidget(self.uptime_clock)
-
-        self.ping_lbl = QLabel("PING  492")
-        self.ping_lbl.setFont(QFont("Courier New", 6))
-        self.ping_lbl.setStyleSheet("color: #4a788c; background: transparent;")
-        up_right.addWidget(self.ping_lbl)
-        up_box.addLayout(up_right)
+        self.uptime_clock = QLabel("00:00")
+        self.uptime_clock.setMinimumHeight(20)
+        self.uptime_clock.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.uptime_clock.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+        self.uptime_clock.setStyleSheet("color: #00e5ff; background: transparent; padding: 1px 0;")
+        up_box.addWidget(self.uptime_clock)
         lay.addLayout(up_box)
+
+        # PING / PROCS (separate non-overlapping row with tabular monospace font)
+        ping_row = QHBoxLayout()
+        ping_row.setContentsMargins(24, 0, 0, 0)
+        ping_row.setSpacing(4)
+        self.ping_lbl = QLabel("PING  --")
+        self.ping_lbl.setMinimumHeight(16)
+        self.ping_lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self.ping_lbl.setStyleSheet("color: #5a8fa8; background: transparent; padding: 1px 0;")
+        ping_row.addWidget(self.ping_lbl)
+        ping_row.addStretch()
+        lay.addLayout(ping_row)
 
         # Dynamic OS pill
         os_pill = QWidget()
@@ -3051,6 +3059,7 @@ class VisionControlsCard(QWidget):
         sb_txt = QLabel("SHOW BT")
         sb_txt.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
         sb_txt.setStyleSheet("color: #ffffff; background: transparent; border: none; letter-spacing: 0.6px;")
+        self._show_btn_txt = sb_txt
         sb_lay.addWidget(sb_txt)
         sb_lay.addStretch()
         hk_pill = QLabel("^⇧B")
@@ -3136,8 +3145,14 @@ class VisionControlsCard(QWidget):
         self._live_hud_sig.connect(self._apply_live_hud_state)
         self._apply_live_hud_state("OFF", "")
 
-    def set_busy(self, busy: bool) -> None:
+    def set_busy(self, busy: bool, label: str = "") -> None:
         self._show_btn.setEnabled(not busy)
+        if hasattr(self, "_show_btn_txt"):
+            self._show_btn_txt.setText(label if label else ("CAPTURING..." if busy else "SHOW BT"))
+
+    def set_show_bt_status(self, label: str) -> None:
+        if hasattr(self, "_show_btn_txt"):
+            self._show_btn_txt.setText(label or "SHOW BT")
 
     def _on_pilot_lock_toggle(self, checked: bool) -> None:
         self._apply_pilot_lock_label(bool(checked))
@@ -4034,10 +4049,10 @@ class WebcamPIPOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_AlwaysStackOnTop, True)
-        self.setWindowOpacity(0.92 if sys.platform == "win32" else 0.75)
+        self.setWindowOpacity(0.80)
         self.setStyleSheet(f"""
             WebcamPIPOverlay {{
-                background: rgba(4, 10, 18, 120);
+                background: rgba(4, 10, 18, 175);
                 border: 1px solid rgba(0, 229, 255, 0.55);
                 border-radius: 8px;
             }}
@@ -4160,11 +4175,93 @@ class WebcamPIPOverlay(QWidget):
         except Exception:
             pass
 
+    def _ensure_kwin_top_rule(self, x: int, y: int) -> None:
+        """On KDE Plasma 6 Wayland, pin BT_GESTURE_OVERLAY startup position at top-center, always above all windows, ~20% transparent."""
+        if sys.platform != "linux":
+            return
+        if os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
+            return
+        try:
+            import configparser
+            import shutil
+            if not shutil.which("qdbus6"):
+                return
+            cfg_p = Path.home() / ".config" / "kwinrulesrc"
+            cfg = configparser.RawConfigParser()
+            cfg.optionxform = str
+            if cfg_p.exists():
+                cfg.read(str(cfg_p), encoding="utf-8")
+            sec = "bt-7274-live-hud"
+            if not cfg.has_section("General"):
+                cfg.add_section("General")
+            rules_raw = cfg.get("General", "rules", fallback="").strip()
+            rules = [r.strip() for r in rules_raw.split(",") if r.strip()]
+            if sec not in rules:
+                rules.append(sec)
+                cfg.set("General", "rules", ",".join(rules))
+                cfg.set("General", "count", str(len(rules)))
+            if not cfg.has_section(sec):
+                cfg.add_section(sec)
+            desired = {
+                "Description": "BT-7274 Live HUD (Top-Center, Always On Top, 20% Transparent)",
+                "title": "BT_GESTURE_OVERLAY",
+                "titlematch": "1",
+                "types": "1",
+                "above": "true",
+                "aboverule": "2",
+                "position": f"{int(x)},{int(y)}",
+                "positionrule": "3",
+                "noborder": "true",
+                "noborderrule": "2",
+                "skiptaskbar": "true",
+                "skiptaskbarrule": "2",
+                "skippager": "true",
+                "skippagerrule": "2",
+                "skipswitcher": "true",
+                "skipswitcherrule": "2",
+                "acceptfocus": "false",
+                "acceptfocusrule": "2",
+                "opacityactive": "80",
+                "opacityactiverule": "2",
+                "opacityinactive": "80",
+                "opacityinactiverule": "2",
+            }
+            changed = False
+            for k, v in desired.items():
+                if cfg.get(sec, k, fallback=None) != v:
+                    cfg.set(sec, k, v)
+                    changed = True
+            if changed:
+                cfg_p.parent.mkdir(parents=True, exist_ok=True)
+                with open(cfg_p, "w", encoding="utf-8") as fh:
+                    cfg.write(fh, space_around_delimiters=False)
+                subprocess.run(
+                    ["qdbus6", "org.kde.KWin", "/KWin", "reconfigure"],
+                    capture_output=True,
+                    timeout=0.35,
+                )
+        except Exception:
+            pass
+
+    def _apply_topmost_win32(self, x: int, y: int, w: int, h: int) -> None:
+        if sys.platform != "win32" or not self.isVisible():
+            return
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            if hwnd:
+                # HWND_TOPMOST (-1), SWP_NOACTIVATE (0x0010)
+                ctypes.windll.user32.SetWindowPos(hwnd, -1, int(x), int(y), int(w), int(h), 0x0010)
+        except Exception:
+            pass
+
     def showEvent(self, event):
         super().showEvent(event)
         self._apply_capture_exclusion(force=True)
         if sys.platform == "win32":
+            geo = self.geometry()
             QTimer.singleShot(0, lambda: self._apply_capture_exclusion(force=False))
+            QTimer.singleShot(0, lambda g=geo: self._apply_topmost_win32(g.x(), g.y(), g.width(), g.height()))
 
     _LIVE_HUD_MIN_INTERVAL = 1.0 / 22.0  # Cap Live HUD repaints at ~22 FPS (20-24 FPS thermal target)
 
@@ -5898,21 +5995,7 @@ class CustomizeOverlay(QWidget):
         lay.addLayout(plg_row)
 
         lay.addSpacing(4)
-        lay.addWidget(self._lbl("REMOTE INTERFACE & DISPLAY", 8))
-        rem_btn = QPushButton("◉  TITAN REMOTE CONTROL INTERFACE")
-        rem_btn.setFixedHeight(30)
-        rem_btn.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        rem_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        rem_btn.setStyleSheet("""
-            QPushButton {
-                background: #010e1a; color: #00e5ff;
-                border: 1px solid #144460; border-radius: 4px; padding: 0 12px;
-                text-align: left;
-            }
-            QPushButton:hover { background: rgba(0, 229, 255, 0.12); border-color: #00e5ff; }
-        """)
-        rem_btn.clicked.connect(lambda: self.on_remote() if callable(self.on_remote) else None)
-        lay.addWidget(rem_btn)
+        lay.addWidget(self._lbl("DISPLAY", 8))
 
         fs_btn = QPushButton("⛶  TOGGLE FULLSCREEN HUD  [F11]")
         fs_btn.setFixedHeight(30)
@@ -7496,234 +7579,6 @@ class PluginSettingsOverlay(QWidget):
         lbl.setStyleSheet(f"color: {color}; background: transparent;")
 
 
-class RemoteKeyOverlay(QWidget):
-    """Floating overlay — QR code for instant phone pairing + manual key fallback."""
-
-    closed = pyqtSignal()
-
-    _OW, _OH = 400, 465
-
-    def __init__(self, url: str, key: str, auto_login_url: str = "",
-                 manual_url: str = "", expiry_secs: int = 600, parent=None):
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(f"""
-            RemoteKeyOverlay {{
-                background: rgba(0, 4, 12, 0.95);
-                border: 1px solid {C.BORDER_B};
-                border-radius: 14px;
-            }}
-        """)
-        self._expiry          = time.time() + expiry_secs
-        self._on_new_key      = None
-        self._auto_login_url  = auto_login_url
-        self._manual_url      = manual_url or url
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 16, 24, 16)
-        lay.setSpacing(5)
-
-        def _lbl(txt, fs=9, bold=False, color=C.PRI,
-                 align=Qt.AlignmentFlag.AlignCenter):
-            w = QLabel(txt)
-            w.setAlignment(align)
-            w.setFont(QFont("Courier New", fs,
-                            QFont.Weight.Bold if bold else QFont.Weight.Normal))
-            w.setStyleSheet(f"color: {color}; background: transparent;")
-            w.setWordWrap(True)
-            return w
-
-        lay.addWidget(_lbl("◈  REMOTE ACCESS", 12, True))
-        sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"color: {C.BORDER}; margin: 1px 0;")
-        lay.addWidget(sep)
-
-        # ── QR code ───────────────────────────────────────────────────────────
-        self._qr_label = QLabel()
-        self._qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._qr_label.setFixedSize(176, 176)
-        self._qr_label.setStyleSheet(
-            "background: white; border-radius: 10px; padding: 4px;"
-        )
-        qr_row = QHBoxLayout()
-        qr_row.addStretch()
-        qr_row.addWidget(self._qr_label)
-        qr_row.addStretch()
-        lay.addLayout(qr_row)
-
-        self._update_qr(auto_login_url)
-
-        lay.addWidget(_lbl("Scan with phone camera to connect instantly", 8, color=C.TEXT_DIM))
-
-        sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
-        sep2.setStyleSheet(f"color: {C.BORDER}; margin: 1px 0;")
-        lay.addWidget(sep2)
-
-        lay.addWidget(_lbl("Or enter manually:", 7, color=C.TEXT_DIM,
-                           align=Qt.AlignmentFlag.AlignLeft))
-
-        self._url_lbl = QLabel(self._manual_url)
-        self._url_lbl.setFont(QFont("Courier New", 8))
-        self._url_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
-        self._url_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._url_lbl.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse)
-        lay.addWidget(self._url_lbl)
-
-        self._key_lbl = QLabel(key)
-        self._key_lbl.setFont(QFont("Courier New", 28, QFont.Weight.Bold))
-        self._key_lbl.setStyleSheet(f"""
-            color: {C.ACC};
-            background: {C.PANEL2};
-            border: 1px solid {C.BORDER_B};
-            border-radius: 8px;
-            padding: 6px 4px;
-            letter-spacing: 10px;
-        """)
-        self._key_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self._key_lbl)
-
-        self._timer_lbl = QLabel()
-        self._timer_lbl.setFont(QFont("Courier New", 8))
-        self._timer_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
-        self._timer_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self._timer_lbl)
-
-        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
-        new_btn = QPushButton("NEW KEY")
-        new_btn.setFixedHeight(32)
-        new_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        new_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {C.PANEL}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 5px;
-            }}
-            QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
-        """)
-        new_btn.clicked.connect(self._refresh_key)
-        btn_row.addWidget(new_btn)
-
-        close_btn = QPushButton("DISMISS")
-        close_btn.setFixedHeight(32)
-        close_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 5px;
-            }}
-            QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
-        """)
-        close_btn.clicked.connect(self._do_close)
-        btn_row.addWidget(close_btn)
-        lay.addLayout(btn_row)
-
-        self._ctimer = QTimer(self)
-        self._ctimer.timeout.connect(self._tick)
-        self._ctimer.start(1000)
-        self._tick()
-
-    def set_new_key_callback(self, fn) -> None:
-        self._on_new_key = fn
-
-    def _update_qr(self, url: str) -> None:
-        if not url:
-            self._qr_label.setText("—")
-            return
-        try:
-            import qrcode as _qrmod
-            from io import BytesIO
-            qr = _qrmod.QRCode(
-                box_size=5, border=2,
-                error_correction=_qrmod.constants.ERROR_CORRECT_M,
-            )
-            qr.add_data(url)
-            qr.make(fit=True)
-            img = qr.make_image(fill_color="black", back_color="white")
-            buf = BytesIO()
-            img.save(buf, format="PNG")
-            px = QPixmap()
-            px.loadFromData(buf.getvalue())
-            self._qr_label.setPixmap(
-                px.scaled(170, 170,
-                          Qt.AspectRatioMode.KeepAspectRatio,
-                          Qt.TransformationMode.SmoothTransformation)
-            )
-        except ImportError:
-            self._qr_label.setText("pip install\nqrcode[pil]")
-            self._qr_label.setFont(QFont("Courier New", 8))
-            self._qr_label.setStyleSheet(
-                "color: #888; background: white; border-radius: 10px; padding: 4px;"
-            )
-        except Exception:
-            self._qr_label.setText(url[:28])
-            self._qr_label.setFont(QFont("Courier New", 7))
-            self._qr_label.setStyleSheet(
-                f"color: {C.PRI}; background: white; border-radius: 10px; padding: 4px;"
-            )
-
-    def _tick(self):
-        remaining = max(0, int(self._expiry - time.time()))
-        m, s = divmod(remaining, 60)
-        self._timer_lbl.setText(f"Key expires in  {m:02d}:{s:02d}")
-        if remaining == 0:
-            self._do_close()
-
-    def mark_connected(self) -> None:
-        """Call from any thread when a phone successfully connects."""
-        self._ctimer.stop()
-        self._key_lbl.setText("CONNECTED")
-        self._key_lbl.setStyleSheet(f"""
-            color: {C.GREEN};
-            background: rgba(34,197,94,0.08);
-            border: 2px solid rgba(34,197,94,0.4);
-            border-radius: 8px;
-            padding: 6px 4px;
-            letter-spacing: 4px;
-        """)
-        self._qr_label.setText("✓")
-        self._qr_label.setFont(QFont("Courier New", 54, QFont.Weight.Bold))
-        self._qr_label.setStyleSheet(
-            "color: #00ff88; background: #001a0d; border-radius: 10px;"
-        )
-        self._timer_lbl.setText("Phone connected — BT-7274 ready")
-        self._timer_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
-
-    def _refresh_key(self):
-        if self._on_new_key:
-            result = self._on_new_key()
-            if result:
-                url    = result[0]
-                key    = result[1]
-                auto   = result[2] if len(result) >= 3 else ""
-                manual = result[3] if len(result) >= 4 else url
-                self._manual_url     = manual or url
-                self._url_lbl.setText(self._manual_url)
-                self._key_lbl.setText(key)
-                self._auto_login_url = auto
-                self._update_qr(auto or url)
-                self._expiry = time.time() + 600
-                self._key_lbl.setStyleSheet(f"""
-                    color: {C.ACC};
-                    background: {C.PANEL2};
-                    border: 1px solid {C.BORDER_B};
-                    border-radius: 8px;
-                    padding: 6px 4px;
-                    letter-spacing: 10px;
-                """)
-                self._timer_lbl.setStyleSheet(
-                    f"color: {C.TEXT_MED}; background: transparent;"
-                )
-                self._ctimer.start(1000)
-                self._tick()
-
-    def _do_close(self):
-        self._ctimer.stop()
-        self.hide()
-        self.closed.emit()
-
-
 class FullscreenNewsModal(QWidget):
     """
     Stunning Fullscreen BT Holographic Intelligence Overlay.
@@ -8264,6 +8119,10 @@ class MainWindow(QMainWindow):
     _external_hide_sig  = pyqtSignal()                  # thread-safe HUD hide for capture/typing
     _external_restore_sig = pyqtSignal()                # thread-safe HUD restore after capture/abort
     _status_toast_sig   = pyqtSignal(str)               # thread-safe non-blocking HUD toast
+    _p2a_state_sig      = pyqtSignal(object, object)    # (PointToAskState, CropRect|None) -> main thread
+    _p2a_vision_sig     = pyqtSignal(bytes, str)        # (jpeg_bytes, mime) -> main thread
+    _p2a_hide_sig       = pyqtSignal()                  # hide overlay safely on main thread
+    _p2a_flash_sig      = pyqtSignal()                  # flash border fade safely on main thread
     _vision_fallback_sig = pyqtSignal(str, object, str, object)  # (cur_model, alt_cfg, retry_text, retry_images)
     _cap_hide_sig       = pyqtSignal(object)            # (threading.Event) hide windows for Win32 fallback capture
     _cap_restore_sig    = pyqtSignal()                  # restore windows after Win32 fallback capture
@@ -8299,7 +8158,6 @@ class MainWindow(QMainWindow):
 
         self.on_text_command   = None
         self.on_rich_command   = None   # callable: (payload: dict) -> None (text + context + image)
-        self.on_remote_clicked = None   # callable: () -> (url, key) | None
         self.on_interrupt      = None   # callable: () -> None — stop BT mid-speech
         self.on_voice_change   = None   # callable: () -> None — rebuild session with new voice
         self.on_audio_device_change = None  # callable: () -> None — reopen audio streams
@@ -8340,7 +8198,6 @@ class MainWindow(QMainWindow):
         self.toggle_sleep_mode = None   # callable: () -> bool
         self._muted            = False
         self._current_file: str | None = None
-        self._remote_overlay: RemoteKeyOverlay | None = None
         self._customize_overlay: CustomizeOverlay | None = None
 
         central = QWidget()
@@ -8568,6 +8425,13 @@ class MainWindow(QMainWindow):
         self._external_restore_sig.connect(self._summon_hud)
         self._status_toast_sig.connect(lambda m: self.hud.show_gesture_feedback(m))
         self._vision_fallback_sig.connect(self._on_vision_fallback)
+        self._p2a_state_sig.connect(self._on_p2a_state_ui)
+        self._p2a_vision_sig.connect(self._on_p2a_vision_ui)
+        self._p2a_hide_sig.connect(self._on_p2a_hide_ui)
+        self._p2a_flash_sig.connect(self._on_p2a_flash_ui)
+        self._p2a_overlay = None
+        self._p2a_geo = None
+        self._p2a_dpr = 1.0
         self._wda_applied = False
 
         self._kill_shortcut = None
@@ -8946,13 +8810,6 @@ class MainWindow(QMainWindow):
                 (cw.height() - oh) // 2,
                 ow, oh,
             )
-        if self._remote_overlay and self._remote_overlay.isVisible():
-            ow, oh = RemoteKeyOverlay._OW, RemoteKeyOverlay._OH
-            self._remote_overlay.setGeometry(
-                (cw.width()  - ow) // 2,
-                (cw.height() - oh) // 2,
-                ow, oh,
-            )
         if self._customize_overlay and self._customize_overlay.isVisible():
             ow = min(CustomizeOverlay._OW, cw.width() - 16)
             oh = min(CustomizeOverlay._OH, cw.height() - 16)
@@ -8986,6 +8843,7 @@ class MainWindow(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         self._apply_capture_exclusion(force=True)
+        self._sync_pip_opacity()
         if hasattr(self, "media_player"):
             self.media_player.start_polling()
         if sys.platform == "win32":
@@ -8993,16 +8851,29 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == event.Type.WindowStateChange and hasattr(self, "media_player"):
-            if self.isMinimized():
-                self.media_player.stop_polling()
-            elif self.isVisible():
-                self.media_player.start_polling()
+        if event.type() == event.Type.WindowStateChange:
+            self._sync_pip_opacity()
+            if hasattr(self, "media_player"):
+                if self.isMinimized():
+                    self.media_player.stop_polling()
+                elif self.isVisible():
+                    self.media_player.start_polling()
 
     def hideEvent(self, event):
         if hasattr(self, "media_player"):
             self.media_player.stop_polling()
         super().hideEvent(event)
+        self._sync_pip_opacity()
+
+    def _sync_pip_opacity(self) -> None:
+        """Keep Live HUD 20% transparent (0.80) when BT window is hidden/minimized, crisper (0.92) when open."""
+        if not hasattr(self, "_pip_overlay"):
+            return
+        try:
+            bt_open = bool(self.isVisible() and not self.isMinimized())
+            self._pip_overlay.setWindowOpacity(0.92 if bt_open else 0.80)
+        except Exception:
+            pass
 
     def closeEvent(self, event):
         self._force_quit = True
@@ -9027,7 +8898,7 @@ class MainWindow(QMainWindow):
                 self.hud._tmr.stop()
             except Exception:
                 pass
-        for ov_attr in ("_overlay", "_confirm_overlay", "_remote_overlay", "_customize_overlay"):
+        for ov_attr in ("_overlay", "_confirm_overlay", "_customize_overlay"):
             ov = getattr(self, ov_attr, None)
             if ov is not None:
                 try:
@@ -9218,12 +9089,49 @@ class MainWindow(QMainWindow):
 
 
     def _build_header(self) -> QWidget:
-        w = QWidget()
-        w.setFixedHeight(48)
+        class _DraggableHeader(QWidget):
+            def __init__(self, host_window, parent=None):
+                super().__init__(parent)
+                self._host = host_window
+
+            def mousePressEvent(self, event):
+                if event.button() == Qt.MouseButton.LeftButton and not self._host.isMaximized() and not self._host.isFullScreen():
+                    wh = self._host.windowHandle()
+                    if wh is not None and hasattr(wh, "startSystemMove"):
+                        try:
+                            if wh.startSystemMove():
+                                event.accept()
+                                return
+                        except Exception:
+                            pass
+                    if sys.platform == "win32":
+                        try:
+                            import ctypes
+                            hwnd = int(self._host.winId())
+                            ctypes.windll.user32.ReleaseCapture()
+                            ctypes.windll.user32.SendMessageW(hwnd, 0x00A1, 2, 0)  # WM_NCLBUTTONDOWN, HTCAPTION
+                            event.accept()
+                            return
+                        except Exception:
+                            pass
+                super().mousePressEvent(event)
+
+            def mouseDoubleClickEvent(self, event):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    if self._host.isMaximized():
+                        self._host.showNormal()
+                    else:
+                        self._host.showMaximized()
+                    event.accept()
+                    return
+                super().mouseDoubleClickEvent(event)
+
+        w = _DraggableHeader(self)
+        w.setFixedHeight(50)
         w.setStyleSheet("background: #010810; border-bottom: 1px solid #0c2434;")
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(12, 0, 12, 0)
-        lay.setSpacing(10)
+        lay.setContentsMargins(10, 0, 12, 0)
+        lay.setSpacing(6)
 
         # 1. Clean Focus / Normal Mode Toggle
         self._prot_btn = QPushButton("●  NORMAL MODE")
@@ -9268,7 +9176,8 @@ class MainWindow(QMainWindow):
             "• Fist -> Reopen Hand: Show Desktop (Win+D)\n"
             "• Hold Fist (1.8s): Turn Gestures Off\n"
             "• Thumbs Up: Play / Pause Media\n"
-            "• Pinky / 4-Fingers: Switch Tabs (Ctrl+Tab)\n"
+            "• 4-Fingers: Switch Windows (Alt+Tab)\n"
+            "• Pinky Only: Switch Tabs (Ctrl+Tab)\n"
             "• 2-Finger Move: Vertical Mouse Scroll Up / Down\n"
             "• 1-Finger Index: Smooth Pointer Control\n"
             "• Pinch: Click / Drag\n"
@@ -9370,14 +9279,17 @@ class MainWindow(QMainWindow):
         self._title_lbl.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
         self._title_lbl.setStyleSheet("color: #ffffff; background: transparent; letter-spacing: 2px;")
         self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         mid.addWidget(self._title_lbl)
 
         self._sub_lbl = QLabel("VANGUARD-CLASS TITAN // NEURAL LINK")
         self._sub_lbl.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-        self._sub_lbl.setStyleSheet("color: #ffaa00; background: transparent; letter-spacing: 1px;")
+        self._sub_lbl.setMinimumWidth(230)
+        self._sub_lbl.setStyleSheet("color: #ffaa00; background: transparent; letter-spacing: 0.6px;")
         self._sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._sub_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         mid.addWidget(self._sub_lbl)
-        lay.addLayout(mid)
+        lay.addLayout(mid, stretch=1)
 
         lay.addStretch()
 
@@ -9771,14 +9683,6 @@ class MainWindow(QMainWindow):
                           f"border-bottom: 1px solid {C.BORDER}; padding-bottom: 4px;")
         lay.addWidget(hdr)
 
-        remote_btn = QPushButton("◉  REMOTE CONTROL")
-        remote_btn.setFixedHeight(30)
-        remote_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        remote_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        remote_btn.setStyleSheet(_BTN_STYLE_PRI)
-        remote_btn.clicked.connect(self._open_remote)
-        lay.addWidget(remote_btn)
-
         fs_btn = QPushButton("⛶  FULLSCREEN  [F11]")
         fs_btn.setFixedHeight(26)
         fs_btn.setFont(QFont("Courier New", 7))
@@ -9961,6 +9865,53 @@ class MainWindow(QMainWindow):
                 """)
                 self._customize_overlay._gesture_chk.blockSignals(False)
 
+    def _on_p2a_state_ui(self, st, rect) -> None:
+        ov = getattr(self, "_p2a_overlay", None)
+        if ov is None:
+            return
+        geo = getattr(self, "_p2a_geo", None)
+        dpr = max(float(getattr(self, "_p2a_dpr", 1.0) or 1.0), 0.5)
+        try:
+            if st.value in ("ANCHORED", "RESIZING"):
+                ov.set_gesture_mode(True)
+                if not ov.isVisible():
+                    ov.show()
+                    ov.raise_()
+                if rect is not None and geo is not None:
+                    lx = int(round((rect.x - geo.x() * dpr) / dpr))
+                    ly = int(round((rect.y - geo.y() * dpr) / dpr))
+                    lw = int(round(rect.width / dpr))
+                    lh = int(round(rect.height / dpr))
+                    ov.set_live_rect(lx, ly, lw, lh)
+                else:
+                    ov.clear_rect()
+            elif st.value == "IDLE":
+                ov.clear_rect()
+                ov.hide()
+        except Exception as exc:
+            print(f"[P2A] BLOCKED_BY=overlay_state_err: {exc}", file=sys.stderr, flush=True)
+
+    def _on_p2a_vision_ui(self, raw_bytes: bytes, mime: str) -> None:
+        if not raw_bytes:
+            self._log.append_log("WRN: Point-to-Ask capture failed — no desktop region captured.")
+            return
+        self._send_screen_crop_image(
+            bytes(raw_bytes),
+            mime or "image/jpeg",
+            "Explain what is inside this selected screen region concisely and highlight any errors.",
+            label="POINT-TO-ASK",
+        )
+
+    def _on_p2a_hide_ui(self) -> None:
+        ov = getattr(self, "_p2a_overlay", None)
+        if ov is not None:
+            ov.hide()
+
+    def _on_p2a_flash_ui(self) -> None:
+        ov = getattr(self, "_p2a_overlay", None)
+        if ov is not None:
+            ov.flash_capture_complete()
+
     def _toggle_gestures(self, checked: bool = None):
         if checked is None:
             is_active = bool(self._gesture_tracker and self._gesture_tracker.is_running)
@@ -9997,6 +9948,63 @@ class MainWindow(QMainWindow):
             self._gesture_preview_dismissed = False
             self._update_gesture_btn_ui(False, label_override="STARTING...")
 
+            # Wire live Point-to-Ask controller + crisp click-through HUD overlay
+            # All UI updates marshal strictly via real PyQt6 signals (safe from camera thread & Wayland).
+            _p2a_ctrl = None
+            try:
+                from core.vision.point_to_ask import MonitorBounds, PointToAskController
+                from core.vision.selection_overlay import SelectionOverlay
+
+                scr = QApplication.primaryScreen()
+                geo = scr.geometry() if scr is not None else None
+                dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
+                self._p2a_geo = geo
+                self._p2a_dpr = dpr
+                if geo is not None:
+                    mon = MonitorBounds(
+                        left=int(round(geo.x() * dpr)),
+                        top=int(round(geo.y() * dpr)),
+                        width=int(round(geo.width() * dpr)),
+                        height=int(round(geo.height() * dpr)),
+                    )
+                else:
+                    mon = MonitorBounds(0, 0, 1920, 1080)
+
+                if getattr(self, "_p2a_overlay", None) is None:
+                    self._p2a_overlay = SelectionOverlay(
+                        gesture_click_through=True,
+                        enable_outer_dim=True,
+                    )
+                ov = self._p2a_overlay
+                if geo is not None:
+                    ov.setGeometry(geo)
+
+                def _on_p2a_vision(ctx, _rect):
+                    import base64 as _b64
+                    if ctx.image_b64:
+                        raw = _b64.b64decode(ctx.image_b64)
+                        self._p2a_vision_sig.emit(raw, ctx.image_mime or "image/jpeg")
+                    self._p2a_flash_sig.emit()
+                    return "dispatched"
+
+                _p2a_ctrl = PointToAskController(
+                    monitor=mon,
+                    dpr=dpr,
+                    flip_x=False,  # GestureTracker already mirrors frame once via cv2.flip(frame, 1)
+                    margin=0.06,
+                    debug="--point-to-ask-debug" in sys.argv,
+                    overlay_hide_fn=lambda: (self._p2a_hide_sig.emit(), self._external_hide_sig.emit()),
+                    overlay_restore_fn=lambda: self._external_restore_sig.emit(),
+                    vision_dispatch_fn=_on_p2a_vision,
+                    on_state_change=lambda st, rect: self._p2a_state_sig.emit(st, rect),
+                    self_hwnd=int(self.winId()) if sys.platform == "win32" else None,
+                )
+            except Exception as _p2a_exc:
+                import traceback as _tb
+                print(f"[P2A] BLOCKED_BY=init_error: {_p2a_exc}", file=sys.stderr, flush=True)
+                _tb.print_exc(file=sys.stderr)
+                _p2a_ctrl = None
+
             try:
                 gt = _GT(
                     camera_index=cam_idx,
@@ -10010,6 +10018,7 @@ class MainWindow(QMainWindow):
                     on_disable=lambda _g=cur_gen: self._disable_gestures_sig.emit() if _g == self._gesture_gen else None,
                     on_state=lambda st, det, _g=cur_gen: self._gesture_state_sig.emit(st, det, _g),
                     pilot_lock=bool(getattr(self, "_pilot_lock_enabled", True)),
+                    point_to_ask=_p2a_ctrl,
                 )
                 self._gesture_tracker = gt
                 if hasattr(self, "_current_gesture_profile"):
@@ -10085,6 +10094,11 @@ class MainWindow(QMainWindow):
             x = max(0, ((cw.width() if cw else 1920) - pw) // 2)
             y = 58
         self._pip_overlay.setGeometry(x, y, pw, ph)
+        if hasattr(self._pip_overlay, "_ensure_kwin_top_rule"):
+            self._pip_overlay._ensure_kwin_top_rule(x, y)
+        if hasattr(self._pip_overlay, "_apply_topmost_win32"):
+            self._pip_overlay._apply_topmost_win32(x, y, pw, ph)
+        self._sync_pip_opacity()
 
     def _toggle_webcam_pip(self, enable: bool = None) -> bool:
         """Open/close mirrored Live Camera HUD backed by the Shared Camera Hub ('live_hud')."""
@@ -11162,39 +11176,6 @@ class MainWindow(QMainWindow):
             )
             threading.Thread(target=self.on_text_command, args=(msg,), daemon=True).start()
 
-    def notify_phone_connected(self) -> None:
-        if self._remote_overlay and self._remote_overlay.isVisible():
-            self._remote_overlay.mark_connected()
-
-    def _open_remote(self):
-        if not self.on_remote_clicked:
-            self._log.append_log("SYS: Dashboard not running — remote unavailable.")
-            return
-        result = self.on_remote_clicked()
-        if not result:
-            self._log.append_log("SYS: Could not generate remote key.")
-            return
-        url    = result[0]
-        key    = result[1]
-        auto   = result[2] if len(result) >= 3 else ""
-        manual = result[3] if len(result) >= 4 else url
-        if self._remote_overlay:
-            self._remote_overlay._do_close()
-        cw  = self.centralWidget()
-        ow, oh = RemoteKeyOverlay._OW, RemoteKeyOverlay._OH
-        ov  = RemoteKeyOverlay(url, key, auto_login_url=auto, manual_url=manual,
-                               expiry_secs=600, parent=cw)
-        ov.set_new_key_callback(self.on_remote_clicked)
-        ov.setGeometry(
-            (cw.width()  - ow) // 2,
-            (cw.height() - oh) // 2,
-            ow, oh,
-        )
-        ov.closed.connect(lambda: setattr(self, '_remote_overlay', None))
-        ov.show()
-        self._remote_overlay = ov
-        self._log.append_log(f"SYS: Remote key generated — manual: {manual or url}")
-
     # ── Auto-start ──────────────────────────────────────────────────────────────
 
     def _check_autostart(self) -> bool:
@@ -11547,7 +11528,6 @@ class MainWindow(QMainWindow):
         ov.on_memory = self._open_memory_panel
         ov.on_plugins = self._open_plugin_manager
         ov.on_plugin_settings = self._open_plugin_settings
-        ov.on_remote = self._open_remote
         ov.on_fullscreen = self._toggle_fullscreen
         ov.on_shortcut = self._create_desktop_shortcut
         ov.on_autostart = self._toggle_autostart
@@ -11939,72 +11919,97 @@ class MainWindow(QMainWindow):
         self._trigger_show_bt()
 
     def _trigger_show_bt(self) -> None:
+        """Instant screen capture & Gemini 3 Flash Vision dispatch (self-excluded, zero stale cache)."""
         if getattr(self, "_show_bt_inflight", False):
             return
         self._show_bt_inflight = True
         if hasattr(self, "vision_card"):
-            self.vision_card.set_busy(True)
+            self.vision_card.set_busy(True, "CAPTURING...")
 
-        def _snap():
+        def _hide_self() -> None:
+            try:
+                self._external_hide_sig.emit()
+            except Exception:
+                pass
+
+        def _restore_self() -> None:
+            try:
+                self._external_restore_sig.emit()
+            except Exception:
+                pass
+
+        def _snap_and_analyze() -> None:
+            import base64 as _b64
             jpg_bytes = None
             err = ""
             try:
-                from core.camera_manager import get_camera_manager
-                # Strictly IRL webcam via Shared Camera Hub (un-mirrored, cold-open warm-up 4 frames, NO screen fallback)
-                frame, err = get_camera_manager().capture_snapshot(
-                    consumer_name="show_bt",
-                    warmup_frames=4,
-                    timeout=4.5,
+                from core.vision.screen_capture import capture_active_screen
+                hwnd = int(self.winId()) if sys.platform == "win32" else None
+                ctx = capture_active_screen(
+                    include_clipboard=True,
+                    self_hwnd=hwnd,
+                    hide_fn=_hide_self if sys.platform != "win32" else None,
+                    restore_fn=_restore_self if sys.platform != "win32" else None,
                 )
-                if frame is not None:
-                    import cv2
-                    # Cap max width at 1280px while preserving natural un-mirrored orientation for readable text
-                    h, w = frame.shape[:2]
-                    if w > 1280:
-                        scale = 1280.0 / float(w)
-                        frame = cv2.resize(frame, (1280, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
-                    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-                    if ok:
-                        jpg_bytes = bytes(buf)
-                    else:
-                        err = "Camera unavailable — could not encode webcam frame."
-                elif not err:
-                    err = "Camera unavailable — could not capture webcam frame."
+                if ctx.image_b64:
+                    jpg_bytes = _b64.b64decode(ctx.image_b64)
+                    if hasattr(self, "vision_card"):
+                        QTimer.singleShot(0, self, lambda: self.vision_card.set_show_bt_status("ANALYZING..."))
+                    self._show_bt_sig.emit(jpg_bytes, "")
+                else:
+                    err = "; ".join(ctx.warnings) or "No visual frame captured."
+                    self._show_bt_sig.emit(None, err)
             except Exception as exc:
-                err = f"Camera unavailable — could not capture webcam frame ({exc})."
-            self._show_bt_sig.emit(jpg_bytes, err)
+                self._show_bt_sig.emit(None, f"Screen capture failed: {exc}")
 
-        threading.Thread(target=_snap, name="bt-show-bt-snap", daemon=True).start()
+        threading.Thread(target=_snap_and_analyze, name="bt-show-bt-instant", daemon=True).start()
 
     def _on_show_bt_captured(self, jpg_bytes, err: str) -> None:
-        self._show_bt_inflight = False
-        if hasattr(self, "vision_card"):
-            self.vision_card.set_busy(False)
         if not jpg_bytes:
-            self._log.append_log(f"WRN: Camera unavailable — could not capture webcam frame. ({err or 'no frame'})")
+            self._show_bt_inflight = False
+            if hasattr(self, "vision_card"):
+                self.vision_card.set_busy(False, "SHOW BT")
+            self._log.append_log(f"WRN: SHOW BT capture unavailable ({err or 'no frame'}).")
             return
-
         if not self.isVisible():
             self._summon_hud()
-        if getattr(self, "_show_bt_overlay", None) is not None:
-            try:
-                self._show_bt_overlay.hide()
-                self._show_bt_overlay.deleteLater()
-            except Exception:
-                pass
-            self._show_bt_overlay = None
+        prompt = "Analyze what is currently visible on my screen concisely and highlight any errors or key items."
+        self._send_screen_crop_image(bytes(jpg_bytes), "image/jpeg", prompt, label="SHOW BT")
+        self._show_bt_inflight = False
+        if hasattr(self, "vision_card"):
+            self.vision_card.set_busy(False, "SHOW BT")
 
-        cw = self.centralWidget()
-        if cw is None:
+    def _send_screen_crop_image(self, jpg_bytes: bytes, mime: str, prompt: str, *, label: str = "POINT-TO-ASK") -> None:
+        """Strictly dispatch desktop SCREEN CAPTURE bytes (never tagged as webcam)."""
+        if not jpg_bytes:
+            self._log.append_log(f"WRN: {label} aborted — no desktop screen crop captured.")
             return
-        ov = ShowBTPreviewDialog(bytes(jpg_bytes), parent=cw)
-        ov.move(max(0, (cw.width() - ov.width()) // 2), max(0, (cw.height() - ov.height()) // 2))
-        ov.send_requested.connect(self._send_show_bt_image)
-        ov.cancelled.connect(lambda: setattr(self, "_show_bt_overlay", None))
-        ov.show()
-        ov.raise_()
-        ov.focus_input()
-        self._show_bt_overlay = ov
+        self._log.append_log(f"YOU [{label}]: {prompt}")
+        if self.on_rich_command:
+            payload = {
+                "text": prompt,
+                "image_bytes": jpg_bytes,
+                "image_mime": mime or "image/jpeg",
+                "source": "screen",
+            }
+            threading.Thread(target=self.on_rich_command, args=(payload,), daemon=True).start()
+            return
+        def _fallback():
+            try:
+                from core.ai_router import AIRouter
+                from memory.config_manager import DEFAULT_GEMINI_MODEL, get_gemini_key
+                g_key = get_gemini_key()
+                if not g_key:
+                    self._log_sig.emit(f"WRN: Configure a Gemini API key to analyze {label} images.")
+                    return
+                r = AIRouter(config_override={"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "api_key": g_key})
+                reply = r.generate_text(f"[IMAGE SOURCE: SCREEN CAPTURE]\n\n{prompt}", images=[(jpg_bytes, mime or "image/jpeg")])
+                if reply:
+                    self._log_sig.emit(f"{self._assistant_name}: {reply}")
+            except Exception as exc:
+                self._log_sig.emit(f"ERR: {label} failed — {exc}")
+
+        threading.Thread(target=_fallback, name="bt-p2a-screen-send", daemon=True).start()
 
     def _send_show_bt_image(self, jpg_bytes: bytes, mime: str, prompt: str) -> None:
         self._show_bt_overlay = None
@@ -12763,14 +12768,6 @@ class BTUI:
             self._win._log.end_stream(stream_id=stream_id)
         except Exception:
             pass
-
-    @property
-    def on_remote_clicked(self):
-        return self._win.on_remote_clicked
-
-    @on_remote_clicked.setter
-    def on_remote_clicked(self, cb):
-        self._win.on_remote_clicked = cb
 
     @property
     def on_interrupt(self):

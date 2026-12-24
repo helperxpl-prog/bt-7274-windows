@@ -9,7 +9,7 @@ Gestures:
 1. Closed Fist -> Reopen Hand Fully: Show Desktop (Win+D).
 2. Closed Fist (held 1.8s): Disable gesture tracking.
 3. Thumbs Up (held 0.45s): Play / Pause media (YouTube / system via MPRIS + key K).
-4. 4 Fingers Extended (Thumb Folded): Switch tabs (Ctrl+Tab).
+4. 4 Fingers Extended (Thumb Folded): Switch windows (Alt+Tab).
 5. Pinky Only Extended (held 0.25s): Switch tabs (Ctrl+Tab).
 6. Open Palm (held 0.40s): Left click.
 7. 2 Fingers Extended (Peace Sign): Vertical mouse scroll (up/down).
@@ -146,6 +146,219 @@ def _find_model_path() -> Optional[str]:
     return None
 
 
+# ── Unified 3-Way Gesture Separation Config (single source of truth) ─────────
+# Separates POINT_TO_ASK (3-finger pinch), SCROLL (index+middle extended, thumb away),
+# and NORMAL_SELECT (1-finger pinch, middle free) with zero overlapping regions.
+THREE_WAY_GESTURE_CONFIG: dict[str, float] = {
+    "min_palm": 0.03,
+    # POINT_TO_ASK (3-finger pinch) — realistic MediaPipe 2D webcam enter thresholds
+    "p2a_d_ti_enter": 0.55,
+    "p2a_d_tm_enter": 0.58,
+    "p2a_d_im_enter": 0.52,
+    "p2a_index_ext_min": 0.85,
+    "p2a_middle_ext_min": 0.85,
+    # POINT_TO_ASK — hold hysteresis (~1.30x enter)
+    "p2a_d_ti_hold": 0.72,
+    "p2a_d_tm_hold": 0.75,
+    "p2a_d_im_hold": 0.68,
+    # Ring & pinky curl (rotation-safe, tilt-tolerant)
+    "curl_ratio": 1.25,
+    "curl_ring_mcp": 1.05,
+    "curl_pinky_mcp": 1.00,
+    "curl_hold_ratio": 1.35,
+    "curl_hold_ring_mcp": 1.15,
+    "curl_hold_pinky_mcp": 1.10,
+    # SCROLL (index + middle straight, thumb clearly away, ring + pinky closed)
+    "scroll_index_ext_min": 1.40,
+    "scroll_middle_ext_min": 1.40,
+    "scroll_d_ti_min": 0.65,
+    "scroll_d_tm_min": 0.68,
+    # NORMAL_SELECT (1-finger pinch, middle clearly free/away)
+    "select_d_ti_max": 0.42,
+    "select_d_tm_free": 0.65,
+    "select_d_im_free": 0.58,
+    "select_middle_ext_free": 1.40,
+    # Post-release lockout (ms)
+    "exit_cooldown_ms": 400.0,
+}
+
+
+def explain_p2a_reject(
+    features: dict[str, object],
+    *,
+    holding_p2a: bool = False,
+    cfg: dict[str, float] = THREE_WAY_GESTURE_CONFIG,
+) -> list[str]:
+    """Return exact failing check name(s) for `POINT_TO_ASK` (used by `--point-to-ask-debug`)."""
+    if not features.get("valid"):
+        palm = float(features.get("palm", 0.0) or 0.0)
+        return [f"palm={palm:.3f}<{cfg['min_palm']:.2f}"]
+    fails: list[str] = []
+    d_ti = float(features["d_ti"])
+    d_tm = float(features["d_tm"])
+    d_im = float(features["d_im"])
+    idx_ext = float(features["index_ext"])
+    mid_ext = float(features["middle_ext"])
+    rng = bool(features["ring_closed_hold"] if holding_p2a else features["ring_closed"])
+    pnk = bool(features["pinky_closed_hold"] if holding_p2a else features["pinky_closed"])
+    ti_lim = cfg["p2a_d_ti_hold"] if holding_p2a else cfg["p2a_d_ti_enter"]
+    tm_lim = cfg["p2a_d_tm_hold"] if holding_p2a else cfg["p2a_d_tm_enter"]
+    im_lim = cfg["p2a_d_im_hold"] if holding_p2a else cfg["p2a_d_im_enter"]
+    if d_ti >= ti_lim:
+        fails.append(f"d_ti={d_ti:.2f}>={ti_lim:.2f}")
+    if d_tm >= tm_lim:
+        fails.append(f"d_tm={d_tm:.2f}>={tm_lim:.2f}")
+    if d_im >= im_lim:
+        fails.append(f"d_im={d_im:.2f}>={im_lim:.2f}")
+    if idx_ext < cfg["p2a_index_ext_min"]:
+        fails.append(f"index_ext={idx_ext:.2f}<{cfg['p2a_index_ext_min']:.2f}")
+    if mid_ext < cfg["p2a_middle_ext_min"]:
+        fails.append(f"middle_ext={mid_ext:.2f}<{cfg['p2a_middle_ext_min']:.2f}")
+    if not rng:
+        fails.append("ring_closed=False")
+    if not pnk:
+        fails.append("pinky_closed=False")
+    return fails
+
+
+def _pt_px(lm, frame_w: int = 1, frame_h: int = 1) -> tuple[float, float]:
+    """Convert normalized MediaPipe landmark to aspect-corrected pixel coordinates."""
+    if isinstance(lm, (tuple, list)):
+        x, y = float(lm[0]), float(lm[1])
+    elif isinstance(lm, dict):
+        x, y = float(lm["x"]), float(lm["y"])
+    else:
+        x, y = float(lm.x), float(lm.y)
+    return (x * float(max(frame_w, 1)), y * float(max(frame_h, 1)))
+
+
+def extract_gesture_features(
+    landmarks,
+    frame_w: int = 1,
+    frame_h: int = 1,
+    cfg: dict[str, float] = THREE_WAY_GESTURE_CONFIG,
+) -> dict[str, object]:
+    """Compute ONE aspect-corrected pixel-space feature vector shared across P2A, SCROLL, and NORMAL_SELECT."""
+    if landmarks is None or len(landmarks) < 21:
+        return {"valid": False, "palm": 0.0, "palm_px": 0.0}
+
+    fw = int(max(frame_w, 1))
+    fh = int(max(frame_h, 1))
+    p0 = _pt_px(landmarks[0], fw, fh)
+    p4 = _pt_px(landmarks[4], fw, fh)
+    p8 = _pt_px(landmarks[8], fw, fh)
+    p9 = _pt_px(landmarks[9], fw, fh)
+    p12 = _pt_px(landmarks[12], fw, fh)
+    p13 = _pt_px(landmarks[13], fw, fh)
+    p14 = _pt_px(landmarks[14], fw, fh)
+    p16 = _pt_px(landmarks[16], fw, fh)
+    p17 = _pt_px(landmarks[17], fw, fh)
+    p18 = _pt_px(landmarks[18], fw, fh)
+    p20 = _pt_px(landmarks[20], fw, fh)
+
+    n0 = _pt_px(landmarks[0], 1, 1)
+    n9 = _pt_px(landmarks[9], 1, 1)
+    palm_norm = math.hypot(n0[0] - n9[0], n0[1] - n9[1])
+    palm_px = math.hypot(p0[0] - p9[0], p0[1] - p9[1])
+    if palm_norm < float(cfg["min_palm"]) or (fw > 1 and fh > 1 and palm_px < 12.0) or palm_px <= 1e-6:
+        return {"valid": False, "palm": palm_norm, "palm_px": palm_px}
+
+    d_ti = math.hypot(p4[0] - p8[0], p4[1] - p8[1]) / palm_px
+    d_tm = math.hypot(p4[0] - p12[0], p4[1] - p12[1]) / palm_px
+    d_im = math.hypot(p8[0] - p12[0], p8[1] - p12[1]) / palm_px
+    index_ext = math.hypot(p8[0] - p0[0], p8[1] - p0[1]) / palm_px
+    middle_ext = math.hypot(p12[0] - p0[0], p12[1] - p0[1]) / palm_px
+
+    ring_closed = (
+        math.hypot(p16[0] - p0[0], p16[1] - p0[1]) < math.hypot(p14[0] - p0[0], p14[1] - p0[1]) * cfg["curl_ratio"]
+    ) or (math.hypot(p16[0] - p13[0], p16[1] - p13[1]) / palm_px < cfg["curl_ring_mcp"])
+    pinky_closed = (
+        math.hypot(p20[0] - p0[0], p20[1] - p0[1]) < math.hypot(p18[0] - p0[0], p18[1] - p0[1]) * cfg["curl_ratio"]
+    ) or (math.hypot(p20[0] - p17[0], p20[1] - p17[1]) / palm_px < cfg["curl_pinky_mcp"])
+
+    ring_closed_hold = (
+        math.hypot(p16[0] - p0[0], p16[1] - p0[1]) < math.hypot(p14[0] - p0[0], p14[1] - p0[1]) * cfg["curl_hold_ratio"]
+    ) or (math.hypot(p16[0] - p13[0], p16[1] - p13[1]) / palm_px < cfg["curl_hold_ring_mcp"])
+    pinky_closed_hold = (
+        math.hypot(p20[0] - p0[0], p20[1] - p0[1]) < math.hypot(p18[0] - p0[0], p18[1] - p0[1]) * cfg["curl_hold_ratio"]
+    ) or (math.hypot(p20[0] - p17[0], p20[1] - p17[1]) / palm_px < cfg["curl_hold_pinky_mcp"])
+
+    return {
+        "valid": True,
+        "palm": palm_norm,
+        "palm_px": palm_px,
+        "d_ti": d_ti,
+        "d_tm": d_tm,
+        "d_im": d_im,
+        "index_ext": index_ext,
+        "middle_ext": middle_ext,
+        "ring_closed": bool(ring_closed),
+        "pinky_closed": bool(pinky_closed),
+        "ring_closed_hold": bool(ring_closed_hold),
+        "pinky_closed_hold": bool(pinky_closed_hold),
+    }
+
+
+def classify_primary_gesture(
+    features: dict[str, object],
+    *,
+    holding_p2a: bool = False,
+    cfg: dict[str, float] = THREE_WAY_GESTURE_CONFIG,
+) -> str:
+    """Mutually exclusive 3-way classifier returning ONLY one of:
+    `'POINT_TO_ASK' | 'SCROLL' | 'NORMAL_SELECT' | 'NONE'`.
+    """
+    if not features.get("valid"):
+        return "NONE"
+
+    d_ti = float(features["d_ti"])
+    d_tm = float(features["d_tm"])
+    d_im = float(features["d_im"])
+    index_ext = float(features["index_ext"])
+    middle_ext = float(features["middle_ext"])
+    ring_closed = bool(features["ring_closed_hold"] if holding_p2a else features["ring_closed"])
+    pinky_closed = bool(features["pinky_closed_hold"] if holding_p2a else features["pinky_closed"])
+
+    # 1. POINT_TO_ASK (3-finger pinch) — highest priority with hysteresis
+    ti_lim = cfg["p2a_d_ti_hold"] if holding_p2a else cfg["p2a_d_ti_enter"]
+    tm_lim = cfg["p2a_d_tm_hold"] if holding_p2a else cfg["p2a_d_tm_enter"]
+    im_lim = cfg["p2a_d_im_hold"] if holding_p2a else cfg["p2a_d_im_enter"]
+    if (
+        d_ti < ti_lim
+        and d_tm < tm_lim
+        and d_im < im_lim
+        and ring_closed
+        and pinky_closed
+        and index_ext >= cfg["p2a_index_ext_min"]
+        and middle_ext >= cfg["p2a_middle_ext_min"]
+    ):
+        return "POINT_TO_ASK"
+
+    # 2. SCROLL — index & middle extended straight, thumb clearly AWAY, ring & pinky closed
+    if (
+        index_ext >= cfg["scroll_index_ext_min"]
+        and middle_ext >= cfg["scroll_middle_ext_min"]
+        and d_ti > cfg["scroll_d_ti_min"]
+        and d_tm > cfg["scroll_d_tm_min"]
+        and ring_closed
+        and pinky_closed
+    ):
+        return "SCROLL"
+
+    # 3. NORMAL_SELECT (1-finger pinch) — middle finger clearly free/away from pinch
+    if (
+        d_ti < cfg["select_d_ti_max"]
+        and (
+            d_tm > cfg["select_d_tm_free"]
+            or d_im > cfg["select_d_im_free"]
+            or middle_ext >= cfg["select_middle_ext_free"]
+        )
+    ):
+        return "NORMAL_SELECT"
+
+    return "NONE"
+
+
 GESTURE_PROFILES = {
     "precision": {
         "name": "PRECISION",
@@ -201,12 +414,14 @@ class GestureTracker:
         camera_manager=None,
         strict_index: bool = False,
         pilot_lock: bool = True,
+        point_to_ask=None,
     ):
         self.camera_index = camera_index
         self._strict_index = bool(strict_index)
         # Pilot Lock: only the first verified face can trigger gestures (RAM-only embedding).
         self._pilot_enabled: bool = bool(pilot_lock)
         self._pilot = None
+        self._p2a = point_to_ask
         self._current_profile: str = "balanced"
         self.on_feedback = on_feedback
         self.on_swipe = on_swipe
@@ -1878,10 +2093,17 @@ class GestureTracker:
                     detection_result = detector.detect(mp_image)
                     detect_errors = 0
                     landmarks = detection_result.hand_landmarks[0] if detection_result.hand_landmarks else None
+                    handedness = None
+                    try:
+                        h_list = getattr(detection_result, "handedness", None)
+                        if h_list and h_list[0]:
+                            handedness = getattr(h_list[0][0], "category_name", None)
+                    except Exception:
+                        handedness = None
                     allowed = self._pilot_gate(frame, landmarks)
                     if landmarks is not None and allowed:
                         fh, fw = frame.shape[:2]
-                        self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh)
+                        self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh, handedness=handedness)
                         annotated = self._render_annotated_frame(
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
@@ -1957,10 +2179,17 @@ class GestureTracker:
                     res = hands.process(rgb)
                     detect_errors = 0
                     landmarks = res.multi_hand_landmarks[0].landmark if res.multi_hand_landmarks else None
+                    handedness = None
+                    try:
+                        mh = getattr(res, "multi_handedness", None)
+                        if mh and mh[0].classification:
+                            handedness = mh[0].classification[0].label
+                    except Exception:
+                        handedness = None
                     allowed = self._pilot_gate(frame, landmarks)
                     if landmarks is not None and allowed:
                         fh, fw = frame.shape[:2]
-                        self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh)
+                        self._process_hand_landmarks(landmarks, frame_width=fw, frame_height=fh, handedness=handedness)
                         annotated = self._render_annotated_frame(
                             frame, landmarks, self._detected_gesture_name, self._hold_progress, self._hold_label
                         )
@@ -2096,7 +2325,45 @@ class GestureTracker:
 
         return annotated
 
+    def _preempt_for_point_to_ask(self) -> None:
+        """Cleanly release any active gesture before Point-to-Ask takes exclusive ownership."""
+        self._release_pinch()
+        if getattr(self, "_is_mouse_down", False):
+            self._is_mouse_down = False
+            self._send_mouse_up()
+        self._pinch_consec_frames = 0
+        self._pinch_exit_frames = 0
+        self._filter_x = None
+        self._filter_y = None
+        self._prev_filt_x = None
+        self._prev_filt_y = None
+        self._sub_px_x = 0.0
+        self._sub_px_y = 0.0
+        self._smooth_dx = 0.0
+        self._smooth_dy = 0.0
+        self._prev_scroll_y = None
+        self._2f_grace_frames = 0
+        self._3f_grace_frames = 0
+        self._last_3f_x = None
+        self._last_3f_y = None
+        self._last_shaka_y = None
+        self._tab_start_time = None
+        self._pinky_hold_start = None
+        self._pinky_grace_frames = 0
+        self._thumbs_start_time = None
+        self._thumbs_grace_frames = 0
+        self._open_palm_start_time = None
+        self._fist_start_time = None
+        self._fist_grace_frames = 0
+        self._fist_seen_frames = 0
+        self._fist_armed = False
+
     def _on_no_hand(self) -> None:
+        if getattr(self, "_p2a", None) is not None:
+            try:
+                self._p2a.on_hand_lost()
+            except Exception:
+                pass
         self._filter_x = None
         self._filter_y = None
         self._prev_filt_x = None
@@ -2136,7 +2403,7 @@ class GestureTracker:
         self._hold_label = ""
         self._detected_gesture_name = "SEARCHING"
 
-    def _process_hand_landmarks(self, lms, frame_width: int = 640, frame_height: int = 480) -> None:
+    def _process_hand_landmarks(self, lms, frame_width: int = 640, frame_height: int = 480, handedness: Optional[str] = None) -> None:
         """
         Evaluate landmarks and dispatch clean, non-conflicting gestures.
         Converts normalized landmarks to true 2D pixel coordinates (never using z-axis).
@@ -2197,6 +2464,38 @@ class GestureTracker:
 
         self._last_hand_frame_t = now
 
+        _feats = extract_gesture_features(lms, frame_w=frame_width, frame_h=frame_height)
+        _p2a_holding = False
+        if getattr(self, "_p2a", None) is not None:
+            try:
+                _p2a_holding = self._p2a.state.value in ("ANCHORED", "RESIZING")
+            except Exception:
+                _p2a_holding = False
+        _winner = classify_primary_gesture(_feats, holding_p2a=_p2a_holding)
+        if getattr(self, "_p2a", None) is not None and getattr(self._p2a, "debug", False):
+            last_dbg = getattr(self, "_p2a_dbg_last_t", 0.0)
+            if (now - last_dbg) >= 0.25:
+                self._p2a_dbg_last_t = now
+                if _feats.get("valid"):
+                    fails = explain_p2a_reject(_feats, holding_p2a=_p2a_holding)
+                    fail_str = f" FAIL: {', '.join(fails)}" if fails else " OK"
+                    print(f"[P2A-DBG] winner={_winner} palm={float(_feats['palm']):.3f} d_ti={float(_feats['d_ti']):.2f} d_tm={float(_feats['d_tm']):.2f} d_im={float(_feats['d_im']):.2f} idx_ext={float(_feats['index_ext']):.2f} mid_ext={float(_feats['middle_ext']):.2f} rng={_feats['ring_closed']} pnk={_feats['pinky_closed']}{fail_str}", flush=True)
+                else:
+                    print(f"[P2A-DBG] DROPPED palm={float(_feats.get('palm', 0.0)):.3f}<{THREE_WAY_GESTURE_CONFIG['min_palm']:.2f}", flush=True)
+        if getattr(self, "_p2a", None) is not None:
+            decision = self._p2a.on_three_finger_frame(lms, handedness=handedness, frame_w=frame_width, frame_h=frame_height)
+            if decision.preempt_active:
+                self._preempt_for_point_to_ask()
+            if decision.consumed or decision.suppress_normal:
+                self._live_hud_state = "P2A" if decision.consumed else "P2A WAIT"
+                self._detected_gesture_name = f"POINT-TO-ASK [{decision.state.value}]"
+                return
+        if _winner == "POINT_TO_ASK":
+            self._prev_scroll_y = None
+            self._2f_grace_frames = 0
+            self._pinch_consec_frames = 0
+            return
+
         # Hand-scale normalization (wrist #0 -> middle_mcp #9) in true 2D pixel space
         # Fast EMA (0.45 * raw + 0.55 * prev) eliminates single-frame MediaPipe jitter; reset only when hand is lost.
         hand_scale_px = max(palm_size_px, 1.0)
@@ -2228,7 +2527,7 @@ class GestureTracker:
             and (dist_px(wrist, idx_tip) > dist_px(wrist, idx_pip) * 1.08)
             and (dist_px(idx_tip, idx_mcp) > palm_size_px * 0.68)
         )
-        pinch_fingers_ok = open_pinch_ok or pointer_pinch_ok
+        pinch_fingers_ok = (_winner == "NORMAL_SELECT") and (open_pinch_ok or pointer_pinch_ok)
 
         # ── PRIORITY 1: PINCH (LEFT-CLICK HOLD & DRAG) — EVALUATED BEFORE FIST ─
         # Enter: smooth_d48 < PINCH_ENTER_THRESHOLD (0.32) AND >=2 of middle/ring/pinky not curled for 2 frames.
@@ -2573,12 +2872,12 @@ class GestureTracker:
             or (now < getattr(self, "_pinch_tab_cooldown_until", 0.0))
         )
 
-        # ── GESTURE 1A: 4 FINGERS EXTENDED (THUMB TUCKED) -> CTRL+TAB SWITCH TABS ─
+        # ── GESTURE 1A: 4 FINGERS EXTENDED (THUMB TUCKED) -> ALT+TAB SWITCH WINDOWS ─
         # All 4 fingers open EXCEPT thumb (Index, Middle, Ring, Pinky extended, Thumb curled against palm)
         is_4fingers_switch = (not suppress_tab) and four_main_ext and thumb_is_tucked and not thumb_is_spread
         if is_4fingers_switch:
-            self._live_hud_state = "TAB"
-            self._detected_gesture_name = "4 FINGERS (SWITCH TABS) 📑"
+            self._live_hud_state = "WIN"
+            self._detected_gesture_name = "4 FINGERS (SWITCH WINDOWS) 🪟"
             self._prev_scroll_y = None
             self._2f_grace_frames = 0
             self._3f_grace_frames = 0
@@ -2594,15 +2893,15 @@ class GestureTracker:
                 self._tab_start_time = now
             elapsed = now - self._tab_start_time
             self._hold_progress = min(1.0, elapsed / self._tab_hold_duration)
-            self._hold_label = "HOLD 4 FINGERS (SWITCH TABS)"
+            self._hold_label = "HOLD 4 FINGERS (SWITCH WINDOWS)"
 
             if 0.10 <= elapsed < self._tab_hold_duration:
-                self._trigger_feedback("◈ HOLD 4 FINGERS TO SWITCH TABS...")
+                self._trigger_feedback("◈ HOLD 4 FINGERS TO SWITCH WINDOWS...")
             elif elapsed >= self._tab_hold_duration:
                 if (now - self._last_ctrl_tab_time) > self._ctrl_tab_cooldown:
                     self._last_ctrl_tab_time = now
-                    self._send_ctrl_tab()
-                    self._trigger_feedback("◈ GESTURE: 4 FINGERS -> SWITCH TABS (Ctrl+Tab) 📑")
+                    self._send_alt_tab()
+                    self._trigger_feedback("◈ GESTURE: 4 FINGERS -> SWITCH WINDOWS (Alt+Tab) 🪟")
                 self._tab_start_time = None
             return
         else:
@@ -2726,26 +3025,13 @@ class GestureTracker:
             return
 
         # ── GESTURE 2: TWO-FINGER GESTURE (VERTICAL MOUSE SCROLL) ───────────────
-        # Index + Middle extended, Ring + Pinky curled/not extended
-        # Disabled whenever reaching to pinch with extended middle/ring.
-        if near_pinch:
+        if near_pinch or _winner != "SCROLL":
             self._2f_grace_frames = 0
             self._prev_scroll_y = None
             is_2fingers = False
         else:
-            is_2fingers_raw = (
-                idx_ext and mid_ext
-                and not rng_ext and not pnk_ext
-                and (rng_curled or dist(rng_tip, rng_mcp) < palm_size * 0.85)
-            )
-            if is_2fingers_raw:
-                self._2f_grace_frames = 3
-                is_2fingers = True
-            elif getattr(self, "_2f_grace_frames", 0) > 0:
-                self._2f_grace_frames -= 1
-                is_2fingers = True
-            else:
-                is_2fingers = False
+            self._2f_grace_frames = 3
+            is_2fingers = True
 
         if is_2fingers:
             self._live_hud_state = "SCROLL"
