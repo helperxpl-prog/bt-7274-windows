@@ -129,6 +129,75 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "list_available_skills": {
+        "name": "list_available_skills",
+        "description": "List discovered BT-7274 skills with compact name, description, source, and status.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    "load_skill": {
+        "name": "load_skill",
+        "description": "Dynamically load a skill's full Markdown instructions and unlock its allowed_tools mid-turn.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "skill_name": {
+                    "type": "string",
+                    "description": "Canonical snake_case skill identifier (e.g. 'arduino_builder', 'study_tutor').",
+                },
+            },
+            "required": ["skill_name"],
+            "additionalProperties": False,
+        },
+    },
+    "create_skill": {
+        "name": "create_skill",
+        "description": "Create and validate a new user SKILL.md in the writable user skills directory, record an Undo Ledger entry, and hot-reload the registry.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Unique skill slug matching ^[a-z0-9_]{2,48}$.",
+                },
+                "display_name": {
+                    "type": "string",
+                    "description": "Human-readable skill title.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Short 1-line description used in the idle catalog.",
+                },
+                "triggers": {
+                    "type": "array",
+                    "description": "Trigger phrases that auto-activate the skill.",
+                    "items": {"type": "string"},
+                },
+                "instructions": {
+                    "type": "string",
+                    "description": "Markdown instruction body (capped by max_prompt_chars).",
+                },
+                "allowed_tools": {
+                    "type": "array",
+                    "description": "Optional list of canonical BT-7274 tool names unlocked by this skill.",
+                    "items": {"type": "string"},
+                    "default": [],
+                },
+                "platforms": {
+                    "type": "array",
+                    "description": "Supported platforms (e.g. ['win32', 'linux']).",
+                    "items": {"type": "string"},
+                    "default": ["win32", "linux"],
+                },
+            },
+            "required": ["name", "display_name", "description", "triggers", "instructions"],
+            "additionalProperties": False,
+        },
+    },
 }
 
 

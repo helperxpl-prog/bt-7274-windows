@@ -1370,6 +1370,45 @@ class BTLive:
                     or context_info.get("app_name")
                     or ""
                 ).strip()
+
+            # Modular Skills System — Progressive Disclosure & dynamic tool scoping
+            try:
+                from core.skills.runtime import (
+                    build_skill_runtime_context,
+                    filter_declarations_for_skills,
+                )
+                _app_nm = str((context_info or {}).get("app_name") or "") if isinstance(context_info, dict) else ""
+                _win_t = str((context_info or {}).get("title") or active_ctx_label) if isinstance(context_info, dict) else active_ctx_label
+                _clip_t = str((context_info or {}).get("text") or "") if isinstance(context_info, dict) else ""
+                _avail_names = [
+                    (d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
+                    for d in all_decls
+                ]
+                _skill_ctx = build_skill_runtime_context(
+                    effective_text,
+                    active_app=_app_nm,
+                    active_title=_win_t,
+                    clipboard_text=_clip_t,
+                    has_image=bool(pending_images),
+                    available_tool_names=_avail_names,
+                    debug="--skills-debug" in sys.argv,
+                )
+                if _skill_ctx.instructions_block:
+                    base_sys_prompt = f"{base_sys_prompt}\n\n{_skill_ctx.instructions_block}"
+                if _skill_ctx.allowed_tools is not None:
+                    _scoped = list(dict.fromkeys(_skill_ctx.allowed_tools))
+                    all_decls = filter_declarations_for_skills(all_decls, _scoped) or all_decls
+                if hasattr(self.ui, "set_active_skill_pill"):
+                    if _skill_ctx.active_skills:
+                        _top = _skill_ctx.active_skills[0]
+                        self.ui.set_active_skill_pill(_top.name, _top.metadata.display_name)
+                    else:
+                        self.ui.set_active_skill_pill("", "")
+                effective_text = _skill_ctx.stripped_query or effective_text
+            except Exception as _sk_exc:
+                if "--skills-debug" in sys.argv:
+                    print(f"[SKILLS] Routing skipped: {_sk_exc}", flush=True)
+
             sys_prompt = base_sys_prompt
             prior_messages: list[dict] = list(self._router_history[-16:])
             try:
@@ -1579,8 +1618,17 @@ class BTLive:
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
     def _all_tool_declarations(self) -> list:
+        skill_decls: list = []
+        try:
+            from core.tools.schemas import to_gemini_function_declarations
+            skill_decls = to_gemini_function_declarations(
+                ["list_available_skills", "load_skill", "create_skill"]
+            )
+        except Exception:
+            pass
         raw = (
             TOOL_DECLARATIONS
+            + skill_decls
             + self._action_registry.get_tool_declarations()
             + self._plugin_registry.get_tool_declarations()
         )
@@ -1653,6 +1701,16 @@ class BTLive:
         try:
             from core.env_fingerprint import format_env_prompt
             parts.append(format_env_prompt(error_ctx=None))
+        except Exception:
+            pass
+
+        # Progressive Disclosure: inject only compact 1-line skill catalog (never full bodies)
+        try:
+            from core.skills.registry import get_default_registry
+            from core.skills.runtime import build_skill_catalog
+            _cat = build_skill_catalog(get_default_registry().list_usable())
+            if _cat:
+                parts.append(_cat)
         except Exception:
             pass
 
@@ -1824,6 +1882,11 @@ class BTLive:
                     _os._exit(0)
                 threading.Thread(target=_bg_exit, daemon=True).start()
                 return "Shutdown initiated. Goodbye, Pilot."
+
+            if name in ("list_available_skills", "load_skill", "create_skill"):
+                from core.tools.router import build_default_router
+                _res = build_default_router().dispatch(name, args)
+                return _res.stdout if _res.ok else f"ERR: {_res.stderr}"
 
             if self._action_registry.has(name):
                 if name == "file_processor" and not args.get("file_path") and self.ui.current_file:
@@ -3064,6 +3127,9 @@ def main():
 
     if "--point-to-ask-debug" in sys.argv:
         print("[P2A] Debug mode enabled — launching BT-7274 with live gesture diagnostics.", flush=True)
+
+    if "--skills-debug" in sys.argv:
+        print("[SKILLS] Debug mode enabled — printing routing traces per turn.", flush=True)
 
     ensure_user_config_initialized()
     check_optional_integrations()

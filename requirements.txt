@@ -32,6 +32,7 @@ mss>=9,<11
 
 # ── System, files & documents ─────────────────────────────────────────────────
 psutil>=5.9,<8
+PyYAML>=6,<7
 send2trash
 youtube-transcript-api
 python-pptx

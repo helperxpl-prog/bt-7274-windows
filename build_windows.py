@@ -91,6 +91,11 @@ def stage_non_secret_assets(target_dir: Path):
         if src_f.exists():
             shutil.copy2(src_f, dist_core / src_f.name)
 
+    src_skills = ROOT_DIR / "core" / "skills" / "builtin_skills"
+    if src_skills.exists():
+        dst_skills = dist_core / "skills" / "builtin_skills"
+        shutil.copytree(src_skills, dst_skills, dirs_exist_ok=True)
+
     face_png = ROOT_DIR / "face.png"
     if face_png.exists():
         shutil.copy2(face_png, target_dir / "face.png")
@@ -179,6 +184,14 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=psutil",
         "--hidden-import=mss",
         "--hidden-import=pyperclip",
+        "--hidden-import=yaml",
+        "--hidden-import=core.skills",
+        "--hidden-import=core.skills.models",
+        "--hidden-import=core.skills.loader",
+        "--hidden-import=core.skills.registry",
+        "--hidden-import=core.skills.router",
+        "--hidden-import=core.skills.runtime",
+        "--hidden-import=core.skills.creator",
         "--hidden-import=PIL",
         "--hidden-import=PIL.Image",
         "--hidden-import=sounddevice",
@@ -252,6 +265,11 @@ def build_with_pyinstaller() -> bool:
         "--collect-all=cv2",
         "--collect-all=mediapipe",
     ]
+
+    # Bundle built-in declarative SKILL.md packages (user skills stay in %APPDATA%\BT-7274\skills)
+    _builtin_skills_dir = ROOT_DIR / "core" / "skills" / "builtin_skills"
+    if _builtin_skills_dir.exists():
+        cmd.append(f"--add-data={_builtin_skills_dir}{os.pathsep}core/skills/builtin_skills")
 
     # Bundle Pilot Lock ONNX models (YuNet face detector + SFace recognizer) for both --onefile and --onedir
     for _model_name in (

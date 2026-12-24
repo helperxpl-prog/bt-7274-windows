@@ -129,6 +129,15 @@ def build_default_router() -> ToolRouter:
         "toggle_cpu_boost",
         lambda args: _handle_cpu_boost(str(args.get("state") or "toggle")),
     )
+    router.register("list_available_skills", lambda _args: _handle_list_skills())
+    router.register(
+        "load_skill",
+        lambda args: _handle_load_skill(str(args.get("skill_name") or "")),
+    )
+    router.register(
+        "create_skill",
+        lambda args: _handle_create_skill(args),
+    )
     return router
 
 
@@ -204,6 +213,62 @@ def _handle_cpu_boost(state: str = "toggle") -> ToolResult:
         stdout=str(res.get("message") or ""),
         stderr="" if res.get("ok") else str(res.get("message") or ""),
         error_code=None if res.get("ok") else "CPU_BOOST_FAILED",
+        retryable=False,
+    )
+
+
+def _handle_list_skills() -> ToolResult:
+    from core.skills.runtime import format_skill_list_payload
+
+    payload = format_skill_list_payload()
+    lines = [
+        f"- {s['name']} [{s['status']}] ({s['source']}): {s['description']}"
+        for s in payload.get("skills", [])
+    ]
+    return ToolResult(
+        ok=True,
+        tool_name="list_available_skills",
+        data=payload,
+        stdout="\n".join(lines) or "No skills discovered.",
+    )
+
+
+def _handle_load_skill(skill_name: str) -> ToolResult:
+    from core.skills.runtime import load_skill_payload
+
+    payload = load_skill_payload(skill_name)
+    ok = bool(payload.get("ok"))
+    return ToolResult(
+        ok=ok,
+        tool_name="load_skill",
+        data=payload,
+        stdout=str(payload.get("instructions") or "") if ok else "",
+        stderr="" if ok else str(payload.get("error") or "Skill unavailable."),
+        error_code=None if ok else "SKILL_LOAD_FAILED",
+        retryable=False,
+    )
+
+
+def _handle_create_skill(args: dict[str, Any]) -> ToolResult:
+    from core.skills.creator import create_skill
+
+    res = create_skill(
+        name=str(args.get("name") or ""),
+        display_name=str(args.get("display_name") or ""),
+        description=str(args.get("description") or ""),
+        triggers=list(args.get("triggers") or []),
+        instructions=str(args.get("instructions") or ""),
+        allowed_tools=list(args.get("allowed_tools") or []),
+        platforms=list(args.get("platforms") or ["win32", "linux"]),
+    )
+    ok = bool(res.get("ok"))
+    return ToolResult(
+        ok=ok,
+        tool_name="create_skill",
+        data=res,
+        stdout=f"Created skill '{res.get('name')}' at {res.get('path')}." if ok else "",
+        stderr="" if ok else str(res.get("error") or "Failed to create skill."),
+        error_code=None if ok else "SKILL_CREATE_FAILED",
         retryable=False,
     )
 

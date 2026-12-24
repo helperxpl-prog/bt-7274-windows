@@ -207,7 +207,11 @@ def filter_tools_for_mode(all_decls: list[dict[str, Any]], mode: str) -> list[di
     allow = MODE_TOOL_ALLOWLIST.get(mode)
     if not allow:
         return all_decls
-    filtered = [d for d in all_decls if str(d.get("name") or "") in allow]
+    always_skill_tools = {"list_available_skills", "load_skill", "create_skill"}
+    filtered = [
+        d for d in all_decls
+        if str(d.get("name") or "") in allow or str(d.get("name") or "") in always_skill_tools
+    ]
     return filtered if filtered else all_decls
 
 

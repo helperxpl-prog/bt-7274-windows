@@ -4863,6 +4863,7 @@ class CustomizeOverlay(QWidget):
         self._ai_scanned_once = False
         self._cam_loaded_once = False
         self._mem_loaded_once = False
+        self._skills_loaded_once = False
         self.on_visibility_changed = None
 
         main_lay = QVBoxLayout(self)
@@ -4927,6 +4928,7 @@ class CustomizeOverlay(QWidget):
             ("◈ SENSORS", 4),
             ("◈ SYSTEM", 5),
             ("◈ MEMORY", 6),
+            ("◈ SKILLS", 7),
         ]
         for label, idx in tabs_def:
             tb = QPushButton(label)
@@ -4960,6 +4962,7 @@ class CustomizeOverlay(QWidget):
         self._build_tab_sensors()
         self._build_tab_subsystems()
         self._build_tab_memory()
+        self._build_tab_skills()
 
         self._switch_tab(0)
 
@@ -5118,6 +5121,9 @@ class CustomizeOverlay(QWidget):
         elif idx == 6 and not self._mem_loaded_once:
             self._mem_loaded_once = True
             self._refresh_memory_list()
+        elif idx == 7 and not self._skills_loaded_once:
+            self._skills_loaded_once = True
+            self._refresh_skills_list()
 
     def _lbl(self, txt, fs=8, bold=True, color="#5a8fa8", align=Qt.AlignmentFlag.AlignLeft):
         w = QLabel(txt)
@@ -6118,6 +6124,175 @@ class CustomizeOverlay(QWidget):
         lay.addStretch()
         self._stack.addWidget(page)
         # Defer SQLite memory query until the Memory tab is opened.
+
+    # ── TAB 8: SKILLS MANAGER (lazy-loaded) ───────────────────────────────────
+    def _build_tab_skills(self):
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(6, 8, 6, 8)
+        lay.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self._skills_search = QLineEdit()
+        self._skills_search.setPlaceholderText("Filter skills by name or description...")
+        self._skills_search.setStyleSheet(self._input_style())
+        self._skills_search.textChanged.connect(lambda _t: self._refresh_skills_list())
+        top.addWidget(self._skills_search, 1)
+
+        def _sbtn(text: str) -> QPushButton:
+            b = QPushButton(text)
+            b.setFixedHeight(26)
+            b.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QPushButton { background: #010e1a; color: #00e5ff; border: 1px solid #144460; "
+                "border-radius: 4px; padding: 0 8px; } "
+                "QPushButton:hover { border-color: #00e5ff; background: rgba(0,229,255,0.12); }"
+            )
+            return b
+
+        reload_btn = _sbtn("↻ RELOAD")
+        reload_btn.clicked.connect(self._on_skills_reload_clicked)
+        top.addWidget(reload_btn)
+
+        open_btn = _sbtn("📂 FOLDER")
+        open_btn.clicked.connect(self._on_skills_open_folder_clicked)
+        top.addWidget(open_btn)
+
+        new_btn = _sbtn("+ TEMPLATE")
+        new_btn.clicked.connect(self._on_skills_new_template_clicked)
+        top.addWidget(new_btn)
+        lay.addLayout(top)
+
+        self._skills_status_lbl = QLabel("Open this tab to manage built-in and custom SKILL.md packages.")
+        self._skills_status_lbl.setFont(QFont("Segoe UI", 7))
+        self._skills_status_lbl.setStyleSheet("color: #88c0d0; background: transparent;")
+        lay.addWidget(self._skills_status_lbl)
+
+        self._skills_list_container = QVBoxLayout()
+        self._skills_list_container.setSpacing(5)
+        lay.addLayout(self._skills_list_container)
+        lay.addStretch()
+        self._stack.addWidget(page)
+
+    def _on_skills_reload_clicked(self):
+        try:
+            from core.skills.registry import get_default_registry
+            n = get_default_registry().reload()
+            self._skills_status_lbl.setText(f"Reloaded {n} skill(s).")
+            self._refresh_skills_list()
+        except Exception as exc:
+            self._skills_status_lbl.setText(f"Reload failed: {exc}")
+
+    def _on_skills_open_folder_clicked(self):
+        try:
+            from core.skills.loader import get_user_skills_dir
+            import subprocess as _sp
+            folder = get_user_skills_dir()
+            if sys.platform == "win32":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                _sp.Popen(["open", str(folder)])
+            else:
+                _sp.Popen(["xdg-open", str(folder)])
+            self._skills_status_lbl.setText(f"Opened user skills folder: {folder}")
+        except Exception as exc:
+            self._skills_status_lbl.setText(f"Could not open folder: {exc}")
+
+    def _on_skills_new_template_clicked(self):
+        try:
+            from core.skills.creator import scaffold_skill_template
+            res = scaffold_skill_template("custom_skill")
+            if res.get("ok"):
+                self._skills_status_lbl.setText(f"Created template: {res.get('path')}")
+                self._refresh_skills_list()
+            else:
+                self._skills_status_lbl.setText(f"Template error: {res.get('error')}")
+        except Exception as exc:
+            self._skills_status_lbl.setText(f"Template error: {exc}")
+
+    def _refresh_skills_list(self):
+        if not hasattr(self, "_skills_list_container"):
+            return
+        while self._skills_list_container.count():
+            it = self._skills_list_container.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+            elif it.layout():
+                while it.layout().count():
+                    sub = it.layout().takeAt(0)
+                    if sub.widget():
+                        sub.widget().deleteLater()
+        try:
+            from core.skills.registry import get_default_registry
+            reg = get_default_registry()
+            items = reg.list_all(include_invalid=True)
+        except Exception as exc:
+            lbl = QLabel(f"Skills registry unavailable: {exc}")
+            lbl.setStyleSheet("color: #ff6688; background: transparent;")
+            self._skills_list_container.addWidget(lbl)
+            return
+
+        q = self._skills_search.text().strip().lower() if hasattr(self, "_skills_search") else ""
+        shown = 0
+        for pkg in items:
+            hay = f"{pkg.name} {pkg.metadata.display_name} {pkg.metadata.description}".lower()
+            if q and q not in hay:
+                continue
+            shown += 1
+            card = QFrame()
+            card.setStyleSheet("QFrame { background: #010d18; border: 1px solid #0f3249; border-radius: 4px; }")
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(8, 6, 8, 6)
+            cl.setSpacing(6)
+
+            info = QVBoxLayout()
+            info.setSpacing(2)
+            t_lbl = QLabel(f"{pkg.metadata.display_name}  ({pkg.name})")
+            t_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            t_lbl.setStyleSheet("color: #e0f7fc; border: none; background: transparent;")
+            info.addWidget(t_lbl)
+            d_txt = pkg.error if pkg.status.value == "INVALID" else (pkg.metadata.description or pkg.error)
+            d_lbl = QLabel(d_txt[:150])
+            d_lbl.setWordWrap(True)
+            d_lbl.setFont(QFont("Segoe UI", 7))
+            d_lbl.setStyleSheet(f"color: {'#ff8888' if pkg.status.value == 'INVALID' else '#88c0d0'}; border: none; background: transparent;")
+            info.addWidget(d_lbl)
+            cl.addLayout(info, 1)
+
+            src_map = {"builtin": "BUILT-IN", "user": "USER", "user_override": "OVERRIDE"}
+            src_pill = QLabel(src_map.get(pkg.source, pkg.source.upper()))
+            src_pill.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+            src_pill.setStyleSheet("color: #ffaa00; border: 1px solid #664400; border-radius: 3px; padding: 2px 4px; background: rgba(255,170,0,0.08);")
+            cl.addWidget(src_pill)
+
+            st_val = pkg.display_status
+            st_col = {"READY": "#00ff88", "DISABLED": "#5a8fa8", "OS N/A": "#ffaa00", "MISSING BIN": "#ff9944", "INVALID": "#ff4466"}.get(st_val, "#88c0d0")
+            st_pill = QLabel(st_val)
+            st_pill.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+            st_pill.setStyleSheet(f"color: {st_col}; border: 1px solid {st_col}; border-radius: 3px; padding: 2px 4px; background: transparent;")
+            cl.addWidget(st_pill)
+
+            tog = QPushButton("ON" if pkg.enabled else "OFF")
+            tog.setFixedSize(40, 22)
+            tog.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+            tog.setCursor(Qt.CursorShape.PointingHandCursor)
+            tog.setEnabled(pkg.status.value != "INVALID")
+            tog.setStyleSheet(
+                f"QPushButton {{ background: {'rgba(0,229,255,0.16)' if pkg.enabled else '#010a12'}; "
+                f"color: {'#00e5ff' if pkg.enabled else '#5a8fa8'}; "
+                f"border: 1px solid {'#00e5ff' if pkg.enabled else '#144460'}; border-radius: 3px; }}"
+            )
+            tog.clicked.connect(lambda _=False, nm=pkg.name, cur=pkg.enabled: (reg.set_enabled(nm, not cur), self._refresh_skills_list()))
+            cl.addWidget(tog)
+            self._skills_list_container.addWidget(card)
+
+        if shown == 0:
+            empty = QLabel("No skills match your filter.")
+            empty.setStyleSheet("color: #5a8fa8; font-size: 9px; background: transparent;")
+            self._skills_list_container.addWidget(empty)
 
     def _on_add_memory_clicked(self):
         txt = self._mem_add_input.text().strip()
@@ -8126,6 +8301,7 @@ class MainWindow(QMainWindow):
     _vision_fallback_sig = pyqtSignal(str, object, str, object)  # (cur_model, alt_cfg, retry_text, retry_images)
     _cap_hide_sig       = pyqtSignal(object)            # (threading.Event) hide windows for Win32 fallback capture
     _cap_restore_sig    = pyqtSignal()                  # restore windows after Win32 fallback capture
+    _skill_pill_sig     = pyqtSignal(str, str)          # (skill_name, display_name) active skill pill update
 
 
     def __init__(self, face_path: str):
@@ -8429,6 +8605,9 @@ class MainWindow(QMainWindow):
         self._p2a_vision_sig.connect(self._on_p2a_vision_ui)
         self._p2a_hide_sig.connect(self._on_p2a_hide_ui)
         self._p2a_flash_sig.connect(self._on_p2a_flash_ui)
+        self._skill_pill_sig.connect(self._on_skill_pill_update)
+        self._active_skill_name = ""
+        self._active_skill_display = ""
         self._p2a_overlay = None
         self._p2a_geo = None
         self._p2a_dpr = 1.0
@@ -9555,6 +9734,16 @@ class MainWindow(QMainWindow):
         self._img_chip_btn.clicked.connect(self._clear_image_attachment)
         self._img_chip_btn.setVisible(False)
         att_lay.addWidget(self._img_chip_btn)
+
+        self._skill_chip_btn = QPushButton("")
+        self._skill_chip_btn.setFixedHeight(20)
+        self._skill_chip_btn.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self._skill_chip_btn.setToolTip("Click to unpin/clear active skill")
+        self._skill_chip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._skill_chip_btn.setStyleSheet("QPushButton { background: rgba(255,170,0,0.14); color: #ffaa00; border: 1px solid #ffaa00; border-radius: 3px; padding: 0 6px; }")
+        self._skill_chip_btn.clicked.connect(self._clear_active_skill_pill)
+        self._skill_chip_btn.setVisible(False)
+        att_lay.addWidget(self._skill_chip_btn)
         att_lay.addStretch()
         self._attach_row.setVisible(False)
         cc_lay.addWidget(self._attach_row)
@@ -9575,6 +9764,7 @@ class MainWindow(QMainWindow):
             QLineEdit:focus { border: 1px solid #00e5ff; }
         """)
         self._input.returnPressed.connect(self._send)
+        self._setup_skill_autocomplete(self._input)
         inp_row.addWidget(self._input)
 
         self._send_btn = QPushButton("»")
@@ -12302,10 +12492,42 @@ class MainWindow(QMainWindow):
         self._pending_image = None
         self._refresh_attachment_chips()
 
+    def _setup_skill_autocomplete(self, line_edit: QLineEdit) -> None:
+        """Lightweight @skill / /skill autocomplete backed by the local skill registry."""
+        try:
+            from PyQt6.QtWidgets import QCompleter
+            from core.skills.registry import get_default_registry
+            names = [s.name for s in get_default_registry().list_usable()]
+            words = [f"@{n}" for n in names] + [f"/{n}" for n in names]
+            if not words:
+                return
+            comp = QCompleter(words, line_edit)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            comp.setFilterMode(Qt.MatchFlag.MatchStartsWith)
+            line_edit.setCompleter(comp)
+        except Exception:
+            pass
+
+    def _on_skill_pill_update(self, skill_name: str, display_name: str) -> None:
+        self._active_skill_name = (skill_name or "").strip()
+        self._active_skill_display = (display_name or skill_name or "").strip()
+        self._refresh_attachment_chips()
+
+    def _clear_active_skill_pill(self) -> None:
+        self._active_skill_name = ""
+        self._active_skill_display = ""
+        try:
+            from core.skills.registry import get_default_registry
+            get_default_registry().set_pinned_skill(None)
+        except Exception:
+            pass
+        self._refresh_attachment_chips()
+
     def _refresh_attachment_chips(self):
         has_ctx = bool(self._pending_context)
         has_img = bool(self._pending_image)
-        self._attach_row.setVisible(has_ctx or has_img)
+        has_skill = bool(getattr(self, "_active_skill_name", ""))
+        self._attach_row.setVisible(has_ctx or has_img or has_skill)
         if has_ctx:
             lbl = str(self._pending_context.get("display_label") or "Context")[:20]
             self._ctx_chip_btn.setText(f"📋 {lbl} ×")
@@ -12314,6 +12536,11 @@ class MainWindow(QMainWindow):
             kb = max(1, len(self._pending_image[0]) // 1024)
             self._img_chip_btn.setText(f"🖼 Capture ({kb}KB) ×")
         self._img_chip_btn.setVisible(has_img)
+        if hasattr(self, "_skill_chip_btn"):
+            if has_skill:
+                short = (self._active_skill_display or self._active_skill_name).upper()[:18]
+                self._skill_chip_btn.setText(f"SKILL: {short} ×")
+            self._skill_chip_btn.setVisible(has_skill)
 
     def _cycle_protocol_mode(self):
         try:
@@ -12748,6 +12975,13 @@ class BTUI:
         try:
             from core.protocols import PROTOCOL_META
             self._win._proto_mode_sig.emit(int(mode), PROTOCOL_META.get(int(mode), {}))
+        except Exception:
+            pass
+
+    def set_active_skill_pill(self, skill_name: str, display_name: str = "") -> None:
+        """Thread-safe update of the subtle active-skill pill near Command Input."""
+        try:
+            self._win._skill_pill_sig.emit(str(skill_name or ""), str(display_name or skill_name or ""))
         except Exception:
             pass
 
