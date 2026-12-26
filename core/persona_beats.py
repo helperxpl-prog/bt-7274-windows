@@ -20,6 +20,17 @@ from typing import Iterable, Optional
 # Core persona & brevity rule (single source of truth)
 # ---------------------------------------------------------------------------
 
+ACTION_FIRST_TOOL_RULE = (
+    "[ACTION-FIRST TOOL EXECUTION]\n"
+    "Whenever the user asks to perform a local desktop action—opening, launching, "
+    "or closing an app (`open_app`), opening KRunner, controlling windows "
+    "(`window_control`), managing browser tabs (`browser_control`), controlling "
+    "media playback (`media_control`), sending Vesktop messages "
+    "(`vesktop_messenger`), or running `bt_tactical_suite`—immediately invoke the "
+    "matching tool instead of just saying you will do it or answering with "
+    "architecture notes. Call the tool first, then confirm concisely."
+)
+
 BREVITY_SYSTEM_RULE = (
     "[DEPTH-ADAPTIVE RESPONSE STYLE]\n"
     "- Routine commands (\"open Spotify\", \"pause music\", \"close tab\") and simple "
@@ -89,6 +100,7 @@ def build_unified_persona_instruction(
     )
     parts = [
         f"[CORE PERSONA]\nYou are {name}. {addr_note}",
+        ACTION_FIRST_TOOL_RULE,
         BREVITY_SYSTEM_RULE,
         SPOKEN_FIRST_RULE,
         GROUNDED_CAPABILITIES_BLOCK,
@@ -228,6 +240,7 @@ class PhraseRotator:
 
 
 __all__ = [
+    "ACTION_FIRST_TOOL_RULE",
     "BATTERY_WARN_PHRASES",
     "BREAK_CHECKIN_PHRASES",
     "BREVITY_SYSTEM_RULE",

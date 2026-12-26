@@ -202,6 +202,7 @@ def build_with_pyinstaller() -> bool:
         "--hidden-import=core.platform.windows",
         "--hidden-import=core.platform_adapter",
         "--hidden-import=core.screen_context",
+        "--hidden-import=core.os_launcher",
         "--hidden-import=core.persona_beats",
         "--hidden-import=core.self_knowledge",
         "--hidden-import=core.presentation_script",

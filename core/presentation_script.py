@@ -303,6 +303,25 @@ _EXPLICIT_CONTROL_PREFIXES: tuple[str, ...] = (
 )
 
 
+_ACTION_CMD_RE = re.compile(
+    r"^\s*(?:please\s+|bt\s+)?(?:"
+    r"open|launch|start\s+(?!the\s+presentation\b|presentation\b)|close|quit|kill|"
+    r"minimize|maximize|switch\s+(?:to|window|tab)|focus|mute|unmute|volume|"
+    r"play|send\s+(?:a\s+)?message|search|screenshot|take\s+a\s+screenshot|type|"
+    r"(?:pause|stop|resume|skip)\s+(?:music|media|song|track|video|audio|spotify|youtube|playback|this\s+song|the\s+song)"
+    r")\b",
+    re.I,
+)
+
+
+def is_action_command(text: str) -> bool:
+    """Return True for clear local OS/app/media/window action commands."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_ACTION_CMD_RE.search(raw))
+
+
 def is_genuine_question(text: str) -> bool:
     """Return True when `text` is a real question that MUST go to the LLM."""
     raw = str(text or "").strip()
@@ -351,11 +370,16 @@ def parse_presentation_trigger(text: str) -> Optional[tuple[str, Optional[str]]]
 def parse_presentation_control(text: str) -> Optional[tuple[str, Optional[str]]]:
     """Detect explicit voice navigation commands for an active/paused presentation.
 
-    Strictly refuses to hijack genuine questions (e.g. "Can it stop a crash?").
+    Strictly refuses to hijack action commands ("pause music", "stop music",
+    "skip song", "resume spotify") or genuine questions.
     """
     raw = str(text or "").strip()
     n = _norm(raw)
     if not n:
+        return None
+
+    # Action commands ALWAYS go to the tool-calling pipeline
+    if is_action_command(raw):
         return None
 
     # Allow explicit jump-to-chapter commands first
@@ -377,23 +401,6 @@ def parse_presentation_control(text: str) -> Optional[tuple[str, Optional[str]]]
     if n in _SKIP_PHRASES:
         return ("skip", None)
 
-    # Genuine questions ALWAYS go to the LLM
-    if is_genuine_question(raw):
-        return None
-
-    words = n.split()
-    if len(words) <= 4:
-        if any(n.endswith(f" {p}") or n.startswith(f"{p} ") for p in _STOP_PHRASES):
-            return ("stop", None)
-        if any(p in n for p in _REPEAT_PHRASES):
-            return ("repeat", None)
-        if any(n.startswith(f"{p} ") for p in _PAUSE_PHRASES):
-            return ("pause", None)
-        if any(n.endswith(f" {p}") for p in _RESUME_PHRASES):
-            return ("resume", None)
-        if any(n.endswith(f" {p}") for p in _SKIP_PHRASES):
-            return ("skip", None)
-
     return None
 
 
@@ -405,6 +412,7 @@ __all__ = [
     "QUICK_PITCH_BEATS",
     "build_chapter_queue",
     "build_quick_pitch_queue",
+    "is_action_command",
     "is_genuine_question",
     "parse_presentation_control",
     "parse_presentation_trigger",

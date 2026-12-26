@@ -115,6 +115,7 @@ SELF_KNOWLEDGE: dict[str, SubsystemKnowledge] = {
             "pyautogui, pyperclip, pygetwindow, and Playwright for desktop and browser automation",
             "requests and beautifulsoup4 for lightweight HTTP and HTML parsing",
             "ddgs (DuckDuckGo search), youtube-transcript-api, python-docx, python-pptx, openpyxl, pypdf, pdfplumber",
+            "core/os_launcher.py unified cross-OS launcher (Linux .desktop/Flatpak/Snap/gtk-launch/krunner qdbus6, Windows Start Menu/WindowsApps/os.startfile/PowerShell UWP, macOS .app/open -a)",
             "core/platform adapters calling native OS tools (kdotool/pactl/brightnessctl on Linux Wayland, pywinauto/pycaw/pywin32/comtypes on Windows)",
         ),
         deep_architecture=(
@@ -128,6 +129,7 @@ SELF_KNOWLEDGE: dict[str, SubsystemKnowledge] = {
         ),
         keywords=(
             "plugin", "plugins", "window", "active window", "screen context",
+            "launch", "launcher", "open_app", "apps", "krunner", "gtk-launch", "os_launcher",
             "browser", "tab", "tabs", "vesktop", "discord", "tactical",
             "automation", "playwright", "pyautogui", "pygetwindow", "pyperclip",
             "kdotool", "skills", "skill", "yaml", "pyyaml", "documents", "docx",
@@ -272,6 +274,16 @@ def build_runtime_qa_context(
 ) -> str:
     """Build structured runtime Q&A context injected on interrupts and technical questions."""
     blocks: list[str] = []
+
+    # Action-first guard: never bury OS/app/media/window action commands under
+    # architecture essays when no presentation is active.
+    if not (active_chapter_label or last_spoken_beat or previous_spoken_beat):
+        try:
+            from core.presentation_script import is_action_command
+            if is_action_command(query):
+                return ""
+        except Exception:
+            pass
 
     if active_chapter_label or last_spoken_beat or previous_spoken_beat:
         pres_lines = ["[ACTIVE PRESENTATION CONTEXT]"]

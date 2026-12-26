@@ -131,9 +131,18 @@ def open_app(
             player.write_log(f"[open_app] {already_open_msg}")
         return already_open_msg
 
-    # 3. Launch natively through core.platform adapter
+    # 3. Launch natively via unified cross-OS launcher (core/os_launcher.py),
+    #    with fallback to core.platform adapter if needed.
     if player:
         player.write_log(f"[open_app] Launching {app_name}")
+
+    try:
+        from core.os_launcher import launch_application
+        outcome = launch_application(app_name)
+        if outcome.ok:
+            return outcome.message
+    except Exception:
+        pass
 
     res = get_platform_adapter().launch_app(app_name, confirm_enter=confirm_enter)
     return res.message

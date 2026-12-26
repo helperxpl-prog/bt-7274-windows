@@ -760,6 +760,10 @@ class SpeechStack:
         action, arg = ctrl
         active = self.has_pending_presentation() or self._last_interrupted_item is not None
         if action == "stop":
+            # Only swallow "stop" when a presentation is actually active/paused/interrupted.
+            # Otherwise return "ok" so normal commands ("stop", "stop music") reach tools!
+            if not active:
+                return "ok"
             self.cancel(reason=f"voice_stop:{text!r}")
             return "cancelled"
         if not active and action != "jump":
