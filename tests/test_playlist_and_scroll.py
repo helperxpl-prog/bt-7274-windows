@@ -43,9 +43,19 @@ class TestPlaylistTabSpamGuard(unittest.TestCase):
             reason="calm voice",
             spoken_announcement="Playing chill mix.",
         )
-        with mock.patch("core.mood_detector.detect_mood", return_value=fake_mood), mock.patch(
-            "core.user_mixes.get_best_youtube_mix",
-            return_value=("https://www.youtube.com/watch?v=abc&list=RDabc", "Chill Mix", True),
+        fake_mood_mod = SimpleNamespace(
+            detect_mood=mock.Mock(return_value=fake_mood),
+            MoodResult=SimpleNamespace,
+            MOOD_PROFILES={"BALANCED_FALLBACK": {"display_name": "Balanced", "spoken": "Playing balanced.", "queries": ["ambient"]}},
+        )
+        fake_mixes_mod = SimpleNamespace(
+            get_best_youtube_mix=mock.Mock(
+                return_value=("https://www.youtube.com/watch?v=abc&list=RDabc", "Chill Mix", True)
+            )
+        )
+        with mock.patch.dict(
+            sys.modules,
+            {"core.mood_detector": fake_mood_mod, "core.user_mixes": fake_mixes_mod},
         ), mock.patch("webbrowser.open", return_value=True) as mock_open:
             r1 = yt._handle_mood_mix({"query": "chill playlist"})
             r2 = yt._handle_mood_mix({"query": "chill playlist"})
