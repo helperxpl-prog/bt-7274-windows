@@ -163,6 +163,58 @@ CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
+SEND_PCM_MIME       = f"audio/pcm;rate={SEND_SAMPLE_RATE}"
+
+_STT_LOG = logging.getLogger("bt7274.stt")
+_STT_LANGUAGE_CODES = ["en-IN", "en-US"]
+_STT_CUSTOM_VOCAB = [
+    "BT-7274", "BT", "Vesktop", "Discord", "EndeavourOS", "Firefox", "Chrome",
+    "Spotify", "tactical suite", "minimize", "maximize", "switch tab",
+    "close window", "volume up", "volume down", "mute", "pause", "play",
+]
+_STT_CORRECTION_RULE = (
+    "[SPEECH-TO-TEXT CORRECTION]\n"
+    "User commands come from speech-to-text and may contain phonetic typos, clipped "
+    "first words, or misheard proper nouns. Silently infer the closest valid app, "
+    "contact, or command (e.g., \"desktop\"/\"best top\"/\"vesk top\" -> Vesktop; "
+    "\"beaty\"/\"bt\" -> BT-7274; \"fire fox\" -> Firefox). Do not ask the user to "
+    "repeat themselves or comment on typos unless the intent is genuinely ambiguous "
+    "and could cause a destructive action."
+)
+
+
+def _build_input_transcription_config(level: str = "full"):
+    """Build explicit AudioTranscriptionConfig with graceful SDK field fallback.
+
+    Levels:
+      - ``"full"``: `language_codes`, `custom_vocabulary`, and `mode="SMART"`
+      - ``"lang_only"``: `language_codes` only
+      - ``"empty"``: `{}` (last-resort fallback if server rejects all optional fields)
+    """
+    if level == "empty":
+        return {}
+    if level == "lang_only":
+        try:
+            return types.AudioTranscriptionConfig(language_codes=list(_STT_LANGUAGE_CODES))
+        except Exception as exc:
+            _STT_LOG.debug("AudioTranscriptionConfig(language_codes) unsupported (%s); falling back to {}", exc)
+            return {}
+    try:
+        mode_val = "SMART"
+        mode_enum = getattr(types, "AudioTranscriptionConfigMode", None)
+        if mode_enum is not None and hasattr(mode_enum, "SMART"):
+            mode_val = mode_enum.SMART
+        return types.AudioTranscriptionConfig(
+            language_codes=list(_STT_LANGUAGE_CODES),
+            custom_vocabulary=list(_STT_CUSTOM_VOCAB),
+            mode=mode_val,
+        )
+    except Exception as exc:
+        _STT_LOG.debug(
+            "AudioTranscriptionConfig full fields unsupported (%s); falling back to language_codes only",
+            exc,
+        )
+        return _build_input_transcription_config("lang_only")
 
 # RMS below which 16-bit PCM is treated as room silence; above _LEVEL_FULL it
 # reads as a full-height waveform. Tuned so ordinary speech lands mid-range and
@@ -1314,7 +1366,7 @@ class BTLive:
                             g_key = get_gemini_key()
                             if g_key:
                                 from core.ai_router import AIRouter
-                                self.ui.write_log(f"SYS: '{model}' is text-only — routing webcam snapshot to Gemini 3 Flash ({DEFAULT_GEMINI_MODEL}).")
+                                self.ui.write_log(f"SYS: '{model}' is text-only — routing webcam snapshot to Gemini ({DEFAULT_GEMINI_MODEL}).")
                                 one_off = AIRouter(config_override={"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "api_key": g_key})
                                 reply = one_off.generate_text(effective_text, images=pending_images)
                                 if reply:
@@ -1479,7 +1531,7 @@ class BTLive:
                                 alt = {
                                     "provider": "gemini",
                                     "model": DEFAULT_GEMINI_MODEL,
-                                    "label": f"Gemini 3 Flash ({DEFAULT_GEMINI_MODEL})",
+                                    "label": f"Gemini ({DEFAULT_GEMINI_MODEL})",
                                     "api_key": g_key,
                                 }
                                 self.ui.write_log(
@@ -1714,7 +1766,9 @@ class BTLive:
         except Exception:
             pass
 
-        if not for_live:
+        if for_live:
+            parts.append(_STT_CORRECTION_RULE)
+        else:
             parts.append(
                 "[TEXT / ROUTER MODE]\n"
                 "You are responding via the text HUD / local router pipeline. "
@@ -1729,7 +1783,9 @@ class BTLive:
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
-            input_audio_transcription={},
+            input_audio_transcription=_build_input_transcription_config(
+                getattr(self, "_transcription_level", "full")
+            ),
             system_instruction=sys_instruction,
             tools=[{"function_declarations": _all_decls}],
             # Hand back the handle captured from the last session_resumption
@@ -2033,7 +2089,7 @@ class BTLive:
             await self.session.send_realtime_input(
                 audio=types.Blob(
                     data=msg["data"],
-                    mime_type=msg.get("mime_type", "audio/pcm"),
+                    mime_type=msg.get("mime_type", SEND_PCM_MIME),
                 )
             )
 
@@ -2109,11 +2165,11 @@ class BTLive:
                 data = indata.tobytes()
                 def _push():
                     try:
-                        self.out_queue.put_nowait({"data": data, "mime_type": "audio/pcm"})
+                        self.out_queue.put_nowait({"data": data, "mime_type": SEND_PCM_MIME})
                     except asyncio.QueueFull:
                         try:
                             self.out_queue.get_nowait()
-                            self.out_queue.put_nowait({"data": data, "mime_type": "audio/pcm"})
+                            self.out_queue.put_nowait({"data": data, "mime_type": SEND_PCM_MIME})
                         except Exception:
                             pass
                 loop.call_soon_threadsafe(_push)
@@ -2285,6 +2341,7 @@ class BTLive:
                                 self._visemes.feed_text(txt)
 
                         if sc.input_transcription and sc.input_transcription.text:
+                            _STT_LOG.debug("Raw input_transcription: %r", sc.input_transcription.text)
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 in_buf.append(txt)
@@ -2963,6 +3020,27 @@ class BTLive:
                 ):
                     self._tuned_live = False
                     print("[BT-7274] Live tuning rejected — reconnecting without it.")
+                    continue
+
+                # Step down AudioTranscriptionConfig if the Live model rejects
+                # optional fields (`custom_vocabulary` / `mode` / `language_codes`).
+                _cur_tr_level = getattr(self, "_transcription_level", "full")
+                if _cur_tr_level != "empty" and (
+                    "INVALID_ARGUMENT" in err_str
+                    or "Unknown name" in err_str
+                    or "unexpected keyword" in err_str
+                    or "transcription" in err_str.lower()
+                    or "vocabulary" in err_str.lower()
+                    or "language_code" in err_str.lower()
+                    or "1007" in err_str
+                ):
+                    next_level = "lang_only" if _cur_tr_level == "full" else "empty"
+                    self._transcription_level = next_level
+                    _STT_LOG.debug(
+                        "Live rejected input_audio_transcription level='%s'; falling back to '%s'",
+                        _cur_tr_level,
+                        next_level,
+                    )
                     continue
 
                 # Proactive audio rejected by the server (preview API drift) —

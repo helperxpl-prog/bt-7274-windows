@@ -101,15 +101,21 @@ def get_gemini_key() -> str | None:
     return val or None
 
 
-# Canonical default Gemini model shared across Linux, Windows, and macOS builds.
-DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+# Canonical default Gemini priority chain shared across Linux, Windows, and macOS builds.
+# Primary: gemini-helium (thinking_level="LOW"); Fallbacks: gemini-3.5-flash-lite, gemini-3.8-flash.
+# Avoids paid-only (gemini-4-neon, gemini-4-carbon, gemini-3.1-pro-preview) and
+# deprecated (gemini-4-argon, gemini-2.5-flash, gemini-2.5-pro) models.
+DEFAULT_GEMINI_MODEL = "gemini-helium"
 GEMINI_MODEL_PRESETS = (
     DEFAULT_GEMINI_MODEL,
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
 )
 LEGACY_GEMINI_DEFAULT_MODELS = (
+    "gemini-3-flash-preview",
+    "gemini-4-argon",
     "gemini-2.5-flash",
+    "gemini-2.5-pro",
     "gemini-2.0-flash",
     "gemini-1.5-flash",
     "gemini-flash-latest",

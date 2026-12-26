@@ -284,7 +284,7 @@ def _format_http_diag(status: int, body: str, provider: str) -> str:
         suffix = f" ({detail})" if detail else ""
         return (
             f"{provider} 402: Insufficient credits or key limit reached{suffix}. "
-            "Switch to a :free model, top up credits, or use Gemini 3 Flash."
+            "Switch to a :free model, top up credits, or use Gemini (gemini-helium)."
         )
     if status in (401, 403):
         return f"Authentication failed (HTTP {status}). Verify your {provider} API key and permissions."
@@ -550,7 +550,18 @@ class AIRouter:
         if not api_key:
             yield StreamEvent(type="error", error="Gemini API key not configured.")
             return
-        model = cfg.get("model") or DEFAULT_GEMINI_MODEL
+
+        from core.gemini import (
+            DEFAULT_THINKING_LEVEL,
+            build_gemini_config_for_model,
+            is_quota_error,
+            is_retryable_gemini_error,
+            mark_model_cooldown,
+            resolve_gemini_chain,
+        )
+
+        preferred = cfg.get("model") or DEFAULT_GEMINI_MODEL
+        chain = resolve_gemini_chain(preferred)
 
         try:
             genai, gtypes = import_google_genai()
@@ -574,57 +585,126 @@ class AIRouter:
                 if parts:
                     contents.append(gtypes.Content(role=role, parts=parts))
 
-            gcfg_kw: dict[str, Any] = {"max_output_tokens": max_tokens}
+            base_kw: dict[str, Any] = {"max_output_tokens": max_tokens}
             if system_prompt:
-                gcfg_kw["system_instruction"] = system_prompt
+                base_kw["system_instruction"] = system_prompt
             if tools:
-                gcfg_kw["tools"] = [{"function_declarations": tools}]
+                base_kw["tools"] = [{"function_declarations": tools}]
+            base_cfg = gtypes.GenerateContentConfig(**base_kw)
 
-            full = ""
-            buf = ""
-            tool_calls: list[dict[str, Any]] = []
+            last_exc: Optional[Exception] = None
 
-            for chunk in cl.models.generate_content_stream(
-                model=model,
-                contents=contents,
-                config=gtypes.GenerateContentConfig(**gcfg_kw),
-            ):
-                # Check function calls on candidates
-                cands = getattr(chunk, "candidates", None) or []
-                for cand in cands:
-                    c_content = getattr(cand, "content", None)
-                    for part in (getattr(c_content, "parts", None) or []):
-                        fc = getattr(part, "function_call", None)
-                        if fc is not None:
-                            tool_calls.append(
-                                {
-                                    "id": getattr(fc, "id", "") or f"fc_{len(tool_calls)}",
-                                    "function": {
-                                        "name": fc.name,
-                                        "arguments": dict(fc.args or {}),
-                                    },
-                                }
-                            )
-                delta = getattr(chunk, "text", None) or ""
-                if delta:
-                    # Guard against SDK/proxy variants that emit cumulative text instead of deltas.
-                    # Requires exact prefix match of the entire buffer (>= 4 chars) so legitimate
-                    # repeated characters (e.g. "==", "ll", "000") are never dropped.
-                    if len(full) >= 4 and delta.startswith(full):
-                        delta = delta[len(full):]
-                    if not delta:
+            for attempt_idx, model in enumerate(chain):
+                if attempt_idx > 0:
+                    log.debug(
+                        "Gemini stream silent failover -> trying '%s' (attempt %d/%d)",
+                        model,
+                        attempt_idx + 1,
+                        len(chain),
+                    )
+                full = ""
+                buf = ""
+                tool_calls: list[dict[str, Any]] = []
+                # Buffer events until first valid text token OR tool call arrives so
+                # a mid-flight failover never causes partial UI text or stuttered TTS.
+                committed = False
+                pending_events: list[StreamEvent] = []
+
+                try:
+                    model_cfg = build_gemini_config_for_model(
+                        model,
+                        base_cfg,
+                        gtypes=gtypes,
+                        thinking_level=DEFAULT_THINKING_LEVEL,
+                    )
+                    for chunk in cl.models.generate_content_stream(
+                        model=model,
+                        contents=contents,
+                        config=model_cfg,
+                    ):
+                        # Extract function calls on candidates
+                        cands = getattr(chunk, "candidates", None) or []
+                        for cand in cands:
+                            c_content = getattr(cand, "content", None)
+                            for part in (getattr(c_content, "parts", None) or []):
+                                fc = getattr(part, "function_call", None)
+                                if fc is not None:
+                                    tool_calls.append(
+                                        {
+                                            "id": getattr(fc, "id", "") or f"fc_{len(tool_calls)}",
+                                            "function": {
+                                                "name": fc.name,
+                                                "arguments": dict(fc.args or {}),
+                                            },
+                                        }
+                                    )
+                        delta = getattr(chunk, "text", None) or ""
+                        if delta:
+                            # Guard against SDK/proxy variants that emit cumulative text instead of deltas.
+                            if len(full) >= 4 and delta.startswith(full):
+                                delta = delta[len(full):]
+                            if delta:
+                                full += delta
+                                buf += delta
+                                pending_events.append(StreamEvent(type="delta", text=delta))
+                                sents, buf = self._split_sentences(buf)
+                                for s in sents:
+                                    pending_events.append(StreamEvent(type="sentence", text=s))
+
+                        if not committed and (full.strip() or tool_calls):
+                            committed = True
+                            for ev in pending_events:
+                                yield ev
+                            pending_events.clear()
+                        elif committed and pending_events:
+                            for ev in pending_events:
+                                yield ev
+                            pending_events.clear()
+
+                    # Empty response (neither text nor tool calls) -> silent failover
+                    if not full.strip() and not tool_calls:
+                        log.debug("Gemini stream model '%s' returned empty response; failing over", model)
+                        last_exc = RuntimeError("Empty response from Gemini stream")
                         continue
-                    full += delta
-                    buf += delta
-                    yield StreamEvent(type="delta", text=delta)
-                    sents, buf = self._split_sentences(buf)
-                    for s in sents:
-                        yield StreamEvent(type="sentence", text=s)
 
-            if buf.strip():
-                yield StreamEvent(type="sentence", text=buf.strip())
-            yield StreamEvent(type="done", content=full.strip(), tool_calls=tool_calls)
+                    if pending_events:
+                        for ev in pending_events:
+                            yield ev
+                        pending_events.clear()
+                    if buf.strip():
+                        yield StreamEvent(type="sentence", text=buf.strip())
+                    yield StreamEvent(type="done", content=full.strip(), tool_calls=tool_calls)
+                    return
+
+                except Exception as exc:
+                    last_exc = exc
+                    if is_quota_error(exc):
+                        mark_model_cooldown(model, error=exc)
+                        if not committed:
+                            log.debug(
+                                "Gemini stream '%s' hit quota/429 before first token; failing over silently: %s",
+                                model,
+                                exc,
+                            )
+                            continue
+                        log.debug("Gemini stream '%s' hit quota/429 mid-stream after commit: %s", model, exc)
+                        yield StreamEvent(type="error", error=f"Gemini stream failed: {exc}")
+                        return
+                    if not committed and is_retryable_gemini_error(exc):
+                        log.debug(
+                            "Gemini stream '%s' transient error before first token (%s); failing over silently: %s",
+                            model,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        continue
+                    log.debug("Gemini stream '%s' failed (%s): %s", model, type(exc).__name__, exc)
+                    yield StreamEvent(type="error", error=f"Gemini stream failed: {exc}")
+                    return
+
+            yield StreamEvent(type="error", error=f"Gemini stream failed: {last_exc or 'All models unavailable'}")
         except Exception as exc:
+            log.debug("Gemini stream setup error (%s): %s", type(exc).__name__, exc)
             yield StreamEvent(type="error", error=f"Gemini stream failed: {exc}")
 
     def _stream_ollama(

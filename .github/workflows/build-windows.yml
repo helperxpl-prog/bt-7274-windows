@@ -135,11 +135,16 @@ jobs:
           Compress-Archive -Path "dist\BT-7274\*" -DestinationPath "Output\BT-7274-Portable-Windows.zip" -Force
           Write-Host "✅ Portable zip archive created: Output\BT-7274-Portable-Windows.zip"
 
-      - name: Upload Windows Build Artifacts
+      - name: Upload Windows Setup Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BT-7274-Windows-Setup-and-Portable
-          path: |
-            Output/BT-7274-Setup.exe
-            Output/BT-7274-Portable-Windows.zip
+          name: BT-7274-Windows-Setup
+          path: Output/BT-7274-Setup.exe
+          retention-days: 14
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BT-7274-Windows-Portable
+          path: Output/BT-7274-Portable-Windows.zip
           retention-days: 14
