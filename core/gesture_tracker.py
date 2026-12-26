@@ -36,6 +36,103 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+_GESTURE_LOG = logging.getLogger("bt7274.gestures")
+
+# ── Centralized Single-Hand Gesture Configuration (single source of truth) ──
+GESTURE_CONFIG: dict[str, float | int] = {
+    # Hand-scale safety floor (palm_size = dist(wrist[0], middle_mcp[9]))
+    "min_palm_size": 1e-4,
+    "min_palm_size_px": 12.0,
+    # Pinch hysteresis band (normalized to palm_size)
+    "pinch_enter_ratio": 0.30,
+    "pinch_exit_ratio": 0.44,
+    "pinch_fast_exit_ratio": 0.58,
+    "pinch_ema_alpha": 0.45,
+    # Consecutive-frame debounce & fail-safe release
+    "pinch_enter_frames": 3,
+    "pinch_exit_frames": 3,
+    "pinch_drop_grace_frames": 2,  # >2 missing frames => immediate mouse_up & reset to IDLE
+    "pinch_stall_timeout_s": 0.35,
+    "post_pinch_tab_cooldown_s": 0.35,
+    # Cursor EMA smoothing + grab deadzone on entering PINCH_HOLD
+    "cursor_ema_alpha": 0.32,
+    "cursor_small_delta_px": 6.0,
+    "pinch_drag_deadzone_px": 3.0,
+    # Global/high-impact gestures (e.g., Show Desktop)
+    "global_gesture_frames": 8,
+    "global_gesture_cooldown_s": 0.60,
+    # Gesture-to-AI state freshness window
+    "gesture_state_max_age_s": 1.0,
+}
+
+# ── Atomic Gesture-to-AI State Bridge (zero chat spam) ───────────────────────
+_GESTURE_STATE_LOCK = threading.Lock()
+_GESTURE_STATE: dict[str, object] = {
+    "gesture": "IDLE",
+    "hand_visible": False,
+    "pinch_ratio": 0.0,
+    "cursor_xy": [0.0, 0.0],
+    "updated_at": 0.0,
+}
+_VALID_GESTURE_STATES = frozenset({"IDLE", "CURSOR", "PINCH_HOLD", "GLOBAL_GESTURE"})
+
+
+def update_gesture_state(
+    gesture: str,
+    *,
+    hand_visible: bool,
+    pinch_ratio: float = 0.0,
+    cursor_xy: Optional[tuple[float, float] | list[float]] = None,
+) -> dict[str, object]:
+    """Atomically update the shared single-hand gesture snapshot (debug-logged on transition only)."""
+    norm_g = gesture if gesture in _VALID_GESTURE_STATES else "IDLE"
+    xy = [round(float(cursor_xy[0]), 4), round(float(cursor_xy[1]), 4)] if cursor_xy else [0.0, 0.0]
+    now_ts = time.time()
+    with _GESTURE_STATE_LOCK:
+        prev_g = _GESTURE_STATE["gesture"]
+        prev_vis = _GESTURE_STATE["hand_visible"]
+        _GESTURE_STATE["gesture"] = norm_g
+        _GESTURE_STATE["hand_visible"] = bool(hand_visible)
+        _GESTURE_STATE["pinch_ratio"] = round(float(pinch_ratio), 4)
+        _GESTURE_STATE["cursor_xy"] = xy
+        _GESTURE_STATE["updated_at"] = now_ts
+        snap = {
+            "gesture": _GESTURE_STATE["gesture"],
+            "hand_visible": _GESTURE_STATE["hand_visible"],
+            "pinch_ratio": _GESTURE_STATE["pinch_ratio"],
+            "cursor_xy": list(_GESTURE_STATE["cursor_xy"]),
+            "updated_at": _GESTURE_STATE["updated_at"],
+        }
+    if norm_g != prev_g or bool(hand_visible) != prev_vis:
+        _GESTURE_LOG.debug(
+            "Gesture transition: %s(vis=%s) -> %s(vis=%s) pinch_ratio=%.3f",
+            prev_g, prev_vis, norm_g, bool(hand_visible), float(pinch_ratio),
+        )
+    return snap
+
+
+def get_gesture_state_snapshot() -> dict[str, object]:
+    """Return a thread-safe copy of the latest gesture snapshot."""
+    with _GESTURE_STATE_LOCK:
+        return {
+            "gesture": _GESTURE_STATE["gesture"],
+            "hand_visible": _GESTURE_STATE["hand_visible"],
+            "pinch_ratio": _GESTURE_STATE["pinch_ratio"],
+            "cursor_xy": list(_GESTURE_STATE["cursor_xy"]),  # type: ignore[arg-type]
+            "updated_at": _GESTURE_STATE["updated_at"],
+        }
+
+
+def format_gesture_state_tag(max_age_s: Optional[float] = None) -> str:
+    """Return compact `[GESTURE_STATE: hand=..., state=...]` if snapshot is fresh, else `""`."""
+    limit = float(GESTURE_CONFIG["gesture_state_max_age_s"] if max_age_s is None else max_age_s)
+    snap = get_gesture_state_snapshot()
+    updated = float(snap.get("updated_at") or 0.0)
+    if updated <= 0.0 or (time.time() - updated) >= limit:
+        return ""
+    hand_lbl = "visible" if snap.get("hand_visible") else "hidden"
+    return f"[GESTURE_STATE: hand={hand_lbl}, state={snap.get('gesture', 'IDLE')}]"
+
 import cv2
 import numpy as np
 
@@ -377,7 +474,7 @@ GESTURE_PROFILES = {
         "beta": 0.014,
         "sens_base": 1.65,
         "sens_max": 2.8,
-        "scroll_threshold": 0.012,
+        "scroll_threshold": 0.010,
         "scroll_cooldown": 0.04,
         "hold_mult": 1.00,
         "flick_threshold": 0.08,
@@ -452,11 +549,13 @@ class GestureTracker:
             except Exception:
                 pass
 
-        # Exponential moving average (EMA) smoothing state for cursor
+        # Exponential moving average (EMA) smoothing state for cursor (from GESTURE_CONFIG)
         self._smooth_x: Optional[float] = None
         self._smooth_y: Optional[float] = None
-        self._alpha = 0.35  # EMA weight: lower = smoother, higher = more responsive
+        self._alpha = float(GESTURE_CONFIG["cursor_ema_alpha"])
         self._dead_zone = 0.0055  # normalized coordinate dead-zone threshold
+        self._pinch_drag_origin_xy: Optional[tuple[float, float]] = None
+        self._pinch_drag_armed: bool = False
 
         # Gesture cooldowns & debounce timers
         self._last_click_time = 0.0
@@ -476,16 +575,16 @@ class GestureTracker:
         self._win_drag_hwnd: int = 0
         self._win_drag_origin: Optional[tuple[int, int]] = None
         self._win_drag_anchor: Optional[tuple[float, float]] = None
-        # Normalized pinch vs. fist/open-palm thresholds (relative to hand_scale = dist(wrist #0, middle_mcp #9))
-        self.PINCH_EMA_ALPHA: float = 0.45
-        self.PINCH_ENTER_THRESHOLD: float = 0.36
-        self.PINCH_EXIT_THRESHOLD: float = 0.50
-        self.PINCH_FAST_EXIT_THRESHOLD: float = 0.64
-        self.PINCH_ENTER_FRAMES: int = 2
-        self.PINCH_EXIT_FRAMES: int = 3
-        self.PINCH_DROP_GRACE_FRAMES: int = 4
-        self.PINCH_STALL_TIMEOUT_S: float = 0.35
-        self.POST_PINCH_TAB_COOLDOWN: float = 0.35
+        # Normalized pinch vs. fist/open-palm thresholds (all sourced from GESTURE_CONFIG)
+        self.PINCH_EMA_ALPHA: float = float(GESTURE_CONFIG["pinch_ema_alpha"])
+        self.PINCH_ENTER_THRESHOLD: float = float(GESTURE_CONFIG["pinch_enter_ratio"])
+        self.PINCH_EXIT_THRESHOLD: float = float(GESTURE_CONFIG["pinch_exit_ratio"])
+        self.PINCH_FAST_EXIT_THRESHOLD: float = float(GESTURE_CONFIG["pinch_fast_exit_ratio"])
+        self.PINCH_ENTER_FRAMES: int = int(GESTURE_CONFIG["pinch_enter_frames"])
+        self.PINCH_EXIT_FRAMES: int = int(GESTURE_CONFIG["pinch_exit_frames"])
+        self.PINCH_DROP_GRACE_FRAMES: int = int(GESTURE_CONFIG["pinch_drop_grace_frames"])
+        self.PINCH_STALL_TIMEOUT_S: float = float(GESTURE_CONFIG["pinch_stall_timeout_s"])
+        self.POST_PINCH_TAB_COOLDOWN: float = float(GESTURE_CONFIG["post_pinch_tab_cooldown_s"])
         self._pinch_tab_cooldown_until: float = 0.0
         self._last_hand_frame_t: float = 0.0
         self._open_palm_start_time: Optional[float] = None
@@ -546,7 +645,7 @@ class GestureTracker:
         self._fist_armed: bool = False
         self._fist_armed_t: float = 0.0
         self._last_desktop_time: float = 0.0
-        self._desktop_cooldown: float = 0.90
+        self._desktop_cooldown: float = float(GESTURE_CONFIG["global_gesture_cooldown_s"])
         self._hold_progress: float = 0.0
         self._hold_label: str = ""
         self._detected_gesture_name: str = "SEARCHING"
@@ -840,8 +939,13 @@ class GestureTracker:
                 target_dx = ux * effective_mag * sens * self._screen_w
                 target_dy = uy * effective_mag * sens * self._screen_h
 
-                self._smooth_dx = self._smooth_dx * 0.40 + target_dx * 0.60
-                self._smooth_dy = self._smooth_dy * 0.40 + target_dy * 0.60
+                # Adaptive EMA smoothing: alpha=0.32 baseline, stronger damping on tiny deltas
+                base_alpha = float(GESTURE_CONFIG["cursor_ema_alpha"])
+                small_px = float(GESTURE_CONFIG["cursor_small_delta_px"])
+                delta_px = math.hypot(target_dx, target_dy)
+                ema_alpha = base_alpha * 0.55 if delta_px < small_px else base_alpha
+                self._smooth_dx = self._smooth_dx * (1.0 - ema_alpha) + target_dx * ema_alpha
+                self._smooth_dy = self._smooth_dy * (1.0 - ema_alpha) + target_dy * ema_alpha
 
                 move_x = self._smooth_dx + self._sub_px_x
                 move_y = self._smooth_dy + self._sub_px_y
@@ -1113,7 +1217,23 @@ class GestureTracker:
         self._send_mouse_down()
 
     def _update_window_drag(self, now: float, anchor_x: float, anchor_y: float) -> None:
-        """Move the currently active window smoothly while pinching."""
+        """Move the currently active window smoothly while pinching (with 3 px entry deadzone)."""
+        dz_px = float(GESTURE_CONFIG["pinch_drag_deadzone_px"])
+        cur_px_x = anchor_x * float(max(self._screen_w, 1))
+        cur_px_y = anchor_y * float(max(self._screen_h, 1))
+        if self._pinch_drag_origin_xy is None:
+            self._pinch_drag_origin_xy = (cur_px_x, cur_px_y)
+            self._pinch_drag_armed = False
+            return
+        if not self._pinch_drag_armed:
+            moved = math.hypot(
+                cur_px_x - self._pinch_drag_origin_xy[0],
+                cur_px_y - self._pinch_drag_origin_xy[1],
+            )
+            if moved < dz_px:
+                return
+            self._pinch_drag_armed = True
+
         if sys.platform == "win32" and getattr(self, "_win_drag_hwnd", 0) and self._win_drag_origin and self._win_drag_anchor:
             try:
                 import ctypes
@@ -1169,6 +1289,8 @@ class GestureTracker:
         self._is_pinching = False
         self._pinch_consec_frames = 0
         self._pinch_exit_frames = 0
+        self._pinch_drag_origin_xy = None
+        self._pinch_drag_armed = False
         if was_down:
             self._is_mouse_down = False
             self._filter_x = None
@@ -1714,17 +1836,25 @@ class GestureTracker:
             return
 
         wheel_y = 1 if direction > 0 else -1
-        # 1. Native Wayland ydotool
+        # 1. Native Wayland ydotool (use `--` so negative wheel_y is never parsed as a flag)
         try:
+            env = self._ydotool_env()
             res = subprocess.run(
-                ["ydotool", "mousemove", "-w", "-x", "0", "-y", str(wheel_y)],
+                ["ydotool", "mousemove", "-w", "--", "0", str(wheel_y)],
                 capture_output=True,
                 timeout=0.15,
+                env=env,
             )
             if res.returncode == 0:
+                _GESTURE_LOG.debug("Scroll emitted via ydotool: wheel_y=%d", wheel_y)
                 return
-        except Exception:
-            pass
+            _GESTURE_LOG.debug(
+                "ydotool scroll failed (rc=%s): %s",
+                res.returncode,
+                (res.stderr or b"").decode("utf-8", errors="ignore").strip()[:120],
+            )
+        except Exception as exc:
+            _GESTURE_LOG.debug("ydotool scroll error: %s", exc)
 
         # 2. X11 xdotool fallback (button 4 = up, button 5 = down)
         if shutil.which("xdotool"):
@@ -1732,16 +1862,20 @@ class GestureTracker:
             try:
                 res = subprocess.run(["xdotool", "click", btn], capture_output=True, timeout=0.15)
                 if res.returncode == 0:
+                    _GESTURE_LOG.debug("Scroll emitted via xdotool: btn=%s", btn)
                     return
-            except Exception:
-                pass
+                _GESTURE_LOG.debug("xdotool scroll failed (rc=%s)", res.returncode)
+            except Exception as exc:
+                _GESTURE_LOG.debug("xdotool scroll error: %s", exc)
 
         # 3. PyAutoGUI fallback
         if _HAVE_PYAUTOGUI:
             try:
-                pyautogui.scroll(140 if direction > 0 else -140, _pause=False)
-            except Exception:
-                pass
+                amt = 140 if direction > 0 else -140
+                pyautogui.scroll(amt, _pause=False)
+                _GESTURE_LOG.debug("Scroll emitted via pyautogui: amt=%d", amt)
+            except Exception as exc:
+                _GESTURE_LOG.debug("pyautogui scroll error: %s", exc)
 
     def _send_play_pause(self) -> None:
         """Toggle media playback (YouTube, Spotify, etc.) via MPRIS and/or key synthetic fallback."""
@@ -2114,7 +2248,7 @@ class GestureTracker:
                     else:
                         if self._is_mouse_down or self._is_pinching:
                             self._no_hand_frames += 1
-                            if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                            if self._no_hand_frames > self.PINCH_DROP_GRACE_FRAMES:
                                 self._on_no_hand()
                         else:
                             self._on_no_hand()
@@ -2200,7 +2334,7 @@ class GestureTracker:
                     else:
                         if self._is_mouse_down or self._is_pinching:
                             self._no_hand_frames += 1
-                            if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                            if self._no_hand_frames > self.PINCH_DROP_GRACE_FRAMES:
                                 self._on_no_hand()
                         else:
                             self._on_no_hand()
@@ -2402,6 +2536,7 @@ class GestureTracker:
         self._hold_progress = 0.0
         self._hold_label = ""
         self._detected_gesture_name = "SEARCHING"
+        update_gesture_state("IDLE", hand_visible=False, pinch_ratio=0.0, cursor_xy=[0.0, 0.0])
 
     def _process_hand_landmarks(self, lms, frame_width: int = 640, frame_height: int = 480, handedness: Optional[str] = None) -> None:
         """
@@ -2447,10 +2582,10 @@ class GestureTracker:
         # Scale-invariant 2D pixel palm reference (wrist [0] to middle MCP [9])
         palm_size_px = dist_px(wrist, mid_mcp)
         palm_size = dist(wrist, mid_mcp)
-        if palm_size_px < 12.0 or palm_size < 0.03:
+        if palm_size < float(GESTURE_CONFIG["min_palm_size"]) or palm_size_px < float(GESTURE_CONFIG["min_palm_size_px"]):
             if self._is_mouse_down or self._is_pinching:
                 self._no_hand_frames += 1
-                if self._no_hand_frames >= self.PINCH_DROP_GRACE_FRAMES:
+                if self._no_hand_frames > self.PINCH_DROP_GRACE_FRAMES:
                     self._on_no_hand()
                     self._detected_gesture_name = "SEARCHING"
                 else:
@@ -2603,6 +2738,12 @@ class GestureTracker:
 
             # Drag the currently active window smoothly while pinching
             self._update_window_drag(now, mid_mcp.x, mid_mcp.y)
+            update_gesture_state(
+                "PINCH_HOLD",
+                hand_visible=True,
+                pinch_ratio=d48,
+                cursor_xy=[mid_mcp.x, mid_mcp.y],
+            )
 
             if self.on_finger_pointer:
                 try:
@@ -2613,6 +2754,12 @@ class GestureTracker:
 
         # Reset HUD state for non-pinch branches so stale labels (e.g. PINCH?/FIST/TAB) never persist
         self._live_hud_state = "IDLE"
+        update_gesture_state(
+            "CURSOR" if idx_tip is not None else "IDLE",
+            hand_visible=True,
+            pinch_ratio=d48,
+            cursor_xy=[idx_tip.x, idx_tip.y],
+        )
 
         # Block CLOSED_HAND / FIST and scroll whenever reaching for a pinch with relaxed/open fingers
         near_pinch = open_pinch_ok and (d48 < self.PINCH_FAST_EXIT_THRESHOLD)
@@ -2713,7 +2860,7 @@ class GestureTracker:
             elapsed = now - self._fist_start_time
 
             self._fist_seen_frames = getattr(self, '_fist_seen_frames', 0) + 1
-            if elapsed >= 0.25 and self._fist_seen_frames >= 7:  # Confirmed solid closed fist (~250-350ms)
+            if elapsed >= 0.25 and self._fist_seen_frames >= int(GESTURE_CONFIG["global_gesture_frames"]):  # 8 consecutive frames
                 self._fist_armed = True
                 self._fist_armed_t = now
 
@@ -2756,6 +2903,12 @@ class GestureTracker:
                             self._fist_grace_frames = 0
                             self._open_palm_start_time = None
                             self._send_show_desktop()
+                            update_gesture_state(
+                                "GLOBAL_GESTURE",
+                                hand_visible=True,
+                                pinch_ratio=d48,
+                                cursor_xy=[mid_mcp.x, mid_mcp.y],
+                            )
                             self._trigger_feedback("◈ GESTURE: FIST -> OPEN -> SHOW DESKTOP (WIN+D) 🖥️")
                             self._detected_gesture_name = "SHOW DESKTOP (WIN+D) 🖥️"
                             return
@@ -3049,16 +3202,25 @@ class GestureTracker:
             curr_y = (idx_tip.y + mid_tip.y) / 2.0
 
             # Vertical Motion Detection (Up / Down -> MOUSE SCROLL)
+            # MediaPipe Y increases downward: dy > +thresh => fingers moved DOWN => scroll(-1).
             if self._prev_scroll_y is not None:
                 dy = curr_y - self._prev_scroll_y
                 if dy < -scroll_thresh:
                     if now - self._last_scroll_time > scroll_cool:
+                        _GESTURE_LOG.debug(
+                            "Scroll eval: state=%s dy=%.4f thresh=%.4f emit=UP(+1)",
+                            self._live_hud_state, dy, scroll_thresh,
+                        )
                         self._send_scroll(1)
                         self._last_scroll_time = now
                         self._trigger_feedback("◈ GESTURE: SCROLL UP ▲")
                     self._prev_scroll_y = curr_y
                 elif dy > scroll_thresh:
                     if now - self._last_scroll_time > scroll_cool:
+                        _GESTURE_LOG.debug(
+                            "Scroll eval: state=%s dy=%.4f thresh=%.4f emit=DOWN(-1)",
+                            self._live_hud_state, dy, scroll_thresh,
+                        )
                         self._send_scroll(-1)
                         self._last_scroll_time = now
                         self._trigger_feedback("◈ GESTURE: SCROLL DOWN ▼")

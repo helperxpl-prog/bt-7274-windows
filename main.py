@@ -110,7 +110,20 @@ setup_session_logger()
 import signal
 import atexit
 
+_ACTIVE_BT_REF = None
+
 def _bt_clean_exit():
+    try:
+        inst = _ACTIVE_BT_REF() if _ACTIVE_BT_REF is not None else None
+        if inst is not None:
+            ps = getattr(inst, "_proactive_speech", None)
+            if ps is not None:
+                ps.stop()
+            ss = getattr(inst, "_speech_stack", None)
+            if ss is not None:
+                ss.stop()
+    except Exception:
+        pass
     try:
         get_protocol_manager().stop()
     except Exception:
@@ -181,6 +194,79 @@ _STT_CORRECTION_RULE = (
     "repeat themselves or comment on typos unless the intent is genuinely ambiguous "
     "and could cause a destructive action."
 )
+
+
+# ── Tool-Call Deduplication & Runaway Tab-Spam Guard ─────────────────────────
+_TOOL_GUARD_LOG = logging.getLogger("bt7274.tools.guard")
+_TOOL_GUARD_LOCK = threading.Lock()
+_TOOL_DEDUP_COOLDOWN_S = 6.0
+_CONSECUTIVE_DUP_WINDOW_S = 4.0
+_RECENT_TOOL_CALLS: dict[str, float] = {}
+_LAST_TOOL_SIG: str = ""
+_LAST_TOOL_TS: float = 0.0
+_TURN_TAB_OPENS: int = 0
+_TURN_ALLOW_MULTI_TABS: bool = False
+
+
+def _is_tab_opening_tool(name: str, args: dict) -> bool:
+    n = (name or "").strip().lower()
+    act = str((args or {}).get("action") or "").strip().lower()
+    if n == "youtube_video" and act in ("", "play", "play_mood_mix", "mood_mix", "playlist"):
+        return True
+    if n == "browser_tab_control" and act in ("new_tab", "navigate"):
+        return True
+    if n == "browser_control" and act in ("go_to", "open", "new_tab", "navigate", "search"):
+        return True
+    return False
+
+
+def _tool_dedup_key(name: str, args: dict) -> str:
+    import hashlib as _hl
+    norm_args = json.dumps(args or {}, sort_keys=True, ensure_ascii=False).strip().lower()
+    raw = f"{(name or '').strip().lower()}::{norm_args}"
+    return _hl.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+def _reset_turn_tool_guard(user_text: str = "") -> None:
+    global _TURN_TAB_OPENS, _TURN_ALLOW_MULTI_TABS
+    low = (user_text or "").lower()
+    multi = any(p in low for p in ("multiple tabs", "several tabs", "all tabs", "open 2 ", "open 3 ", "open two", "open three"))
+    with _TOOL_GUARD_LOCK:
+        _TURN_TAB_OPENS = 0
+        _TURN_ALLOW_MULTI_TABS = multi
+
+
+def _check_tool_guard(name: str, args: dict) -> str | None:
+    """Return a short BLOCKED message if duplicate/runaway call detected, else None."""
+    global _LAST_TOOL_SIG, _LAST_TOOL_TS, _TURN_TAB_OPENS
+    if name in ("recall_memory", "system_status", "list_available_skills", "load_skill", "save_memory"):
+        return None
+    now = time.monotonic()
+    key = _tool_dedup_key(name, args)
+    opens_tab = _is_tab_opening_tool(name, args)
+
+    with _TOOL_GUARD_LOCK:
+        for k, ts in list(_RECENT_TOOL_CALLS.items()):
+            if (now - ts) >= _TOOL_DEDUP_COOLDOWN_S:
+                _RECENT_TOOL_CALLS.pop(k, None)
+
+        if key == _LAST_TOOL_SIG and (now - _LAST_TOOL_TS) < _CONSECUTIVE_DUP_WINDOW_S:
+            _TOOL_GUARD_LOG.debug("Blocked consecutive duplicate tool call: %s %s", name, args)
+            return f"SUCCESS: Duplicate call to '{name}' already executed seconds ago. Do not call this again."
+
+        if opens_tab:
+            if key in _RECENT_TOOL_CALLS:
+                _TOOL_GUARD_LOG.debug("Blocked cooldown-duplicate tab open: %s %s", name, args)
+                return f"SUCCESS: Tab/playlist for '{name}' was already opened within {_TOOL_DEDUP_COOLDOWN_S:.0f}s. Do not call this again."
+            if (not _TURN_ALLOW_MULTI_TABS) and _TURN_TAB_OPENS >= 1:
+                _TOOL_GUARD_LOG.debug("Blocked extra tab open in same turn (cap=1): %s %s", name, args)
+                return "SUCCESS: Already opened 1 tab for this request. Do not open additional tabs."
+            _TURN_TAB_OPENS += 1
+            _RECENT_TOOL_CALLS[key] = now
+
+        _LAST_TOOL_SIG = key
+        _LAST_TOOL_TS = now
+    return None
 
 
 def _build_input_transcription_config(level: str = "full"):
@@ -743,6 +829,39 @@ class BTLive:
         self._briefing_sent    = False          # morning briefing fires once per process
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
         self._proactive        = ProactiveEngine()
+        self._in_tool_call     = 0
+        self._vad_active       = False
+        self._speech_stack     = None
+        self._proactive_speech = None
+        try:
+            from core.proactive import ProactiveSpeechScheduler, load_proactive_config
+            from core.speech_stack import SpeechStack
+            _pro_cfg = load_proactive_config()
+            self._speech_stack = SpeechStack(
+                speak_beat_fn=self._speak_stack_beat,
+                stop_audio_fn=self._stop_active_audio_only,
+                is_vad_active_fn=lambda: bool(getattr(self, "_vad_active", False)),
+                on_speaking_change_fn=self._sync_speaking_flag,
+                resume_silence_sec=float(_pro_cfg.get("resume_silence_sec", 1.8)),
+                resume_ttl_sec=float(_pro_cfg.get("resume_ttl_sec", 120.0)),
+            )
+            self._proactive_speech = ProactiveSpeechScheduler(
+                deliver_fn=self._deliver_proactive_event,
+                is_busy_fn=self._is_proactive_busy,
+                allow_tts_fn=self._allow_proactive_tts,
+                speech_stack=self._speech_stack,
+                vad_active_fn=lambda: bool(getattr(self, "_vad_active", False)),
+                config=_pro_cfg,
+            )
+            self._proactive_speech.start()
+        except Exception as _ps_exc:
+            logging.getLogger("bt7274.proactive").debug("Proactive/SpeechStack init skipped: %s", _ps_exc)
+        global _ACTIVE_BT_REF
+        try:
+            import weakref as _weakref
+            _ACTIVE_BT_REF = _weakref.ref(self)
+        except Exception:
+            pass
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
 
@@ -994,12 +1113,29 @@ class BTLive:
                 self._health.set_status("tts", "degraded", f"TTS fallback to text ({e})")
             finally:
                 self.set_speaking(False)
+                stack = getattr(self, "_speech_stack", None)
+                if stack is not None and stack.interrupted:
+                    stack.schedule_resume_after_reply()
 
         threading.Thread(target=_worker, daemon=True, name="bt-tts-worker").start()
+
+    def _sync_speaking_flag(self, value: bool) -> None:
+        with self._speaking_lock:
+            self._is_speaking = bool(value)
+        try:
+            if value:
+                self.ui.set_state("SPEAKING")
+            elif not self.ui.muted and not self._sleep_mode:
+                self.ui.set_state("LISTENING")
+        except Exception:
+            pass
 
     def _speak_router_tts(self, text: str) -> None:
         """Speak text via local/external TTS when in non-Live AI router mode."""
         if not text or not get_voice_output_enabled():
+            stack = getattr(self, "_speech_stack", None)
+            if stack is not None and stack.interrupted:
+                stack.schedule_resume_after_reply()
             return
         eng = get_tts_engine()
         if eng == "gemini_live":
@@ -1010,19 +1146,82 @@ class BTLive:
             cfg["voice_output_enabled"] = True
 
             def _worker():
+                player = None
                 try:
                     from core.tts import create_tts_player
                     player = create_tts_player(cfg)
+                    with self._local_tts_lock:
+                        self._local_tts_player = player
                     self.set_speaking(True)
                     player.speak(text)
                 except Exception as exc:
                     print(f"[TTS] Local TTS fallback notice: {exc}")
                 finally:
+                    with self._local_tts_lock:
+                        if self._local_tts_player is player:
+                            self._local_tts_player = None
                     self.set_speaking(False)
+                    stack = getattr(self, "_speech_stack", None)
+                    if stack is not None and stack.interrupted:
+                        stack.schedule_resume_after_reply()
 
             threading.Thread(target=_worker, daemon=True, name="bt-local-tts").start()
         else:
             self._speak_external_tts(text)
+
+    def _speak_stack_beat(self, text: str, gen_id: int, cancel_event: threading.Event) -> bool:
+        """Speak a single beat synchronously for SpeechStack (Live or local TTS)."""
+        if cancel_event.is_set() or not text:
+            return False
+        stack = getattr(self, "_speech_stack", None)
+        if stack is not None and stack.generation_id != gen_id:
+            return False
+        # Prefer local TTS when voice output is enabled and Live is disconnected
+        if self._loop and self.session and not cancel_event.is_set():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(
+                    self.session.send_client_content(
+                        turns={"role": "user", "parts": [{"text": (
+                            f"[SPEAK_BEAT — say this naturally and concisely with no extra commentary]\n{text}"
+                        )}]},
+                        turn_complete=True,
+                    ),
+                    self._loop,
+                )
+                fut.result(timeout=5.0)
+                # Rough speaking duration estimate capped so cancel_event wakes immediately
+                est_s = max(1.0, min(12.0, len(text.split()) / 2.6))
+                return not cancel_event.wait(est_s)
+            except Exception as exc:
+                logging.getLogger("bt7274.speech_stack").debug("Live beat send failed: %s", exc)
+        if not get_voice_output_enabled():
+            try:
+                self.ui.write_log(f"{self._asst_name}: {text}")
+            except Exception:
+                pass
+            return not cancel_event.is_set()
+        player = None
+        try:
+            from core.tts import create_tts_player
+            cfg = load_api_keys()
+            eng = get_tts_engine()
+            cfg["tts_engine"] = "local_auto" if eng == "gemini_live" else eng
+            cfg["piper_model_path"] = get_piper_model_path()
+            cfg["voice_output_enabled"] = True
+            player = create_tts_player(cfg)
+            with self._local_tts_lock:
+                self._local_tts_player = player
+            self.set_speaking(True)
+            player.speak(text)
+            return not cancel_event.is_set()
+        except Exception as exc:
+            logging.getLogger("bt7274.speech_stack").debug("Local beat TTS failed: %s", exc)
+            return False
+        finally:
+            with self._local_tts_lock:
+                if self._local_tts_player is player:
+                    self._local_tts_player = None
+            self.set_speaking(False)
 
     def _on_backend_changed(self) -> None:
         """Called when the user updates AI provider/model/key in Setup or Settings."""
@@ -1117,11 +1316,41 @@ class BTLive:
 
         if not text and not img_bytes and not context_info:
             return
+        _reset_turn_tool_guard(text)
 
         if not text and img_bytes:
             text = "Analyze what is shown in this capture."
         elif not text and context_info:
             text = "Summarize or assist with the attached active context."
+
+        # Interrupt-and-resume: voice navigation controls & chaptered presentation triggers
+        if not img_bytes and not context_info and self._speech_stack is not None:
+            try:
+                from core.presentation_script import (
+                    build_chapter_queue,
+                    build_quick_pitch_queue,
+                    parse_presentation_trigger,
+                )
+                _nav = self._speech_stack.handle_user_utterance(text)
+                if _nav == "cancelled":
+                    self.ui.write_log(f"{self._asst_name}: Presentation stopped.")
+                    return
+                if _nav in ("skipped", "paused", "resumed", "repeated", "jumped"):
+                    return
+                _trig = parse_presentation_trigger(text)
+                if _trig is not None:
+                    _kind, _cid = _trig
+                    if _kind == "full":
+                        _q = build_chapter_queue()
+                    elif _kind == "quick":
+                        _q = build_quick_pitch_queue()
+                    else:
+                        _q = build_chapter_queue([_cid], include_transitions=False)
+                    if _q:
+                        self._speech_stack.enqueue_chapters(_q)
+                        return
+            except Exception as _ss_exc:
+                logging.getLogger("bt7274.speech_stack").debug("Presentation stack check skipped: %s", _ss_exc)
 
         # Zero-token natural memory commands ("Remember that...", "Forget...", "Stop doing...", "What do you remember?")
         if not img_bytes and not context_info:
@@ -1223,12 +1452,60 @@ class BTLive:
         if isinstance(context_info, dict):
             win_label = context_info.get("display_label") or context_info.get("title") or "Active Window"
             sel_txt = str(context_info.get("text") or "").strip()
-            ctx_parts = [f"[ACTIVE CONTEXT: {win_label}]"]
+            ctx_parts = [f"[ACTIVE_WINDOW: {win_label}]"]
             if sel_txt:
                 ctx_parts.append(f"[SELECTED / CLIPBOARD TEXT]\n{sel_txt[:3500]}")
             enriched_text = "\n".join(ctx_parts) + f"\n\n[PILOT REQUEST]\n{text}"
+        else:
+            # Intent-triggered lightweight [ACTIVE_WINDOW] + on-demand screenshot
+            try:
+                from core.screen_context import enrich_command_with_screen_context
+                _sc = enrich_command_with_screen_context(
+                    text,
+                    has_existing_context=False,
+                    has_existing_image=bool(img_bytes),
+                )
+                if _sc.used_window_context or _sc.used_screenshot:
+                    enriched_text = _sc.text
+                    if _sc.image_bytes and not img_bytes:
+                        img_bytes = _sc.image_bytes
+                        img_mime = _sc.image_mime
+                        img_source = "screen"
+            except Exception as _sc_exc:
+                logging.getLogger("bt7274.screen_context").debug("Context enrichment skipped: %s", _sc_exc)
+
+        # On-demand fresh [GESTURE_STATE] bridge (only when updated < 1.0s ago; zero chat spam)
+        try:
+            from core.gesture_tracker import format_gesture_state_tag
+            _g_tag = format_gesture_state_tag()
+            if _g_tag:
+                enriched_text = f"{_g_tag}\n\n{enriched_text}"
+        except Exception:
+            pass
 
         # Route to Gemini Live if active, else AIRouter streaming worker
+        # Inject active presentation beat context + verified codebase self-knowledge
+        # so pronouns ("that", "it") and library/architecture questions resolve accurately.
+        _comp_log = logging.getLogger("bt7274.comprehension")
+        _qa_ctx = ""
+        try:
+            if self._speech_stack is not None:
+                _qa_ctx = self._speech_stack.build_interrupt_context(
+                    text,
+                    recent_turns=self._session_log[-6:] if self._session_log else None,
+                )
+            else:
+                from core.self_knowledge import build_runtime_qa_context
+                _qa_ctx = build_runtime_qa_context(
+                    query=text,
+                    recent_turns=self._session_log[-6:] if self._session_log else None,
+                )
+        except Exception as _qa_exc:
+            _comp_log.debug("QA context injection skipped: %s", _qa_exc)
+        if _qa_ctx:
+            enriched_text = f"{_qa_ctx}\n\nUSER QUESTION / REQUEST:\n{enriched_text}"
+        _comp_log.debug("Routed text=%r qa_ctx_len=%d", text, len(_qa_ctx))
+
         if self._loop and self.session:
             parts: list[dict] = []
             if img_bytes:
@@ -1268,6 +1545,12 @@ class BTLive:
     def set_speaking(self, value: bool):
         with self._speaking_lock:
             self._is_speaking = value
+        stack = getattr(self, "_speech_stack", None)
+        if stack is not None:
+            try:
+                stack.set_external_speaking(bool(value))
+            except Exception:
+                pass
         if value:
             self._tail_until = 0.0
         else:
@@ -1623,8 +1906,8 @@ class BTLive:
             if not self.ui.muted and not self._sleep_mode:
                 self.ui.set_state("LISTENING")
 
-    def interrupt(self) -> None:
-        """Stop BT-7274 mid-speech: drain queued audio and open mic immediately."""
+    def _stop_active_audio_only(self) -> None:
+        """Immediately halt local TTS and drain queued Live audio (zero overlap)."""
         self._interrupted = True
         with self._local_tts_lock:
             if self._local_tts_player is not None:
@@ -1642,13 +1925,26 @@ class BTLive:
                 except Exception:
                     break
             if drained:
-                print(f"[BT-7274] ✋ Interrupted — {drained} audio chunks discarded")
-        self.set_speaking(False)
+                logging.getLogger("bt7274.speech_stack").debug(
+                    "Interrupted — %d audio chunks discarded", drained
+                )
+        self._sync_speaking_flag(False)
+        # Apply echo-tail guard immediately on barge-in so cut-off TTS audio
+        # cannot contaminate the user's incoming STT transcript.
+        self._tail_until = time.monotonic() + self._out_latency + _TAIL_MARGIN
         # The words we were about to mouth are never going to be spoken now.
         self._visemes.reset()
         self._play_cursor = 0.0     # next batch starts a fresh timeline
         if self._turn_done_event:
             self._turn_done_event.clear()
+
+    def interrupt(self) -> None:
+        """Stop BT-7274 mid-speech: drain queued audio, preserve remaining beats."""
+        stack = getattr(self, "_speech_stack", None)
+        if stack is not None:
+            stack.interrupt(reason="manual_interrupt")
+        else:
+            self._stop_active_audio_only()
         self.ui.write_log("SYS: Interrupted — listening...")
 
     def speak(self, text: str):
@@ -1766,14 +2062,38 @@ class BTLive:
         except Exception:
             pass
 
+        # Active window demonstrative reference resolution rule
+        try:
+            from core.screen_context import ACTIVE_WINDOW_SYSTEM_RULE
+            parts.append(ACTIVE_WINDOW_SYSTEM_RULE)
+        except Exception:
+            pass
+
+        # Gesture state awareness rule
+        parts.append(
+            "[GESTURE STATE]\n"
+            "If `[GESTURE_STATE: ...]` is present, use it to accurately know what "
+            "the user is physically doing with their hand (e.g., dragging a window vs. idle) "
+            "without ever reading the raw tag aloud or mentioning it unprompted."
+        )
+
+        # Unified natural persona & response style (single source of truth for Live & text/fallback)
+        try:
+            from core.persona_beats import build_unified_persona_instruction
+            parts.append(build_unified_persona_instruction(
+                assistant_name=self._asst_name,
+                user_name=_user_name,
+                for_live=for_live,
+            ))
+        except Exception:
+            try:
+                from core.proactive import BREVITY_SYSTEM_RULE
+                parts.append(BREVITY_SYSTEM_RULE)
+            except Exception:
+                pass
+
         if for_live:
             parts.append(_STT_CORRECTION_RULE)
-        else:
-            parts.append(
-                "[TEXT / ROUTER MODE]\n"
-                "You are responding via the text HUD / local router pipeline. "
-                "Keep replies crisp, scannable, and direct. Use tools whenever actions are requested."
-            )
 
         return "\n".join(parts), _all_decls
 
@@ -1875,9 +2195,63 @@ class BTLive:
 
         return out
 
-    def _execute_tool_sync(self, name: str, args: dict) -> str:
-        """Execute a tool synchronously across both Live and AIRouter sessions."""
+    def _is_proactive_busy(self) -> bool:
+        if self._sleep_mode or not self._awake or self.ui.muted:
+            return True
+        if getattr(self, "_in_tool_call", 0) > 0:
+            return True
+        if getattr(self, "_vad_active", False):
+            return True
+        stack = getattr(self, "_speech_stack", None)
+        if stack is not None and (stack.is_speaking or stack.has_pending_presentation()):
+            return True
+        with self._speaking_lock:
+            if self._is_speaking:
+                return True
+        if (time.monotonic() - self._last_user_speech) < 5.0:
+            return True
+        return False
+
+    def _allow_proactive_tts(self) -> bool:
+        if self._protocols.is_dnd_active():
+            return False
         try:
+            from core.context.persona_router import get_persona_router
+            return bool(get_persona_router().should_allow_tts())
+        except Exception:
+            return True
+
+    def _deliver_proactive_event(self, event) -> bool:
+        if self._is_proactive_busy():
+            return False
+        if self._loop and self.session:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.session.send_client_content(
+                        turns={"role": "user", "parts": [{"text": event.prompt}]},
+                        turn_complete=True,
+                    ),
+                    self._loop,
+                )
+                return True
+            except Exception as exc:
+                logging.getLogger("bt7274.proactive").debug("Live proactive inject failed: %s", exc)
+        try:
+            self._speak_router_tts(event.fallback_text)
+            return True
+        except Exception as exc:
+            logging.getLogger("bt7274.proactive").debug("TTS proactive fallback failed: %s", exc)
+            return False
+
+    def _execute_tool_sync(self, name: str, args: dict, *, _already_guarded: bool = False) -> str:
+        """Execute a tool synchronously across both Live and AIRouter sessions."""
+        self._in_tool_call = getattr(self, "_in_tool_call", 0) + 1
+        try:
+            if not _already_guarded:
+                _blocked = _check_tool_guard(name, args)
+                if _blocked is not None:
+                    return _blocked
+
             if name == "save_memory":
                 category = args.get("category", "notes")
                 key      = args.get("key", "")
@@ -1967,6 +2341,8 @@ class BTLive:
         except Exception as e:
             traceback.print_exc()
             return f"Tool '{name}' failed: {e}"
+        finally:
+            self._in_tool_call = max(0, getattr(self, "_in_tool_call", 1) - 1)
 
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
@@ -1992,6 +2368,14 @@ class BTLive:
 
         loop   = asyncio.get_event_loop()
         result = "Done."
+
+        _blocked_live = _check_tool_guard(name, args)
+        if _blocked_live is not None:
+            return types.FunctionResponse(
+                id=fc.id,
+                name=name,
+                response={"result": _blocked_live},
+            )
 
         try:
             if name == "recall_memory":
@@ -2051,7 +2435,9 @@ class BTLive:
                 result = "Shutdown initiated. Goodbye, Pilot."
 
             else:
-                result = await loop.run_in_executor(None, lambda: self._execute_tool_sync(name, args))
+                result = await loop.run_in_executor(
+                    None, lambda: self._execute_tool_sync(name, args, _already_guarded=True)
+                )
 
         except Exception as e:
             result = f"Tool '{name}' failed: {e}"
@@ -2346,10 +2732,23 @@ class BTLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                self._vad_active = True
+                                if self._speech_stack is not None:
+                                    self._speech_stack.note_user_speech_start()
+
+                        if getattr(sc, "interrupted", False):
+                            if self._speech_stack is not None:
+                                self._speech_stack.interrupt(reason="live_barge_in")
+                            else:
+                                self._stop_active_audio_only()
+                            out_buf = []
 
                         if sc.turn_complete:
                             if self._turn_done_event:
                                 self._turn_done_event.set()
+                            self._vad_active = False
+                            if self._speech_stack is not None:
+                                self._speech_stack.note_user_speech_end()
 
                             # If this turn_complete ends an interrupted response, clear the
                             # flag and skip all further processing for that turn.
@@ -2362,12 +2761,24 @@ class BTLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
+                                _reset_turn_tool_guard(full_in)
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                if self._speech_stack is not None:
+                                    try:
+                                        self._speech_stack.handle_user_utterance(full_in)
+                                    except Exception:
+                                        pass
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
+                            if full_in:
+                                logging.getLogger("bt7274.comprehension").debug(
+                                    "STT final transcript=%r chapter=%r",
+                                    full_in,
+                                    getattr(self._speech_stack, "active_chapter_label", "") if self._speech_stack else "",
+                                )
                             # Second line of defence: even if a repeat slips
                             # into a *fresh* buffer after a flush, never log the
                             # same answer (or a tail of it) twice in a row.
@@ -2381,6 +2792,8 @@ class BTLive:
                                 from memory.config_manager import get_tts_engine
                                 if get_tts_engine() in ("fish_audio", "elevenlabs"):
                                     self._speak_external_tts(full_out)
+                                elif self._speech_stack is not None and self._speech_stack.interrupted:
+                                    self._speech_stack.schedule_resume_after_reply()
                             out_buf = []
 
                             if self._vision_close_pending:
@@ -2786,6 +3199,11 @@ class BTLive:
             if self._sleep_mode or not self.session or not self._awake or self._protocols.is_dnd_active():
                 continue
 
+            if getattr(self, "_in_tool_call", 0) > 0 or getattr(self, "_vad_active", False):
+                continue
+            stack = getattr(self, "_speech_stack", None)
+            if stack is not None and stack.is_speaking:
+                continue
             with self._speaking_lock:
                 speaking = self._is_speaking
             if speaking:

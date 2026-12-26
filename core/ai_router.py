@@ -563,6 +563,41 @@ class AIRouter:
         preferred = cfg.get("model") or DEFAULT_GEMINI_MODEL
         chain = resolve_gemini_chain(preferred)
 
+        def _is_image_or_token_err(exc: Exception) -> bool:
+            msg = (str(exc) or "").upper()
+            code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+            if code == 413:
+                return True
+            return any(
+                tok in msg
+                for tok in (
+                    "IMAGE",
+                    "MEDIA",
+                    "TOKEN",
+                    "PAYLOAD",
+                    "TOO LARGE",
+                    "413",
+                    "MULTIMODAL",
+                    "INLINE_DATA",
+                    "UNSUPPORTED MIME",
+                )
+            )
+
+        def _build_contents(include_images: bool, gtypes_mod: Any) -> list[Any]:
+            built: list[Any] = []
+            for idx, msg in enumerate(messages):
+                role = "model" if msg.get("role") == "assistant" else "user"
+                parts: list[Any] = []
+                txt = msg.get("content")
+                if isinstance(txt, str) and txt:
+                    parts.append(gtypes_mod.Part.from_text(text=txt))
+                if include_images and idx == len(messages) - 1 and role == "user" and images:
+                    for raw_b, mime in images:
+                        parts.append(gtypes_mod.Part.from_bytes(data=raw_b, mime_type=mime or "image/jpeg"))
+                if parts:
+                    built.append(gtypes_mod.Content(role=role, parts=parts))
+            return built
+
         try:
             genai, gtypes = import_google_genai()
 
@@ -571,19 +606,8 @@ class AIRouter:
                 http_options=gtypes.HttpOptions(timeout=max(10_000, int(timeout * 1000))),
             )
 
-            contents: list[Any] = []
-            for idx, msg in enumerate(messages):
-                role = "model" if msg.get("role") == "assistant" else "user"
-                parts: list[Any] = []
-                txt = msg.get("content")
-                if isinstance(txt, str) and txt:
-                    parts.append(gtypes.Part.from_text(text=txt))
-                # Attach images on the latest user message
-                if idx == len(messages) - 1 and role == "user" and images:
-                    for raw_b, mime in images:
-                        parts.append(gtypes.Part.from_bytes(data=raw_b, mime_type=mime or "image/jpeg"))
-                if parts:
-                    contents.append(gtypes.Content(role=role, parts=parts))
+            include_images = bool(images)
+            contents = _build_contents(include_images, gtypes)
 
             base_kw: dict[str, Any] = {"max_output_tokens": max_tokens}
             if system_prompt:
@@ -593,14 +617,16 @@ class AIRouter:
             base_cfg = gtypes.GenerateContentConfig(**base_kw)
 
             last_exc: Optional[Exception] = None
+            dropped_images_once = False
 
             for attempt_idx, model in enumerate(chain):
                 if attempt_idx > 0:
                     log.debug(
-                        "Gemini stream silent failover -> trying '%s' (attempt %d/%d)",
+                        "Gemini stream silent failover -> trying '%s' (attempt %d/%d, images=%s)",
                         model,
                         attempt_idx + 1,
                         len(chain),
+                        include_images,
                     )
                 full = ""
                 buf = ""
@@ -678,14 +704,88 @@ class AIRouter:
 
                 except Exception as exc:
                     last_exc = exc
+                    if not committed and include_images and _is_image_or_token_err(exc):
+                        # Drop attached image and retry text-only ([ACTIVE_WINDOW]) silently.
+                        include_images = False
+                        dropped_images_once = True
+                        contents = _build_contents(False, gtypes)
+                        log.debug(
+                            "Gemini stream '%s' hit image/token error before commit; retrying text-only: %s",
+                            model,
+                            exc,
+                        )
+                        try:
+                            for chunk in cl.models.generate_content_stream(
+                                model=model,
+                                contents=contents,
+                                config=model_cfg,
+                            ):
+                                cands = getattr(chunk, "candidates", None) or []
+                                for cand in cands:
+                                    c_content = getattr(cand, "content", None)
+                                    for part in (getattr(c_content, "parts", None) or []):
+                                        fc = getattr(part, "function_call", None)
+                                        if fc is not None:
+                                            tool_calls.append(
+                                                {
+                                                    "id": getattr(fc, "id", "") or f"fc_{len(tool_calls)}",
+                                                    "function": {
+                                                        "name": fc.name,
+                                                        "arguments": dict(fc.args or {}),
+                                                    },
+                                                }
+                                            )
+                                delta = getattr(chunk, "text", None) or ""
+                                if delta:
+                                    if len(full) >= 4 and delta.startswith(full):
+                                        delta = delta[len(full):]
+                                    if delta:
+                                        full += delta
+                                        buf += delta
+                                        pending_events.append(StreamEvent(type="delta", text=delta))
+                                        sents, buf = self._split_sentences(buf)
+                                        for s in sents:
+                                            pending_events.append(StreamEvent(type="sentence", text=s))
+                                if not committed and (full.strip() or tool_calls):
+                                    committed = True
+                                    for ev in pending_events:
+                                        yield ev
+                                    pending_events.clear()
+                                elif committed and pending_events:
+                                    for ev in pending_events:
+                                        yield ev
+                                    pending_events.clear()
+                            if full.strip() or tool_calls:
+                                if pending_events:
+                                    for ev in pending_events:
+                                        yield ev
+                                    pending_events.clear()
+                                if buf.strip():
+                                    yield StreamEvent(type="sentence", text=buf.strip())
+                                yield StreamEvent(type="done", content=full.strip(), tool_calls=tool_calls)
+                                return
+                        except Exception as retry_exc:
+                            last_exc = retry_exc
+                            if is_quota_error(retry_exc):
+                                mark_model_cooldown(model, error=retry_exc)
+                        continue
                     if is_quota_error(exc):
                         mark_model_cooldown(model, error=exc)
                         if not committed:
-                            log.debug(
-                                "Gemini stream '%s' hit quota/429 before first token; failing over silently: %s",
-                                model,
-                                exc,
-                            )
+                            if include_images and not dropped_images_once:
+                                include_images = False
+                                dropped_images_once = True
+                                contents = _build_contents(False, gtypes)
+                                log.debug(
+                                    "Gemini stream '%s' hit quota/429 with image; dropping image for fallback",
+                                    model,
+                                )
+                            else:
+                                log.debug(
+                                    "Gemini stream '%s' hit quota/429 before first token; failing over silently: %s",
+                                    model,
+                                    exc,
+                                )
                             continue
                         log.debug("Gemini stream '%s' hit quota/429 mid-stream after commit: %s", model, exc)
                         yield StreamEvent(type="error", error=f"Gemini stream failed: {exc}")

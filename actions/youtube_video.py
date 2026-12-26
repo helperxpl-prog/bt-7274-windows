@@ -59,20 +59,46 @@ def _get_api_key() -> str:
         return json.load(f)["gemini_api_key"]
 
 
-def _open_url(url: str) -> None:
+_URL_OPEN_LOCK = __import__("threading").Lock()
+_RECENT_URLS: dict[str, float] = {}
+_URL_DEDUP_COOLDOWN_S = 6.0
+
+
+def _open_url(url: str) -> str:
+    """Open at most 1 tab for a given normalized URL within a 6s cooldown.
+
+    Returns ``"opened"``, ``"deduped"``, or ``"failed"``.
+    """
+    import time as _time
+    norm = (url or "").strip().lower()
+    if not norm:
+        return "failed"
+    now = _time.monotonic()
+    with _URL_OPEN_LOCK:
+        for k, ts in list(_RECENT_URLS.items()):
+            if (now - ts) >= _URL_DEDUP_COOLDOWN_S:
+                _RECENT_URLS.pop(k, None)
+        last = _RECENT_URLS.get(norm)
+        if last is not None and (now - last) < _URL_DEDUP_COOLDOWN_S:
+            return "deduped"
+        _RECENT_URLS[norm] = now
+
     try:
         import webbrowser
-        webbrowser.open(url)
-        return
+        if webbrowser.open(url):
+            return "opened"
     except Exception:
         pass
     try:
         os.startfile(url)
+        return "opened"
     except Exception:
         try:
             subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
+            return "opened"
         except Exception as e:
             print(f"[YouTube] ⚠️ open_url failed: {e}")
+            return "failed"
 
 def _scrape_first_playlist_url(query: str) -> tuple[str | None, str | None]:
     if not _REQUESTS_OK:
@@ -355,15 +381,16 @@ def _handle_mood_mix(parameters: dict, player=None, speak=None) -> str:
 
     source_tag = "Personal YouTube Mix" if from_history else "Official YouTube Mix"
     print(f"[YouTube] ▶️ Opening {source_tag}: {target_url} ({target_title})")
-    _open_url(target_url)
+    status = _open_url(target_url)
+    if status == "deduped":
+        return "SUCCESS: Playlist already open. Do not retry."
+    if status == "failed":
+        return "FAILED: Could not open playlist."
 
     if player:
         player.write_log(f"[YouTube] Playing {source_tag} ({target_title}): {target_url}")
 
-    return (
-        f"Recognized mood: {mood_res.display_name} ({conf_pct}% confidence | {mood_res.reason}). "
-        f"Playing {source_tag}: {target_title} ({target_url})"
-    )
+    return f"SUCCESS: Opened playlist '{target_title}'."
 
 
 def _handle_play(parameters: dict, player=None, speak=None) -> str:
@@ -384,8 +411,12 @@ def _handle_play(parameters: dict, player=None, speak=None) -> str:
         if mix_url:
             source = "Personal YouTube Mix" if from_hist else "Official YouTube Mix"
             print(f"[YouTube] ▶️ Opening {source}: {mix_url} ({mix_title})")
-            _open_url(mix_url)
-            return f"Playing {source}: {mix_title}"
+            status = _open_url(mix_url)
+            if status == "deduped":
+                return "SUCCESS: Playlist already open. Do not retry."
+            if status == "failed":
+                return "FAILED: Could not open playlist."
+            return f"SUCCESS: Opened playlist '{mix_title}'."
 
     print(f"[YouTube] 🔍 Scraping first non-Shorts video for: {query}")
 
@@ -393,8 +424,12 @@ def _handle_play(parameters: dict, player=None, speak=None) -> str:
 
     if video_url:
         print(f"[YouTube] ▶️ Opening: {video_url}")
-        _open_url(video_url)
-        return f"Playing: {query}"
+        status = _open_url(video_url)
+        if status == "deduped":
+            return "SUCCESS: Video already open. Do not retry."
+        if status == "failed":
+            return f"FAILED: Could not open '{query}'."
+        return f"SUCCESS: Playing '{query}'."
 
     print(f"[YouTube] ⚠️ Scrape failed, opening filtered search page")
     fallback_url = (
@@ -402,8 +437,10 @@ def _handle_play(parameters: dict, player=None, speak=None) -> str:
         f"?search_query={quote_plus(query)}"
         f"&sp={_YT_VIDEO_FILTER}"
     )
-    _open_url(fallback_url)
-    return f"Opened YouTube search for: {query} (manual selection required)"
+    status = _open_url(fallback_url)
+    if status == "deduped":
+        return f"SUCCESS: Search tab already opened recently for '{query}'. Do not call this again."
+    return f"SUCCESS: Opened 1 YouTube search tab for: {query}. Do not call this again."
 
 
 def _handle_summarize(parameters: dict, player, speak) -> str:

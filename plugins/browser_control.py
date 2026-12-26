@@ -152,7 +152,7 @@ def run(parameters: dict, **kwargs) -> str:
             if value:
                 time.sleep(0.18)
                 _paste_and_enter(adapter, value, enter=press_enter)
-            return f"Opened new tab in {browser}{f' -> {value}' if value else ''}."
+            return f"SUCCESS: New tab opened in {browser}{f' ({value})' if value else ''}."
 
         if action == "close_tab":
             adapter.send_keys("ctrl", "w")
@@ -168,7 +168,7 @@ def run(parameters: dict, **kwargs) -> str:
             adapter.send_keys("ctrl", "l")
             time.sleep(0.15)
             _paste_and_enter(adapter, value, enter=press_enter)
-            return f"Navigated to '{value}'."
+            return f"SUCCESS: Navigated to '{value}'."
 
         if action == "type_text":
             if not value:
